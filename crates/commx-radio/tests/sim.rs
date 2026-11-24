@@ -287,9 +287,9 @@ fn host_only_room_drops_a_silent_member_and_rekeys() {
     air.nodes[3].alive = false;
     air.run(10 * MIN);
     air.assert_alive();
-    for i in 0..3 {
-        assert_eq!(air.nodes[i].gone, vec!["cy"], "node {i}");
-        assert_eq!(air.nodes[i].r.epoch(), 4, "node {i} re-keyed");
+    for (i, n) in air.nodes.iter().take(3).enumerate() {
+        assert_eq!(n.gone, vec!["cy"], "node {i}");
+        assert_eq!(n.r.epoch(), 4, "node {i} re-keyed");
     }
     // cy wakes up holding only the old key: it hears nothing new.
     air.nodes[3].alive = true;
@@ -337,8 +337,8 @@ fn manual_nuke_reaches_members() {
     air.run(MIN);
     air.nodes[0].r.shutdown("host nuked the room", air.now);
     air.run(MIN);
-    for i in 1..3 {
-        assert_eq!(air.nodes[i].nuked.as_deref(), Some("host nuked the room"), "node {i}");
+    for (i, n) in air.nodes.iter().enumerate().skip(1) {
+        assert_eq!(n.nuked.as_deref(), Some("host nuked the room"), "node {i}");
     }
 }
 
@@ -462,16 +462,12 @@ fn recorded_traffic_is_unreadable_hours_later() {
     // forward and erased.
     let mut air = Air::new(Opts::default());
     // ana says something nobody hears, so no one keeps the plaintext.
-    for j in 0..3 {
-        air.hears[1][j] = false;
-    }
+    air.hears[1].fill(false);
     air.say(1, "said into the void");
     air.run(MIN);
     let (_, secret) = air.log.iter().find(|(i, _)| *i == 1).cloned().unwrap();
     air.run(15 * MIN);
-    for j in 0..3 {
-        air.hears[1][j] = true;
-    }
+    air.hears[1].fill(true);
     air.run(3 * 60 * MIN);
     air.assert_alive();
     let before = air.texts(2).len();
@@ -485,9 +481,7 @@ fn recorded_traffic_is_unreadable_hours_later() {
 fn recorded_traffic_is_readable_within_the_hour() {
     // The control for the test above: same packet, fed back promptly.
     let mut air = Air::new(Opts::default());
-    for j in 0..3 {
-        air.hears[1][j] = false;
-    }
+    air.hears[1].fill(false);
     air.say(1, "said into the void");
     air.run(MIN);
     let (_, secret) = air.log.iter().find(|(i, _)| *i == 1).cloned().unwrap();
