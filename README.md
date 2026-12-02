@@ -211,6 +211,8 @@ See [SECURITY.md](SECURITY.md) for the audit and known limits, and [SPEC.md](SPE
 
 ## Develop
 
+New to the code? [ARCHITECTURE.md](ARCHITECTURE.md) maps where everything lives and which order to read it in.
+
 Android: `rustup target add aarch64-linux-android x86_64-linux-android && cargo install cargo-ndk`, then `cd android && ./gradlew assembleRelease`. That builds the Rust core via `build-rust.sh`, then the APK. Release signing is set from the environment: `COMMX_KEYSTORE`, `COMMX_KEYSTORE_PASSWORD`, `COMMX_KEY_ALIAS` and `COMMX_KEY_PASSWORD`. In CI these come from the secrets `COMMX_KEYSTORE_B64` (a base64 keystore) plus the three passwords and alias.
 
 ```sh
