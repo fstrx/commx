@@ -9,6 +9,7 @@ pub mod ipc;
 pub mod keystore;
 #[cfg(feature = "native")]
 pub mod local_ipc;
+pub mod pq;
 pub mod room;
 pub mod secmem;
 pub mod text;

@@ -64,6 +64,11 @@ pub struct Setup {
     pub epoch: u32,
     /// Unix hour the host named at handover: the radio key chain starts there.
     pub start_hour: u32,
+    /// Keys shared between the host and each member, handed out over the
+    /// (hybrid post-quantum) IP channel at handover, never derived from
+    /// long-term keys. Host: `(index, key)` for every member. Member:
+    /// `(0, key)`, its key with the host.
+    pub pair_keys: Vec<(u8, Locked<32>)>,
     /// Head of the room's IP chain at handover. Every member must agree on it.
     pub ip_head: [u8; 32],
     pub kill_mode: KillMode,
@@ -233,13 +238,6 @@ fn chain_start(room_id: &RoomId, ip_head: &[u8; 32]) -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
-fn pair_key(me: &Identity, peer_dh: &[u8; 32], room_id: &RoomId) -> Locked<32> {
-    let mut m = Zeroizing::new([0u8; 48]);
-    m[..32].copy_from_slice(&*me.dh(peer_dh));
-    m[32..].copy_from_slice(room_id);
-    Locked::from_bytes(&Zeroizing::new(blake3::derive_key("commx radio pair v1", &m[..])))
-}
-
 fn be24(b: &[u8]) -> u32 {
     u32::from_be_bytes([0, b[0], b[1], b[2]])
 }
@@ -285,13 +283,15 @@ impl Radio {
             bail!("not a member of this room");
         };
         let my_idx = my_idx as u8;
-        let mut pair = HashMap::new();
+        // Host: one key per member. Member: exactly one, shared with the host.
+        let mut pair: HashMap<u8, Locked<32>> = s.pair_keys.into_iter().collect();
         if my_idx == 0 {
-            for (i, m) in s.members.iter().enumerate().skip(1) {
-                pair.insert(i as u8, pair_key(&s.me, &m.id.dh_pk, &s.room_id));
-            }
+            pair.retain(|&i, _| i != 0 && (i as usize) < s.members.len());
         } else {
-            pair.insert(0, pair_key(&s.me, &s.members[0].id.dh_pk, &s.room_id));
+            pair.retain(|&i, _| i == 0);
+            if pair.is_empty() {
+                bail!("no pair key from the host");
+            }
         }
         let head = chain_start(&s.room_id, &s.ip_head);
         let mut chain = EpochChain::from_room_key(s.epoch, s.start_hour, s.room_key.bytes());

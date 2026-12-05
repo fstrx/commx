@@ -6,6 +6,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use commx_core::chain::{call_meta_aad, file_meta_aad, msg_aad, Block, Body, Chain, ChatPlain, FileMeta, Payload};
 use commx_core::crypto::{open_sealed, RoomKey};
+use commx_core::pq::{self, KemKeyPair};
 use commx_core::voice::{open_frame, seal_frame, CallMeta};
 use rand::{rngs::OsRng, RngCore};
 use std::collections::VecDeque;
@@ -30,7 +31,8 @@ pub type Event = Value;
 
 enum Stage {
     /// Waiting for the responder's `e, ee, s, es`.
-    Handshake(Box<snow::HandshakeState>),
+    /// Also holds this handshake's ephemeral ML-KEM key pair.
+    Handshake(Box<snow::HandshakeState>, Box<KemKeyPair>),
     /// Password invite: JoinHello sent, waiting for the host to prove itself.
     HostCheck(Box<Transport>),
     /// Channel up, JoinReq sent, waiting for JoinOk.
@@ -133,12 +135,14 @@ impl Member {
         let private = Zeroizing::new(kp.private);
         let mut hs = snow::Builder::new(params).prologue(wire::NOISE_PROLOGUE).local_private_key(&private).build_initiator()?;
         let mut buf = vec![0u8; MAX_FRAME];
-        let n = hs.write_message(&[], &mut buf)?;
+        // Message 1 carries an ephemeral ML-KEM-768 public key (SPEC §7.1).
+        let kem = KemKeyPair::generate();
+        let n = hs.write_message(kem.public_bytes(), &mut buf)?;
         let mut m = Self {
             me: Identity::generate(alias),
             invite,
             pw_key,
-            stage: Stage::Handshake(Box::new(hs)),
+            stage: Stage::Handshake(Box::new(hs), Box::new(kem)),
             rx: Vec::new(),
             out: frame(&buf[..n]),
             events: Vec::new(),
@@ -270,20 +274,26 @@ impl Member {
 
     fn on_frame(&mut self, f: &[u8]) -> Result<()> {
         match std::mem::replace(&mut self.stage, Stage::Dead) {
-            Stage::Handshake(mut hs) => {
+            Stage::Handshake(mut hs, kem) => {
                 let mut buf = Zeroizing::new(vec![0u8; MAX_FRAME]);
                 let got = hs.read_message(f, &mut buf).context("handshake")?;
-                if got != wire::HANDSHAKE_SECRET_LEN {
+                if got != wire::HANDSHAKE_MSG2_PAYLOAD {
                     bail!("unexpected handshake payload (host runs another commx version?)");
                 }
-                // The browser never uses the channel secret (no UDP), but
-                // the handshake is the same for every peer.
+                let theirs = Zeroizing::new(buf[..wire::HANDSHAKE_SECRET_LEN].to_vec());
+                let kem_ss = kem
+                    .decapsulate(&buf[wire::HANDSHAKE_SECRET_LEN..got])
+                    .ok_or_else(|| anyhow!("bad ML-KEM ciphertext"))?;
                 let mut mine = Zeroizing::new([0u8; wire::HANDSHAKE_SECRET_LEN]);
                 OsRng.fill_bytes(&mut mine[..]);
                 let n = hs.write_message(&mine[..], &mut buf)?;
                 self.out.extend(frame(&buf[..n]));
                 let hash = hs.get_handshake_hash().to_vec();
-                let noise = hs.into_stateless_transport_mode()?;
+                // Hybrid keys, exactly as the daemon derives them. The
+                // browser has no UDP path, so it only needs the Noise keys.
+                let keys = pq::channel_keys(&hash, &theirs, &mine[..], &kem_ss);
+                let mut noise = hs.into_stateless_transport_mode()?;
+                noise.rekey_manually(Some(&keys.i2r[..]), Some(&keys.r2i[..]));
                 let mut t = Transport { noise, tx_nonce: 0, rx_nonce: 0, hash };
                 if self.pw_key.is_some() {
                     // Nothing derived from the password goes out until the

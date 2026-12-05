@@ -201,7 +201,7 @@ Limits: text is plaintext while it's on screen. Your terminal emulator holds wha
 | piece | what |
 |---|---|
 | alias | Ed25519 + X25519. Each alias has its own keys, so aliases are unlinkable. |
-| transport | Noise `XX_25519_ChaChaPoly_BLAKE2s` with a fresh node key per run. Aliases sign the handshake hash (channel binding). |
+| transport | Noise `XX_25519_ChaChaPoly_BLAKE2s` with a fresh node key per run, plus an ML-KEM-768 exchange in the handshake: channel keys need both, so traffic recorded today stays sealed against a future quantum computer. Aliases sign the handshake hash (channel binding). |
 | room | XChaCha20-Poly1305 room key, sealed to each member and rotated on removal. |
 | "blockchain" | Per-room hash chain, double-signed (author + host). Members reject gaps, reorders, forgeries and splices, and nuke the room if verification fails. It lives only in RAM. |
 | password invites | Argon2id (19 MiB, t=2) of the password, salted with room and token. A keyed BLAKE3 proof bound to the Noise handshake hash, sent only after the host signs that same channel. |

@@ -16,6 +16,9 @@ chacha20poly1305.workspace = true
 blake3.workspace = true
 argon2.workspace = true
 zeroize.workspace = true
+# ML-KEM-768 (FIPS 203), formally verified (Cryspen). We pass our own randomness,
+# so it needs no RNG of its own and builds for WebAssembly too.
+libcrux-ml-kem = { version = "0.0.12", default-features = false, features = ["mlkem768"] }
 data-encoding.workspace = true
 hex.workspace = true
 directories = { workspace = true, optional = true }

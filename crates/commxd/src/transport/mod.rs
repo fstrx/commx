@@ -8,7 +8,11 @@ pub mod tor;
 
 use anyhow::{anyhow, bail, Context, Result};
 use commx_core::secmem::Locked;
-use commx_core::wire::{self, WireMsg, HANDSHAKE_SECRET_LEN, NOISE_PROLOGUE, REKEY_EVERY};
+use commx_core::pq::{self, KemKeyPair, KEM_CT_LEN};
+use commx_core::wire::{
+    self, WireMsg, HANDSHAKE_MSG1_PAYLOAD, HANDSHAKE_MSG2_PAYLOAD, HANDSHAKE_MSG3_PAYLOAD, HANDSHAKE_SECRET_LEN,
+    NOISE_PROLOGUE, REKEY_EVERY,
+};
 use rand::{rngs::OsRng, RngCore};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -231,7 +235,8 @@ pub struct Conn {
     /// Unique per channel; aliases sign it to prove who's on the other end.
     /// Public: anyone who saw the handshake can compute it.
     pub handshake_hash: Vec<u8>,
-    /// Known only to the two ends (see `wire::channel_secret`).
+    /// Known only to the two ends: derived from the hybrid X25519 + ML-KEM
+    /// handshake (see `pq::channel_keys`).
     pub secret: Locked<32>,
 }
 
@@ -281,23 +286,47 @@ pub async fn handshake(stream: Box<dyn Stream>, key: &NodeKey, initiator: bool) 
     let mut mine = Zeroizing::new([0u8; HANDSHAKE_SECRET_LEN]);
     OsRng.fill_bytes(&mut mine[..]);
     let mut theirs = Zeroizing::new([0u8; HANDSHAKE_SECRET_LEN]);
+    // Initiator: an ephemeral ML-KEM key pair for this handshake only.
+    let kem = initiator.then(KemKeyPair::generate);
+    // Responder: the ciphertext it sends back in message 2.
+    let mut kem_ct: Option<[u8; KEM_CT_LEN]> = None;
+    let mut kem_ss: Option<Zeroizing<[u8; 32]>> = None;
+    let unexpected = || anyhow!("unexpected handshake payload (peer runs another commx version?)");
 
     // XX: -> e ; <- e, ee, s, es ; -> s, se
-    // Messages 2 and 3 are encrypted (forward-secret) and each carries 32
-    // random bytes from its sender; message 1 is cleartext and empty.
+    // 1: the initiator's ML-KEM public key, in the clear but bound into the
+    //    transcript. 2: the responder's 32 random bytes + ML-KEM ciphertext,
+    //    encrypted. 3: the initiator's 32 random bytes, encrypted.
     for step in 0..3 {
         let we_send = (step % 2 == 0) == initiator;
         if we_send {
-            let payload: &[u8] = if step == 0 { &[] } else { &mine[..] };
-            let n = hs.write_message(payload, &mut buf)?;
+            let mut payload = Zeroizing::new(Vec::new());
+            match step {
+                0 => payload.extend_from_slice(kem.as_ref().ok_or_else(unexpected)?.public_bytes()),
+                1 => {
+                    payload.extend_from_slice(&mine[..]);
+                    payload.extend_from_slice(&kem_ct.ok_or_else(unexpected)?);
+                }
+                _ => payload.extend_from_slice(&mine[..]),
+            }
+            let n = hs.write_message(&payload, &mut buf)?;
             write_frame(&mut w, &buf[..n]).await?;
         } else {
             let msg = read_frame(&mut r).await?;
             let n = hs.read_message(&msg, &mut buf)?;
             match (step, n) {
-                (0, 0) => {}
-                (1 | 2, HANDSHAKE_SECRET_LEN) => theirs.copy_from_slice(&buf[..n]),
-                _ => bail!("unexpected handshake payload (peer runs another commx version?)"),
+                (0, HANDSHAKE_MSG1_PAYLOAD) => {
+                    let (ct, ss) = pq::encapsulate(&buf[..n]).ok_or_else(|| anyhow!("peer sent a bad ML-KEM key"))?;
+                    kem_ct = Some(ct);
+                    kem_ss = Some(ss);
+                }
+                (1, HANDSHAKE_MSG2_PAYLOAD) => {
+                    theirs.copy_from_slice(&buf[..HANDSHAKE_SECRET_LEN]);
+                    let kp = kem.as_ref().ok_or_else(unexpected)?;
+                    kem_ss = Some(kp.decapsulate(&buf[HANDSHAKE_SECRET_LEN..n]).ok_or_else(unexpected)?);
+                }
+                (2, HANDSHAKE_MSG3_PAYLOAD) => theirs.copy_from_slice(&buf[..n]),
+                _ => return Err(unexpected()),
             }
         }
     }
@@ -306,8 +335,13 @@ pub async fn handshake(stream: Box<dyn Stream>, key: &NodeKey, initiator: bool) 
     }
     let handshake_hash = hs.get_handshake_hash().to_vec();
     let (resp, init) = if initiator { (&theirs, &mine) } else { (&mine, &theirs) };
-    let secret = Locked::from_bytes(&Zeroizing::new(wire::channel_secret(&handshake_hash, &resp[..], &init[..])));
-    let noise: Noise = Arc::new(std::sync::Mutex::new(hs.into_stateless_transport_mode()?));
+    let kem_ss = kem_ss.ok_or_else(unexpected)?;
+    let keys = pq::channel_keys(&handshake_hash, &resp[..], &init[..], &kem_ss);
+    let secret = Locked::from_bytes(&keys.secret);
+    let mut transport = hs.into_stateless_transport_mode()?;
+    // Replace Noise's X25519-only keys with the hybrid ones.
+    transport.rekey_manually(Some(&keys.i2r[..]), Some(&keys.r2i[..]));
+    let noise: Noise = Arc::new(std::sync::Mutex::new(transport));
     Ok(Conn {
         reader: SecureReader { io: r, noise: noise.clone(), nonce: 0 },
         writer: SecureWriter { io: w, noise, nonce: 0 },
@@ -390,6 +424,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_peer_that_skips_ml_kem_is_refused() {
+        // Right prologue, but message 1 carries no ML-KEM key: no downgrade
+        // to an X25519-only channel.
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let (ka, kb) = (NodeKey::generate().unwrap(), NodeKey::generate().unwrap());
+        let classic = async move {
+            let mut hs = snow::Builder::new(NOISE_PARAMS.parse().unwrap())
+                .prologue(NOISE_PROLOGUE)
+                .local_private_key(&ka.private)
+                .build_initiator()
+                .unwrap();
+            let (_r, mut w) = tokio::io::split(a);
+            let mut buf = vec![0u8; MAX_NOISE_MSG];
+            let n = hs.write_message(&[], &mut buf).unwrap();
+            write_frame(&mut w, &buf[..n]).await.unwrap();
+        };
+        let (_, res) = tokio::join!(classic, handshake(Box::new(b), &kb, false));
+        let err = res.err().expect("responder must refuse").to_string();
+        assert!(err.contains("unexpected handshake payload"), "{err}");
+    }
+
+    #[tokio::test]
     async fn other_protocol_versions_fail_the_handshake() {
         let (a, b) = tokio::io::duplex(1 << 16);
         let (ka, kb) = (NodeKey::generate().unwrap(), NodeKey::generate().unwrap());
@@ -403,8 +459,12 @@ mod tests {
             let mut buf = vec![0u8; MAX_NOISE_MSG];
             let n = hs.write_message(&[], &mut buf).unwrap();
             write_frame(&mut w, &buf[..n]).await.unwrap();
-            let msg = read_frame(&mut r).await.unwrap();
-            hs.read_message(&msg, &mut buf).is_err()
+            // Today's node hangs up at message 1 (no ML-KEM key); a node on
+            // another prologue would fail message 2. Either way: no channel.
+            match read_frame(&mut r).await {
+                Err(_) => true,
+                Ok(msg) => hs.read_message(&msg, &mut buf).is_err(),
+            }
         };
         let (old_failed, new) = tokio::join!(old, handshake(Box::new(b), &kb, false));
         assert!(old_failed);

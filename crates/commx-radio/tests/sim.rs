@@ -62,8 +62,16 @@ fn names(n: usize) -> Vec<String> {
 fn setups(o: &Opts, ids: &[Arc<Identity>]) -> Vec<Setup> {
     let key = Locked::<32>::random();
     let members: Vec<Member> = ids.iter().map(|i| Member { name: i.name.clone(), id: i.public() }).collect();
+    // What the host hands out over IP at handover: one key per member.
+    let pairs: Vec<(u8, Locked<32>)> = (1..ids.len() as u8).map(|i| (i, Locked::random())).collect();
     ids.iter()
-        .map(|me| Setup {
+        .enumerate()
+        .map(|(i, me)| Setup {
+            pair_keys: if i == 0 {
+                pairs.clone()
+            } else {
+                pairs.iter().filter(|(j, _)| *j as usize == i).map(|(_, k)| (0, k.clone())).collect()
+            },
             room_id: [5; 16],
             me: me.clone(),
             members: members.clone(),
@@ -356,6 +364,7 @@ fn equivocating_host_is_caught_by_members() {
         epoch: s[0].epoch,
         start_hour: s[0].start_hour,
         ip_head: s[0].ip_head,
+        pair_keys: s[0].pair_keys.clone(),
         kill_mode: s[0].kill_mode,
         grace_ms: s[0].grace_ms,
         lora: s[0].lora,

@@ -63,6 +63,17 @@ Reviewing what a captured packet, or a node seized mid-session, gives away. **M7
 
 Also new in this round: every frame is padded to a few fixed sizes (README → Network), and the radio profile gained hourly key ratchets and fixed packet sizes.
 
+## Post-quantum (v0.7.0)
+
+**Breaking change: every node in a room must run v0.7.0 or later.** The channel handshake changed (prologue `commx-noise-v3`), and older nodes fail it with a version error.
+
+- **What's protected:** traffic recorded today against decryption by a future quantum computer ("harvest now, decrypt later"). Every connection's keys now come from X25519 *and* ML-KEM-768, so breaking one isn't enough.
+  - Room keys are still sealed with X25519, but those boxes only ever travel inside a hybrid channel.
+  - The UDP voice keys come from the hybrid channel secret.
+  - Radio pairwise keys used to be derived from the two aliases' static X25519 keys. They're now random per member and handed out over the hybrid channel at handover.
+- **Not covered:** authentication. Ed25519 still signs everything, so a quantum computer that exists *during* a room could impersonate someone. One built later gains nothing from old signatures. ML-DSA signatures are the planned next step.
+- **Implementation:** ML-KEM-768 from Cryspen's `libcrux-ml-kem`, which is formally verified for correctness and panic freedom. The browser member runs the same handshake in WebAssembly. A peer that skips the ML-KEM payloads is refused, so there's no downgrade to X25519 only.
+
 ## Fault containment
 
 A daemon crash is a denial of service against every room on that node, since the kill switch nukes them all. So the daemon treats "a peer can crash me" as a security bug:

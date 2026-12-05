@@ -161,29 +161,49 @@ frame = BE32(len) || bytes      ; len ≤ 65535
 ```
 
 The dialer is the Noise initiator. The handshake is `XX` with prologue
-`"commx-noise-v2"`, using each side's node key as static key:
+`"commx-noise-v3"`, using each side's node key as static key, plus an
+ML-KEM-768 (FIPS 203) exchange carried in the payloads, which makes the
+channel **hybrid post-quantum**:
 
 ```
--> e                      ; payload empty
-<- e, ee, s, es           ; payload r_resp (32 random bytes)
--> s, se                  ; payload r_init (32 random bytes)
+-> e                      ; payload ek            (ML-KEM-768 encapsulation key, 1184 bytes, fresh per handshake)
+<- e, ee, s, es           ; payload r_resp || ct  (32 random bytes + ML-KEM ciphertext, 1088 bytes)
+-> s, se                  ; payload r_init        (32 random bytes)
 ```
+
+- Message 1 is not encrypted, but `ek` is public, and Noise mixes it into
+  the handshake hash, so it is bound to the transcript.
+- The responder checks `ek` (FIPS 203 modulus check) and encapsulates to it:
+  `(ct, kem_ss) = Encaps(ek)`. The initiator gets `kem_ss = Decaps(dk, ct)`.
+- Messages 2 and 3 are encrypted under X25519-derived Noise keys, so
+  `r_resp` and `r_init` are known only to the two ends, as is `kem_ss`.
+
+```
+channel_secret = BLAKE3_derive_key("commx channel secret v3", h || r_resp || r_init || kem_ss)
+k_i2r          = BLAKE3_derive_key("commx channel i2r v3", channel_secret)
+k_r2i          = BLAKE3_derive_key("commx channel r2i v3", channel_secret)
+```
+
+Both sides then replace Noise's transport keys with `k_i2r` and `k_r2i`
+(Noise `REKEY`-style replacement of each direction's key). Recovering the
+channel keys needs both `kem_ss` (ML-KEM) and `r_resp` / `r_init` (protected
+by X25519). An attacker who records the traffic and later breaks X25519
+with a quantum computer still faces ML-KEM; one who breaks ML-KEM still
+faces X25519.
 
 A different prologue (an older or newer channel version) fails the handshake
 outright, so mismatched peers never get a half-working connection. Any other
-payload length aborts too. Messages 2 and 3 are encrypted, so `r_resp` and
-`r_init` are known only to the two ends:
-
-```
-channel_secret = BLAKE3_derive_key("commx channel secret v2", h || r_resp || r_init)
-```
+payload length aborts too, so there is no downgrade to an X25519-only channel.
 
 The handshake hash `h` is **not** secret: anyone who records the handshake
 can recompute it. It serves only as channel binding (below). Keys outside
 Noise (the UDP path, §13.4) come from `channel_secret`.
 
-**Re-keying.** Each direction calls Noise `REKEY` (Noise spec §11.3) on its
-cipher after every 64 frames: after the frame with nonce 63, 127, and so on.
+**Implementation.** ML-KEM-768 is Cryspen's formally verified `libcrux-ml-kem`.
+The browser member runs the same code compiled to WebAssembly.
+
+**Re-keying.** Starting from those keys, each direction calls Noise `REKEY`
+(Noise spec §11.3) on its cipher after every 64 frames: after the frame with nonce 63, 127, and so on.
 Both ends count frames, so no signalling is needed. A cipher key taken from
 a running node opens at most the last 64 frames in that direction; with
 heartbeats every ≤5 s, an idle link re-keys at least every ~5 minutes.
@@ -263,7 +283,7 @@ fingerprint is shown next to the invite, to be compared out of band.
 | 11 | `JoinHello` | M→H | `room_id`, `token: [16]` |
 | 12 | `HostProof` | H→M | `host: MemberInfo`, `sig` |
 | 13 | `JoinReqPw` | M→H | `room_id`, `token: [16]`, `member: MemberInfo`, `sig`, `proof: [32]` |
-| 14 | `RadioGo` | H→M | `room_id`, `head: [32]`, `grace_secs: u64`, `hour: u32`, `sig` (§18.2) |
+| 14 | `RadioGo` | H→M | `room_id`, `head: [32]`, `grace_secs: u64`, `hour: u32`, `pair_key: [32]`, `sig` (§18.2) |
 
 Signatures (`sig`, `host_sig`) are `Vec<u8>` holding 64 bytes. A node MUST
 ignore messages that make no sense for the peer's role (for example a
@@ -577,7 +597,7 @@ host's TCP port, keyed from the channel secret (§7.1), with one key chain per
 direction:
 
 ```
-path_id   = BLAKE3_derive_key("commx udp id v2",  channel_secret)[0..8]
+path_id   = BLAKE3_derive_key("commx udp id v2",  channel_secret)[0..8]   ; channel_secret is v3 (§7.1)
 K_i2r[0]  = BLAKE3_derive_key("commx udp i2r v2", channel_secret)   ; member → host
 K_r2i[0]  = BLAKE3_derive_key("commx udp r2i v2", channel_secret)   ; host → member
 K[n+1]    = BLAKE3_derive_key("commx udp ratchet v2", K[n])
@@ -622,6 +642,16 @@ the following:
 - **Confidentiality** of messages, files, call audio and room metadata (names,
   config, members) against the network, including Tor relays and anyone
   relaying the WebSocket.
+- **Post-quantum confidentiality of recorded traffic** ("harvest now, decrypt
+  later"): every channel key comes from a hybrid X25519 + ML-KEM-768
+  exchange (§7.1), and everything sealed with X25519 inside a room (room keys
+  for joins and re-keys, §11) only ever travels inside such a channel. Radio
+  keys derive from the room key and from pairwise keys handed out over those
+  channels.
+- **Not post-quantum: authentication.** Ed25519 signs aliases, entries and
+  channel bindings. A quantum computer that exists *during* a room could
+  impersonate a host or member; one that comes later gains nothing from the
+  signatures. ML-DSA is the planned fix.
 - **Host authentication**: a joiner talks to the alias pinned in its invite,
   or aborts.
 - **Member authentication**: the host knows which alias is on each
@@ -729,8 +759,10 @@ header, CRC on, 8-symbol preamble):
   is together. Joining over the air is out of scope for now, and so is
   joining a room that is already on radio.
 - **Handover.** The host sends every member
-  `RadioGo { room_id, head, grace_secs, hour, sig }` over IP, where `head`
-  is its IP chain head, `hour` its current unix hour, and `sig` signs
+  `RadioGo { room_id, head, grace_secs, hour, pair_key, sig }` over IP, where
+  `head` is its IP chain head, `hour` its current unix hour, `pair_key` that
+  member's fresh pairwise key (different in each member's copy, and not
+  signed: the channel authenticates it), and `sig` signs
   `"commx-radio-go-v1:" || room_id || head || BE64(grace_secs) || BE32(hour)`.
   It then drops its IP peers. A member that verifies the signature MUST check
   `head` against its own chain head and nuke on mismatch; it also nukes if it
@@ -749,10 +781,13 @@ header, CRC on, 8-symbol preamble):
   `JoinOk.members` plus later `Join` and `Leave` blocks, so every member
   derives the same table). At most 255 members. This replaces 32-byte keys
   on the air.
-- **Pairwise keys.** Each member shares a key with the host:
-  `pair_key = BLAKE3_derive_key("commx radio pair v1", X25519(member, host) || room_id)`.
-  It authenticates cheap control packets (beats, repair requests) that only
-  the host needs to check, and carries the new room key during re-keying.
+- **Pairwise keys.** Each member shares a key with the host: 32 random bytes
+  the host makes per member at handover and sends in that member's
+  `RadioGo`, over its (hybrid post-quantum) channel. It is never derived from
+  long-term keys, so recorded radio traffic doesn't fall to a later attack
+  on X25519. It authenticates cheap control packets (beats, repair requests)
+  that only the host needs to check, and carries the new room key during
+  re-keying.
 
 ### 18.3 Packet format
 

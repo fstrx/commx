@@ -58,8 +58,9 @@ Dependencies point one way: `commx-core` ← everything; `commx-radio` ←
    [`crypto.rs`](crates/commx-core/src/crypto.rs)**: aliases (Ed25519 + X25519), room
    keys, sealed boxes.
 4. **[`commxd/src/transport/mod.rs`](crates/commxd/src/transport/mod.rs)**: the Noise
-   handshake (`handshake`), framing, padding and re-keying
-   (`SecureWriter::send` / `SecureReader::recv`).
+   handshake (`handshake`), with the ML-KEM payloads from
+   [`commx-core/src/pq.rs`](crates/commx-core/src/pq.rs) that make it hybrid post-quantum;
+   then framing, padding and re-keying (`SecureWriter::send` / `SecureReader::recv`).
 5. **[`commxd/src/net.rs`](crates/commxd/src/net.rs)**: the two sides of joining:
    `handle_inbound` (host) and `join` (member). Then `reader_loop` / `writer_task`,
    which run for the life of a connection.
@@ -144,7 +145,7 @@ a panic costs at most one room, never the daemon.
 | boundary | entry point | what guards it |
 |---|---|---|
 | Network, before auth | `net.rs::handle_inbound`, `web.rs::sniff` / `read_head` | pre-auth connection cap, handshake timeouts, frame size limits |
-| Noise channel | `transport/mod.rs::handshake` | prologue `commx-noise-v2`, payload length checks |
+| Noise channel | `transport/mod.rs::handshake` | prologue `commx-noise-v3`, exact payload lengths, ML-KEM key validation |
 | Peer messages | `killswitch.rs::on_wire` | per-member rate limit (`allow_submit`), signature and chain checks, bounded queues (`Peer::send`) |
 | UDP datagrams | `udp.rs::on_datagram` → `UdpPath::open` | path id lookup, AEAD, ratchet window |
 | Radio packets | `commx-radio/src/room.rs::on_packet` | tag, AEAD, replay window, signatures/MACs, padding checks |

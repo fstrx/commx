@@ -64,15 +64,17 @@ pub enum WireMsg {
         /// `invite::password_proof` for this channel.
         proof: [u8; 32],
     },
-    /// Host → members: the room continues on the radio profile (SPEC §18)
+    /// Host → each member: the room continues on the radio profile (SPEC §18)
     /// from chain head `head`, its key chain starting at unix hour `hour`.
-    /// Signed with `radio_go_bytes`.
-    RadioGo { room_id: RoomId, head: [u8; 32], grace_secs: u64, hour: u32, sig: Vec<u8> },
+    /// `pair_key` is this member's key with the host, fresh per member and
+    /// secret: it isn't covered by `sig`, the channel authenticates it.
+    /// `sig` signs `radio_go_bytes`.
+    RadioGo { room_id: RoomId, head: [u8; 32], grace_secs: u64, hour: u32, pair_key: [u8; 32], sig: Vec<u8> },
 }
 
 /// Noise prologue. Peers speaking a different channel version fail the
-/// handshake outright instead of breaking later.
-pub const NOISE_PROLOGUE: &[u8] = b"commx-noise-v2";
+/// handshake outright instead of breaking later. v3: hybrid X25519 + ML-KEM-768.
+pub const NOISE_PROLOGUE: &[u8] = b"commx-noise-v3";
 
 /// Each direction re-keys its Noise cipher (Noise §11.3) after this many
 /// frames, so a key taken from a running node opens at most the last few
@@ -82,18 +84,14 @@ pub const REKEY_EVERY: u64 = 64;
 /// Bytes of fresh randomness each side puts in its encrypted handshake payload.
 pub const HANDSHAKE_SECRET_LEN: usize = 32;
 
-/// A per-channel secret for keys outside Noise (the UDP voice path).
-///
-/// The handshake hash is *not* secret: an eavesdropper can recompute it from
-/// the handshake messages. This mixes in both sides' encrypted handshake
-/// payloads, which only the two ends ever see.
-pub fn channel_secret(handshake_hash: &[u8], responder_rand: &[u8], initiator_rand: &[u8]) -> [u8; 32] {
-    let mut h = blake3::Hasher::new_derive_key("commx channel secret v2");
-    h.update(handshake_hash);
-    h.update(responder_rand);
-    h.update(initiator_rand);
-    *h.finalize().as_bytes()
-}
+/// Handshake payloads (SPEC §7.1):
+/// message 1 = ML-KEM-768 public key (cleartext, bound into the transcript);
+/// message 2 = 32 random bytes + ML-KEM ciphertext (encrypted);
+/// message 3 = 32 random bytes (encrypted).
+/// Keys come from `pq::channel_keys`.
+pub const HANDSHAKE_MSG1_PAYLOAD: usize = crate::pq::KEM_PK_LEN;
+pub const HANDSHAKE_MSG2_PAYLOAD: usize = HANDSHAKE_SECRET_LEN + crate::pq::KEM_CT_LEN;
+pub const HANDSHAKE_MSG3_PAYLOAD: usize = HANDSHAKE_SECRET_LEN;
 
 pub fn channel_binding(handshake_hash: &[u8], role: &str) -> Vec<u8> {
     let mut v = b"commx-chan-v1:".to_vec();
