@@ -28,10 +28,15 @@ Tor mode needs a `tor` binary on your PATH. On macOS that's `brew install tor`; 
 
 ### Windows
 
-1. Get `commx-windows-x86_64.zip` from a release (built by CI), or build it yourself with `cargo build --release`.
-2. Run `powershell -ExecutionPolicy Bypass -File install-windows.ps1`. This installs to `%LOCALAPPDATA%\commx`, starts `commxd` hidden at logon and adds `commx` to your PATH.
-3. Open a new terminal (Windows Terminal recommended) and run `commx`.
-4. For Tor mode, install the Tor Expert Bundle. Then add `--tor --tor-bin C:\path\to\tor.exe` to the `commxd` Startup shortcut.
+1. Get `commx-windows-x86_64.zip` from a release, and unzip it.
+2. Double-click one of:
+   - **`install-with-tor.cmd`** (recommended): also downloads the Tor Expert Bundle from torproject.org, checks it against a pinned SHA-256, and runs commx over Tor.
+   - **`install.cmd`**: direct connections only.
+3. Open **commx** from the Start menu (it uses Windows Terminal when you have it), or run `commx` in a new terminal.
+
+No admin rights needed. It installs to `%LOCALAPPDATA%\commx`, starts `commxd` hidden at logon, and adds `commx` to your PATH and the Start menu. Running an installer again upgrades in place and keeps your mode (Tor or direct); it stops the running `commxd` first, which ends any live rooms. **`uninstall.cmd`** removes everything except your saved aliases, which stay in `%APPDATA%\commx` until you delete them.
+
+The same script takes options from PowerShell: `powershell -ExecutionPolicy Bypass -File install-windows.ps1 [-Tor | -NoTor] [-TorBundle <file>] [-TorVersion <v> -TorSha256 <hash>] [-NoStart] [-Uninstall]`. Use `-TorBundle` for a Tor bundle you downloaded yourself, and `-TorVersion` with `-TorSha256` (from that release's `sha256sums-signed-build.txt`) for a newer Tor than the pinned one.
 
 ### Android
 

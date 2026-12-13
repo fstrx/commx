@@ -25,6 +25,47 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      - name: Windows installer (with Tor, upgrade, uninstall)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          function Install([string[]]$opts) {
+            powershell -NoProfile -ExecutionPolicy Bypass -File dist/install-windows.ps1 @opts
+            if ($LASTEXITCODE -ne 0) { throw "installer failed: $opts" }
+          }
+          function Startup-Args {
+            $p = Join-Path ([Environment]::GetFolderPath("Startup")) "commxd.lnk"
+            (New-Object -ComObject WScript.Shell).CreateShortcut($p).Arguments
+          }
+          cargo build --workspace
+          if ($LASTEXITCODE -ne 0) { throw "build failed" }
+          $bin = Join-Path $env:LOCALAPPDATA "commx\bin"
+
+          # Fresh install in Tor mode: downloads the pinned bundle and checks its SHA-256.
+          Install @("-From", "target/debug", "-Tor", "-NoStart")
+          foreach ($f in "commxd.exe", "commx.exe") {
+            if (-not (Test-Path (Join-Path $bin $f))) { throw "$f wasn't installed" }
+          }
+          if ((Startup-Args) -notmatch "--tor-bin") { throw "Startup shortcut isn't in Tor mode: $(Startup-Args)" }
+          $tor = Get-ChildItem (Join-Path $env:LOCALAPPDATA "commx\tor") -Filter tor.exe -Recurse | Select-Object -First 1
+          & $tor.FullName --version
+          if ($LASTEXITCODE -ne 0) { throw "tor.exe doesn't run" }
+
+          # Upgrade with no mode flag keeps Tor; -NoTor turns it off.
+          Install @("-From", "target/debug", "-NoStart")
+          if ((Startup-Args) -notmatch "--tor-bin") { throw "upgrade dropped Tor mode" }
+          Install @("-From", "target/debug", "-NoTor", "-NoStart")
+          if ((Startup-Args) -match "--tor") { throw "-NoTor left Tor mode on" }
+
+          # A tampered bundle is refused.
+          $bad = Join-Path $env:RUNNER_TEMP "bad.tar.gz"
+          Set-Content $bad "not tor"
+          powershell -NoProfile -ExecutionPolicy Bypass -File dist/install-windows.ps1 -From target/debug -NoStart -Tor -TorBundle $bad -TorVersion 0.0.0 -TorSha256 0000000000000000000000000000000000000000000000000000000000000000
+          if ($LASTEXITCODE -eq 0) { throw "a bundle with the wrong checksum was accepted" }
+
+          Install @("-Uninstall")
+          if (Test-Path $bin) { throw "uninstall left $bin behind" }
 
   android:
     runs-on: ubuntu-latest
@@ -108,7 +149,7 @@ jobs:
           cp target/release/commxd${{ matrix.ext }} target/release/commx${{ matrix.ext }} out/commx-${{ matrix.name }}/
           cp README.md out/commx-${{ matrix.name }}/
           cp -r web/dist out/commx-${{ matrix.name }}/web
-          if [ "${{ matrix.ext }}" = ".exe" ]; then cp dist/install-windows.ps1 out/commx-${{ matrix.name }}/; else cp dist/*.plist dist/*.service out/commx-${{ matrix.name }}/; fi
+          if [ "${{ matrix.ext }}" = ".exe" ]; then cp dist/install-windows.ps1 dist/*.cmd out/commx-${{ matrix.name }}/; else cp dist/*.plist dist/*.service out/commx-${{ matrix.name }}/; fi
           cd out && 7z a ../commx-${{ matrix.name }}.zip commx-${{ matrix.name }} >/dev/null 2>&1 || zip -r ../commx-${{ matrix.name }}.zip commx-${{ matrix.name }}
       - uses: softprops/action-gh-release@v2
         with:
