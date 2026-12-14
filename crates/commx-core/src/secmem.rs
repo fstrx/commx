@@ -252,18 +252,40 @@ impl<R: tokio::io::AsyncRead + Unpin> ZLines<R> {
 }
 
 /// Process-level hardening. Call first thing in `main`.
-pub fn harden_process() {
+/// Returns the steps that failed, with the OS error, so the caller can warn.
+#[must_use = "a failed hardening step means keys can leak; report it"]
+pub fn harden_process() -> Vec<(&'static str, std::io::Error)> {
+    let mut failed = Vec::new();
     #[cfg(unix)]
     unsafe {
+        use std::io::Error;
         // Core dumps would contain keys and plaintext.
         let zero = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
-        libc::setrlimit(libc::RLIMIT_CORE, &zero);
+        if libc::setrlimit(libc::RLIMIT_CORE, &zero) != 0 {
+            failed.push(("core dumps", Error::last_os_error()));
+        } else {
+            // trust but verify, read the limit back
+            let mut now = libc::rlimit { rlim_cur: 1, rlim_max: 1 };
+            if libc::getrlimit(libc::RLIMIT_CORE, &mut now) != 0 {
+                failed.push(("core dumps", Error::last_os_error()));
+            } else if now.rlim_cur != 0 {
+                failed.push(("core dumps", Error::other("RLIMIT_CORE still nonzero")));
+            }
+        }
         // Linux: no ptrace/proc-mem access from same-uid processes, no dumps.
         #[cfg(target_os = "linux")]
-        libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+        {
+            if libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0 {
+                failed.push(("not dumpable", Error::last_os_error()));
+            } else if libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) != 0 {
+                failed.push(("not dumpable", Error::other("process still dumpable")));
+            }
+        }
         // macOS release builds: refuse debugger attach.
         #[cfg(all(target_os = "macos", not(debug_assertions)))]
-        libc::ptrace(libc::PT_DENY_ATTACH, 0, std::ptr::null_mut(), 0);
+        if libc::ptrace(libc::PT_DENY_ATTACH, 0, std::ptr::null_mut(), 0) != 0 {
+            failed.push(("deny debugger", Error::last_os_error()));
+        }
     }
     #[cfg(windows)]
     unsafe {
@@ -273,6 +295,7 @@ pub fn harden_process() {
         // No Windows Error Reporting crash dialog / dump on fault.
         SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     }
+    failed
 }
 
 #[cfg(test)]
@@ -317,5 +340,14 @@ mod tests {
         assert_eq!(&**z.next_line().await.unwrap().unwrap(), b"one");
         assert_eq!(&**z.next_line().await.unwrap().unwrap(), b"two");
         assert!(z.next_line().await.unwrap().is_none());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn harden_disables_core_dumps() {
+        let failed = harden_process();
+        assert!(failed.is_empty(), "{failed:?}");
+        let mut r = libc::rlimit { rlim_cur: 1, rlim_max: 1 };
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut r) }, 0);
+        assert_eq!(r.rlim_cur, 0);
     }
 }

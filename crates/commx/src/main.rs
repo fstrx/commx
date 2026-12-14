@@ -63,7 +63,9 @@ async fn send(w: &mut Writer, req: &IpcRequest) -> Result<()> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    commx_core::secmem::harden_process();
+    for (step, err) in commx_core::secmem::harden_process() {
+        eprintln!("commx: hardening failed: {step}: {err}");
+    }
     let args = Args::parse();
     let endpoint = args
         .socket

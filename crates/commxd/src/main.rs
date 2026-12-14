@@ -110,7 +110,9 @@ fn detach() -> Result<()> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    commx_core::secmem::harden_process();
+    for (step, err) in commx_core::secmem::harden_process() {
+        eprintln!("commxd: hardening failed: {step}: {err}");
+    }
     commxd::install_panic_hook();
     let args = Args::parse();
     #[cfg(windows)]

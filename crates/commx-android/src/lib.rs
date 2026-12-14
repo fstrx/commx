@@ -340,7 +340,9 @@ mod jni_api {
             if bridge().is_some() {
                 return Ok(());
             }
-            commx_core::secmem::harden_process();
+            // no stderr on Android, so nowhere to report failures. each app runs
+            // under its own uid, which keeps other apps from attaching.
+            let _ = commx_core::secmem::harden_process();
             commxd::install_panic_hook();
             init_android_context(&mut env, &context)?;
             let b = Bridge::start(StartOptions { data_dir: data_dir.into(), listen, no_udp: no_udp == JNI_TRUE })?;
