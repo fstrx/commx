@@ -7,8 +7,8 @@
 pub mod tor;
 
 use anyhow::{anyhow, bail, Context, Result};
-use commx_core::secmem::Locked;
 use commx_core::pq::{self, KemKeyPair, KEM_CT_LEN};
+use commx_core::secmem::Locked;
 use commx_core::wire::{
     self, WireMsg, HANDSHAKE_MSG1_PAYLOAD, HANDSHAKE_MSG2_PAYLOAD, HANDSHAKE_MSG3_PAYLOAD, HANDSHAKE_SECRET_LEN,
     NOISE_PROLOGUE, REKEY_EVERY,
@@ -17,8 +17,8 @@ use rand::{rngs::OsRng, RngCore};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::net::{TcpListener, TcpStream};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::net::{TcpListener, TcpStream};
 use zeroize::Zeroizing;
 
 const NOISE_PARAMS: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
@@ -54,7 +54,8 @@ impl Net {
     }
 
     pub fn tor(key: NodeKey, local_port: u16) -> Self {
-        let mode = Mode::Tor { tor: std::sync::RwLock::new(None), status: std::sync::Mutex::new("tor starting".into()) };
+        let mode =
+            Mode::Tor { tor: std::sync::RwLock::new(None), status: std::sync::Mutex::new("tor starting".into()) };
         Self { key, local_port, mode }
     }
 
@@ -278,8 +279,7 @@ async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, bytes: &[u8]) -> Result<(
 }
 
 pub async fn handshake(stream: Box<dyn Stream>, key: &NodeKey, initiator: bool) -> Result<Conn> {
-    let builder =
-        snow::Builder::new(NOISE_PARAMS.parse()?).prologue(NOISE_PROLOGUE).local_private_key(&key.private);
+    let builder = snow::Builder::new(NOISE_PARAMS.parse()?).prologue(NOISE_PROLOGUE).local_private_key(&key.private);
     let mut hs = if initiator { builder.build_initiator()? } else { builder.build_responder()? };
     let (mut r, mut w) = tokio::io::split(stream);
     let mut buf = Zeroizing::new(vec![0u8; MAX_NOISE_MSG]);

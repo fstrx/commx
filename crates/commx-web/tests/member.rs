@@ -191,7 +191,10 @@ fn garbage_from_the_network_ends_the_room_without_panicking() {
 
 async fn pw_room(host: &mut Host, room: &str, pw: &str) -> String {
     host.req(json!({"op": "invite_password", "room_id": room, "password": pw}));
-    host.expect("pw invite", |v| v["ev"] == "invite_code" && v["reusable"] == true).await["code"].as_str().unwrap().to_string()
+    host.expect("pw invite", |v| v["ev"] == "invite_code" && v["reusable"] == true).await["code"]
+        .as_str()
+        .unwrap()
+        .to_string()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -254,10 +257,7 @@ async fn web_member_receives_a_file_and_verifies_it() {
     let src = std::env::temp_dir().join(format!("cx-web-{}-frecv.bin", std::process::id()));
     std::fs::write(&src, &data).unwrap();
     host.req(json!({"op": "send_file", "room_id": room, "path": src.to_str().unwrap()}));
-    let e = pump(&mut m, &mut sock, "file ready", |e| {
-        e["ev"] == "files" && e["list"][0]["ready"] == true
-    })
-    .await;
+    let e = pump(&mut m, &mut sock, "file ready", |e| e["ev"] == "files" && e["list"][0]["ready"] == true).await;
     assert_eq!(e["list"][0]["name"], src.file_name().unwrap().to_str().unwrap());
     assert_eq!(m.file_bytes(1).unwrap(), data);
     assert!(m.file_bytes(2).is_none());
@@ -304,7 +304,10 @@ async fn web_member_starts_a_call_and_talks_both_ways() {
     let (mut host, mut m, mut sock, room) = joined_member("call").await;
     m.start_call().unwrap();
     pump(&mut m, &mut sock, "in the call", |e| e["ev"] == "call" && e["call"]["joined"] == true).await;
-    host.expect("call started", |v| v["ev"] == "line" && v["line"]["text"].as_str().unwrap().contains("webby started a call")).await;
+    host.expect("call started", |v| {
+        v["ev"] == "line" && v["line"]["text"].as_str().unwrap().contains("webby started a call")
+    })
+    .await;
     host.req(json!({"op": "call", "room_id": room}));
     pump(&mut m, &mut sock, "alice joined", |e| {
         e["ev"] == "call" && e["call"]["participants"].as_array().is_some_and(|p| p.len() == 2)
@@ -348,5 +351,6 @@ async fn web_member_starts_a_call_and_talks_both_ways() {
     // Leaving ends our part; the host sees it.
     m.set_in_call(false).unwrap();
     sock.write_all(&m.take_outgoing()).await.unwrap();
-    host.expect("left", |v| v["ev"] == "line" && v["line"]["text"].as_str().unwrap().contains("webby left the call")).await;
+    host.expect("left", |v| v["ev"] == "line" && v["line"]["text"].as_str().unwrap().contains("webby left the call"))
+        .await;
 }

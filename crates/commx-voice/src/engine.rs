@@ -12,8 +12,8 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::time::{Duration, Instant};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use crate::codec::{Decoder, Encoder};
@@ -203,13 +203,8 @@ impl Capture {
             let sum: f32 = self.pending[..FRAME_SAMPLES].iter().map(|s| s * s).sum();
             self.level.store((sum / FRAME_SAMPLES as f32).sqrt().to_bits(), Ordering::Relaxed);
             let muted = self.muted.load(Ordering::Relaxed);
-            let pcm: [i16; FRAME_SAMPLES] = std::array::from_fn(|i| {
-                if muted {
-                    0
-                } else {
-                    (self.pending[i].clamp(-1.0, 1.0) * 32767.0) as i16
-                }
-            });
+            let pcm: [i16; FRAME_SAMPLES] =
+                std::array::from_fn(|i| if muted { 0 } else { (self.pending[i].clamp(-1.0, 1.0) * 32767.0) as i16 });
             self.pending.drain(..FRAME_SAMPLES);
             if let Ok(pkt) = self.encoder.encode(&pcm) {
                 let _ = self.mic.send(pkt);
@@ -238,7 +233,9 @@ fn build_input(
     };
     let err = |_| {};
     let stream = match fmt {
-        SampleFormat::F32 => dev.build_input_stream::<f32, _, _>(cfg, move |d, _| cap.feed(d.iter().copied()), err, None),
+        SampleFormat::F32 => {
+            dev.build_input_stream::<f32, _, _>(cfg, move |d, _| cap.feed(d.iter().copied()), err, None)
+        }
         SampleFormat::I16 => dev.build_input_stream::<i16, _, _>(
             cfg,
             move |d, _| cap.feed(d.iter().map(|s| *s as f32 / 32768.0)),
@@ -297,10 +294,14 @@ mod tests {
     /// → jitter buffer → decode → speaking detection → mix → resample.
     #[test]
     fn playback_pipeline_mixes_and_detects_speech() {
-        let mut pb = Playback { senders: HashMap::new(), ring: VecDeque::new(), resampler: Resampler::new(SAMPLE_RATE, 44_100) };
+        let mut pb =
+            Playback { senders: HashMap::new(), ring: VecDeque::new(), resampler: Resampler::new(SAMPLE_RATE, 44_100) };
         let mut enc = Encoder::new().unwrap();
         for name in ["talker", "quiet"] {
-            pb.senders.insert(name.into(), Sender { jitter: JitterBuffer::default(), decoder: Decoder::new().unwrap(), last_loud: None });
+            pb.senders.insert(
+                name.into(),
+                Sender { jitter: JitterBuffer::default(), decoder: Decoder::new().unwrap(), last_loud: None },
+            );
         }
         for seq in 0..25u64 {
             let tone: [i16; FRAME_SAMPLES] = std::array::from_fn(|n| {

@@ -69,7 +69,8 @@ impl Tls {
             .with_single_cert(vec![der.clone()], key)
             .map_err(|e| anyhow::anyhow!("tls config: {e}"))?;
         use sha2::Digest;
-        let fingerprint = sha2::Sha256::digest(der.as_ref()).iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":");
+        let fingerprint =
+            sha2::Sha256::digest(der.as_ref()).iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":");
         Ok(Self { acceptor: tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config)), fingerprint })
     }
 
@@ -193,7 +194,13 @@ connect-src 'self'{ws}; img-src 'self' data:; base-uri 'none'; form-action 'none
     )
 }
 
-async fn respond<S: AsyncWrite + Unpin>(stream: &mut S, host: Option<&str>, status: &str, ctype: &str, body: &[u8]) -> Result<()> {
+async fn respond<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    host: Option<&str>,
+    status: &str,
+    ctype: &str,
+    body: &[u8],
+) -> Result<()> {
     let head = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n{}{SECURITY_HEADERS}Connection: close\r\n\r\n",
         body.len(),
@@ -358,7 +365,8 @@ mod tests {
 
     #[test]
     fn csp_names_own_websocket_origin_only_for_plain_hosts() {
-        assert!(csp(Some("192.168.1.19:4700")).contains("connect-src 'self' ws://192.168.1.19:4700 wss://192.168.1.19:4700;"));
+        assert!(csp(Some("192.168.1.19:4700"))
+            .contains("connect-src 'self' ws://192.168.1.19:4700 wss://192.168.1.19:4700;"));
         assert!(csp(Some("[::1]:4700")).contains("ws://[::1]:4700"));
         for evil in ["a; script-src *", "a b", "a'b", "x\r\nSet-Cookie: y", ""] {
             assert!(csp(Some(evil)).contains("connect-src 'self';"), "{evil:?}");

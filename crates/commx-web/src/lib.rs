@@ -30,7 +30,9 @@ mod js {
         #[wasm_bindgen(constructor)]
         /// `password`: for `cx2:` invites; empty string for none.
         pub fn new(invite: &str, alias: &str, password: &str) -> Result<WebMember, JsError> {
-            Member::new(invite, alias, (!password.is_empty()).then_some(password)).map(|inner| WebMember { inner }).map_err(|e| JsError::new(&format!("{e:#}")))
+            Member::new(invite, alias, (!password.is_empty()).then_some(password))
+                .map(|inner| WebMember { inner })
+                .map_err(|e| JsError::new(&format!("{e:#}")))
         }
 
         /// Does this invite (`cx2:`) need a password?

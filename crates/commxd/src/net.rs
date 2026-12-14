@@ -1,36 +1,36 @@
 //! Connection tasks: inbound joins (host side) and outbound joins (member side).
 
+use crate::files::FileState;
+use crate::state::human_size;
 use anyhow::{anyhow, bail, Context, Result};
 use commx_core::chain::{chunk_aad, Chain, FileMeta, FILE_CHUNK, MAX_FILE_SIZE};
 use commx_core::crypto::aead_encrypt;
-use commx_core::secmem::Locked;
-use rand::{rngs::OsRng, RngCore};
-use tokio::io::AsyncReadExt;
-use zeroize::Zeroizing;
-use crate::files::FileState;
-use crate::state::human_size;
 use commx_core::crypto::{open_sealed, RoomKey};
 use commx_core::identity::verify;
 use commx_core::invite::{password_key, password_proof, Invite};
 use commx_core::ipc::IpcEvent;
 use commx_core::room::MemberInfo;
-use commx_core::wire::{channel_binding, WireMsg};
+use commx_core::secmem::Locked;
 use commx_core::text::{clean, safe_file_name};
+use commx_core::wire::{channel_binding, WireMsg};
 use commx_core::RoomId;
+use rand::{rngs::OsRng, RngCore};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit};
+use zeroize::Zeroizing;
 
 use crate::files::hash_file;
-use crate::supervise::contain;
-use crate::udp::UdpPath;
 use crate::state::{
     lock, Followup, JoinAuth, Lanes, Peer, PeerKind, Role, Room, Shared, BULK_QUEUE, MAX_LINES, MEDIA_QUEUE, PEER_QUEUE,
 };
-use commx_core::secmem::SealedLog;
+use crate::supervise::contain;
 use crate::transport::{Net, SecureReader, SecureWriter};
+use crate::udp::UdpPath;
+use commx_core::secmem::SealedLog;
 
 const JOIN_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -46,10 +46,7 @@ fn lanes() -> (Lanes, LaneRx) {
 }
 
 /// Control frames first, then voice, then file chunks.
-async fn writer_task(
-    (mut ctl, mut media, mut bulk): LaneRx,
-    mut w: SecureWriter,
-) {
+async fn writer_task((mut ctl, mut media, mut bulk): LaneRx, mut w: SecureWriter) {
     loop {
         let msg = tokio::select! {
             biased;
@@ -166,7 +163,9 @@ pub async fn handle_inbound(
                 return;
             }
             match tokio::time::timeout(JOIN_TIMEOUT, reader.recv()).await {
-                Ok(Ok(WireMsg::JoinReqPw { room_id: r, token: t, member, sig, proof })) if r == room_id && t == token => {
+                Ok(Ok(WireMsg::JoinReqPw { room_id: r, token: t, member, sig, proof }))
+                    if r == room_id && t == token =>
+                {
                     (room_id, JoinAuth::Password { token, proof }, member, sig)
                 }
                 _ => return,
@@ -292,8 +291,7 @@ pub async fn join(shared: Shared, transport: Arc<Net>, code: &str, password: Opt
     // Everything the host told us about the room is displayed; scrub it.
     let mut cfg = cfg;
     cfg.name = clean(&cfg.name);
-    let members: Vec<MemberInfo> =
-        members.into_iter().map(|m| MemberInfo { name: clean(&m.name), id: m.id }).collect();
+    let members: Vec<MemberInfo> = members.into_iter().map(|m| MemberInfo { name: clean(&m.name), id: m.id }).collect();
     let host = MemberInfo { name: clean(&host.name), id: host.id };
     {
         let mut d = lock(&shared);
@@ -409,7 +407,10 @@ pub async fn send_file(
             e.state = if changed { FileState::Failed("file changed while sending".into()) } else { FileState::Sent };
         }
         let no = room.files.get(&file_id).map(|e| e.no).unwrap_or(0);
-        room.system(&ev, if changed { format!("📎 #{no} failed: file changed while sending") } else { format!("📎 #{no} sent") });
+        room.system(
+            &ev,
+            if changed { format!("📎 #{no} failed: file changed while sending") } else { format!("📎 #{no} sent") },
+        );
     }
     Ok(())
 }

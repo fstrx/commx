@@ -9,42 +9,94 @@ use crate::room::KillMode;
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum IpcRequest {
     Status,
-    Unlock { passphrase: String },
-    AliasNew { name: String, ephemeral: bool, passphrase: Option<String> },
-    AliasUse { name: String },
+    Unlock {
+        passphrase: String,
+    },
+    AliasNew {
+        name: String,
+        ephemeral: bool,
+        passphrase: Option<String>,
+    },
+    AliasUse {
+        name: String,
+    },
     AliasList,
-    RoomNew { name: String, kill_mode: KillMode, grace_secs: u64, dm: bool },
-    Invite { room_id: String },
+    RoomNew {
+        name: String,
+        kill_mode: KillMode,
+        grace_secs: u64,
+        dm: bool,
+    },
+    Invite {
+        room_id: String,
+    },
     /// Create (or replace) the room's reusable, password-protected invite.
-    InvitePassword { room_id: String, password: String },
-    InviteRevoke { room_id: String },
+    InvitePassword {
+        room_id: String,
+        password: String,
+    },
+    InviteRevoke {
+        room_id: String,
+    },
     Join {
         code: String,
         /// Needed for `cx2:` invites.
         #[serde(default)]
         password: Option<String>,
     },
-    Send { room_id: String, text: String },
-    History { room_id: String },
+    Send {
+        room_id: String,
+        text: String,
+    },
+    History {
+        room_id: String,
+    },
     /// `None` nukes everything.
-    Nuke { room_id: Option<String> },
-    SendFile { room_id: String, path: String },
-    Files { room_id: String },
+    Nuke {
+        room_id: Option<String>,
+    },
+    SendFile {
+        room_id: String,
+        path: String,
+    },
+    Files {
+        room_id: String,
+    },
     /// Export a decrypted copy of file `no` to `dest` (never overwrites).
-    SaveFile { room_id: String, no: u32, dest: String },
+    SaveFile {
+        room_id: String,
+        no: u32,
+        dest: String,
+    },
     /// Start a call in the room, or join the one already running.
-    Call { room_id: String },
-    Hangup { room_id: String },
+    Call {
+        room_id: String,
+    },
+    Hangup {
+        room_id: String,
+    },
     /// One encoded 20 ms Opus frame from this client's microphone (hex).
-    VoiceOut { room_id: String, opus: String },
+    VoiceOut {
+        room_id: String,
+        opus: String,
+    },
     /// Host: move the room onto this node's radio link (text only from then on).
-    Radio { room_id: String },
+    Radio {
+        room_id: String,
+    },
     /// Fault injection for containment tests. Only exists in debug builds.
     #[cfg(debug_assertions)]
-    DebugFault { scope: String, room_id: Option<String> },
+    DebugFault {
+        scope: String,
+        room_id: Option<String>,
+    },
     /// Send a file under a raw, unsanitized name (malicious-sender tests). Debug builds only.
     #[cfg(debug_assertions)]
-    DebugSendFileAs { room_id: String, path: String, name: String },
+    DebugSendFileAs {
+        room_id: String,
+        path: String,
+        name: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,8 +153,12 @@ pub struct ChatLine {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "ev", rename_all = "snake_case")]
 pub enum IpcEvent {
-    Ok { msg: String },
-    Error { msg: String },
+    Ok {
+        msg: String,
+    },
+    Error {
+        msg: String,
+    },
     Status {
         alias: Option<String>,
         fingerprint: Option<String>,
@@ -110,7 +166,9 @@ pub enum IpcEvent {
         power: String,
         rooms: Vec<RoomSummary>,
     },
-    Aliases { list: Vec<AliasInfo> },
+    Aliases {
+        list: Vec<AliasInfo>,
+    },
     InviteCode {
         room_id: String,
         name: String,
@@ -125,13 +183,36 @@ pub enum IpcEvent {
         #[serde(default)]
         reusable: bool,
     },
-    Room { room: RoomSummary },
-    Line { room_id: String, line: ChatLine },
-    History { room_id: String, lines: Vec<ChatLine> },
-    Nuked { room_id: String, name: String, reason: String },
-    Files { room_id: String, list: Vec<FileInfo> },
+    Room {
+        room: RoomSummary,
+    },
+    Line {
+        room_id: String,
+        line: ChatLine,
+    },
+    History {
+        room_id: String,
+        lines: Vec<ChatLine>,
+    },
+    Nuked {
+        room_id: String,
+        name: String,
+        reason: String,
+    },
+    Files {
+        room_id: String,
+        list: Vec<FileInfo>,
+    },
     /// Call state changed; `None` when there's no call in the room.
-    Call { room_id: String, call: Option<CallInfo> },
+    Call {
+        room_id: String,
+        call: Option<CallInfo>,
+    },
     /// Opus frame from someone in a call we've joined (hex).
-    VoiceIn { room_id: String, from: String, seq: u64, opus: String },
+    VoiceIn {
+        room_id: String,
+        from: String,
+        seq: u64,
+        opus: String,
+    },
 }

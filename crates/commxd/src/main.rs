@@ -78,7 +78,8 @@ async fn shutdown_signal() -> Result<()> {
     #[cfg(windows)]
     {
         use tokio::signal::windows;
-        let (mut close, mut shutdown, mut logoff) = (windows::ctrl_close()?, windows::ctrl_shutdown()?, windows::ctrl_logoff()?);
+        let (mut close, mut shutdown, mut logoff) =
+            (windows::ctrl_close()?, windows::ctrl_shutdown()?, windows::ctrl_logoff()?);
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}
             _ = close.recv() => {}

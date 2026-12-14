@@ -37,11 +37,7 @@ impl Identity {
     }
 
     fn from_keys(name: String, keys: Locked<64>) -> Self {
-        let mut id = Self {
-            name,
-            keys,
-            public: PublicIdentity { sign_pk: [0; 32], dh_pk: [0; 32] },
-        };
+        let mut id = Self { name, keys, public: PublicIdentity { sign_pk: [0; 32], dh_pk: [0; 32] } };
         id.public = PublicIdentity {
             sign_pk: id.signing_key().verifying_key().to_bytes(),
             dh_pk: DhPublic::from(&id.dh_secret()).to_bytes(),
@@ -99,14 +95,8 @@ impl PublicIdentity {
         h.update(b"commx-fp-v1");
         h.update(&self.sign_pk);
         h.update(&self.dh_pk);
-        let enc = data_encoding::BASE32_NOPAD
-            .encode(&h.finalize().as_bytes()[..10])
-            .to_lowercase();
-        enc.as_bytes()
-            .chunks(4)
-            .map(|c| std::str::from_utf8(c).unwrap())
-            .collect::<Vec<_>>()
-            .join("-")
+        let enc = data_encoding::BASE32_NOPAD.encode(&h.finalize().as_bytes()[..10]).to_lowercase();
+        enc.as_bytes().chunks(4).map(|c| std::str::from_utf8(c).unwrap()).collect::<Vec<_>>().join("-")
     }
 }
 

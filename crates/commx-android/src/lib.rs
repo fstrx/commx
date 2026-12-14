@@ -150,12 +150,9 @@ impl Bridge {
                     if text.starts_with("{\"ev\":\"voice_in\"") {
                         if let Ok(v) = serde_json::from_str::<serde_json::Value>(text) {
                             let ours = lock(&call_room).as_deref() == v["room_id"].as_str();
-                            if let (true, Some(from), Some(seq), Some(Ok(opus))) = (
-                                ours,
-                                v["from"].as_str(),
-                                v["seq"].as_u64(),
-                                v["opus"].as_str().map(hex::decode),
-                            ) {
+                            if let (true, Some(from), Some(seq), Some(Ok(opus))) =
+                                (ours, v["from"].as_str(), v["seq"].as_u64(), v["opus"].as_str().map(hex::decode))
+                            {
                                 let _ = voice_tx.send(VoiceCmd::Push { from: from.to_string(), seq, opus });
                             }
                         }
@@ -313,7 +310,9 @@ mod jni_api {
         let vm = env.get_java_vm()?;
         let ctx = env.new_global_ref(context)?;
         // cpal's AAudio backend needs the JavaVM + Context (audio routing).
-        unsafe { ndk_context::initialize_android_context(vm.get_java_vm_pointer().cast(), ctx.as_obj().as_raw().cast()) };
+        unsafe {
+            ndk_context::initialize_android_context(vm.get_java_vm_pointer().cast(), ctx.as_obj().as_raw().cast())
+        };
         std::mem::forget(ctx); // must outlive the process
         let _ = DONE.set(());
         Ok(())
@@ -374,7 +373,8 @@ mod jni_api {
         _class: JClass<'l>,
         timeout_ms: jlong,
     ) -> jstring {
-        let ev = guard(|| bridge().and_then(|b| b.next_event(Duration::from_millis(timeout_ms.max(0) as u64)))).flatten();
+        let ev =
+            guard(|| bridge().and_then(|b| b.next_event(Duration::from_millis(timeout_ms.max(0) as u64)))).flatten();
         out(&mut env, ev)
     }
 
@@ -457,7 +457,8 @@ mod tests {
     fn embedded_node_round_trip() {
         let dir = std::env::temp_dir().join(format!("cx-android-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let b = Bridge::start(StartOptions { data_dir: dir.clone(), listen: "127.0.0.1:0".into(), no_udp: true }).unwrap();
+        let b =
+            Bridge::start(StartOptions { data_dir: dir.clone(), listen: "127.0.0.1:0".into(), no_udp: true }).unwrap();
         b.send(r#"{"op":"alias_new","name":"droid","ephemeral":true,"passphrase":null}"#).unwrap();
         let v = wait(&b, "status", |v| v["ev"] == "status");
         assert_eq!(v["alias"], "droid");

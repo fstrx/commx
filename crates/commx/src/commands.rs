@@ -91,10 +91,8 @@ pub fn parse(input: &str) -> Result<Command, String> {
                     "--any-member" | "--any" => kill_mode = KillMode::AnyMember,
                     "--host-only" => kill_mode = KillMode::HostOnly,
                     "--grace" => {
-                        grace_secs = it
-                            .next()
-                            .and_then(|g| g.parse().ok())
-                            .ok_or("--grace needs a number of seconds")?;
+                        grace_secs =
+                            it.next().and_then(|g| g.parse().ok()).ok_or("--grace needs a number of seconds")?;
                     }
                     w => name.push(w),
                 }
@@ -150,10 +148,7 @@ mod tests {
             parse("/room new war room --any-member --grace 30").unwrap(),
             Command::RoomNew { name: "war room".into(), kill_mode: KillMode::AnyMember, grace_secs: 30 }
         );
-        assert_eq!(
-            parse("/alias new ghost -e").unwrap(),
-            Command::AliasNew { name: "ghost".into(), ephemeral: true }
-        );
+        assert_eq!(parse("/alias new ghost -e").unwrap(), Command::AliasNew { name: "ghost".into(), ephemeral: true });
         assert_eq!(parse("/nuke all").unwrap(), Command::Nuke { all: true });
         assert_eq!(parse("/send ~/My Docs/a.pdf").unwrap(), Command::SendFile("~/My Docs/a.pdf".into()));
         assert_eq!(parse("/save #3").unwrap(), Command::Save { no: 3, dest: None });

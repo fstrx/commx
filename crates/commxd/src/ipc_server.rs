@@ -1,23 +1,23 @@
 //! Local control socket for the TUI. Only the same unix user may connect.
 
 use anyhow::{anyhow, bail, Result};
-use commx_core::invite::{password_key, MIN_PASSWORD_CHARS};
-use rand::{rngs::OsRng, RngCore};
 use commx_core::identity::Identity;
+use commx_core::invite::{password_key, MIN_PASSWORD_CHARS};
 use commx_core::ipc::{IpcEvent, IpcRequest};
+use commx_core::local_ipc::{Listener, Reader, Writer};
 use commx_core::secmem::ZLines;
 use commx_core::text::valid_name;
 use commx_core::{keystore, parse_room_id, room_id_hex, RoomId};
+use rand::{rngs::OsRng, RngCore};
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
-use zeroize::Zeroizing;
-use commx_core::local_ipc::{Listener, Reader, Writer};
 use tokio::sync::mpsc;
+use zeroize::Zeroizing;
 
 use crate::files::FileState;
-use crate::supervise::io_backoff;
 use crate::net;
 use crate::state::{lock, Shared};
+use crate::supervise::io_backoff;
 use crate::transport::Net;
 
 const MAX_LINE: usize = 64 * 1024;
@@ -241,7 +241,14 @@ async fn handle(
             }
             let code = d.make_invite(&id)?;
             let web_link = web_link(&d, &id, &code);
-            let _ = tx.send(IpcEvent::InviteCode { room_id: room_id_hex(&id), name, code, web_link, web_cert: web_cert(&d), reusable: false });
+            let _ = tx.send(IpcEvent::InviteCode {
+                room_id: room_id_hex(&id),
+                name,
+                code,
+                web_link,
+                web_cert: web_cert(&d),
+                reusable: false,
+            });
         }
         IpcRequest::Invite { room_id } => {
             let id = room_arg(&room_id)?;
@@ -249,7 +256,14 @@ async fn handle(
             let code = d.make_invite(&id)?;
             let name = d.rooms[&id].cfg.name.clone();
             let web_link = web_link(&d, &id, &code);
-            let _ = tx.send(IpcEvent::InviteCode { room_id, name, code, web_link, web_cert: web_cert(&d), reusable: false });
+            let _ = tx.send(IpcEvent::InviteCode {
+                room_id,
+                name,
+                code,
+                web_link,
+                web_cert: web_cert(&d),
+                reusable: false,
+            });
         }
         IpcRequest::InvitePassword { room_id, password } => {
             let id = room_arg(&room_id)?;
@@ -265,7 +279,8 @@ async fn handle(
             let code = d.install_pw_invite(&id, token, key)?;
             let name = d.rooms[&id].cfg.name.clone();
             let web_link = web_link(&d, &id, &code);
-            let _ = tx.send(IpcEvent::InviteCode { room_id, name, code, web_link, web_cert: web_cert(&d), reusable: true });
+            let _ =
+                tx.send(IpcEvent::InviteCode { room_id, name, code, web_link, web_cert: web_cert(&d), reusable: true });
         }
         IpcRequest::InviteRevoke { room_id } => {
             let id = room_arg(&room_id)?;
@@ -274,7 +289,8 @@ async fn handle(
         }
         IpcRequest::Join { code, password } => {
             let password = password.map(Zeroizing::new);
-            let id = net::join(shared.clone(), transport.clone(), &code, password.as_deref().map(|p| p.as_str())).await?;
+            let id =
+                net::join(shared.clone(), transport.clone(), &code, password.as_deref().map(|p| p.as_str())).await?;
             ok(tx, format!("joined {}", &room_id_hex(&id)[..8]));
         }
         IpcRequest::Send { room_id, text } => {

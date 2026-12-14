@@ -133,7 +133,8 @@ impl Member {
         let params: snow::params::NoiseParams = NOISE_PARAMS.parse()?;
         let kp = snow::Builder::new(params.clone()).generate_keypair()?;
         let private = Zeroizing::new(kp.private);
-        let mut hs = snow::Builder::new(params).prologue(wire::NOISE_PROLOGUE).local_private_key(&private).build_initiator()?;
+        let mut hs =
+            snow::Builder::new(params).prologue(wire::NOISE_PROLOGUE).local_private_key(&private).build_initiator()?;
         let mut buf = vec![0u8; MAX_FRAME];
         // Message 1 carries an ephemeral ML-KEM-768 public key (SPEC §7.1).
         let kem = KemKeyPair::generate();
@@ -308,7 +309,8 @@ impl Member {
             }
             Stage::HostCheck(mut t) => match t.open(f)? {
                 WireMsg::HostProof { host, sig } => {
-                    if host.id != self.invite.host || !verify(&host.id.sign_pk, &channel_binding(&t.hash, "host"), &sig) {
+                    if host.id != self.invite.host || !verify(&host.id.sign_pk, &channel_binding(&t.hash, "host"), &sig)
+                    {
                         bail!("host failed identity proof");
                     }
                     self.send_join(*t)?;
@@ -328,7 +330,9 @@ impl Member {
                     if !verify(&host.id.sign_pk, &channel_binding(&t.hash, "host"), &host_sig) {
                         bail!("host failed identity proof");
                     }
-                    let key = RoomKey::from_bytes(&open_sealed(&self.me, &sealed_key).map_err(|_| anyhow!("can't open room key"))?)?;
+                    let key = RoomKey::from_bytes(
+                        &open_sealed(&self.me, &sealed_key).map_err(|_| anyhow!("can't open room key"))?,
+                    )?;
                     let mut cfg = cfg;
                     cfg.name = clean(&cfg.name);
                     let host = MemberInfo { name: clean(&host.name), id: host.id };
@@ -404,7 +408,10 @@ impl Member {
                                     room.call = None;
                                     self.system("📞 call ended".into());
                                 } else {
-                                    self.system(format!("📞 {name} {} the call", if joined { "joined" } else { "left" }));
+                                    self.system(format!(
+                                        "📞 {name} {} the call",
+                                        if joined { "joined" } else { "left" }
+                                    ));
                                 }
                                 self.emit_call(&room);
                             }
@@ -485,7 +492,8 @@ impl Member {
                 if !from_host {
                     bail!("key rotation not from host");
                 }
-                let (_, s) = sealed.iter().find(|(pk, _)| *pk == me_pk).ok_or_else(|| anyhow!("excluded from key rotation"))?;
+                let (_, s) =
+                    sealed.iter().find(|(pk, _)| *pk == me_pk).ok_or_else(|| anyhow!("excluded from key rotation"))?;
                 let key = RoomKey::from_bytes(&open_sealed(&self.me, s)?)?;
                 room.keys.insert(*new_epoch, key);
                 room.epoch = *new_epoch;

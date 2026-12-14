@@ -24,7 +24,8 @@ impl LinkSpec {
     pub fn parse(s: &str) -> Result<Self> {
         let (scheme, rest) = s.split_once(':').ok_or_else(|| anyhow!("radio link must start with rnode: or udp:"))?;
         let mut parts = rest.split(',');
-        let target = parts.next().filter(|t| !t.is_empty()).ok_or_else(|| anyhow!("radio link needs a device or address"))?;
+        let target =
+            parts.next().filter(|t| !t.is_empty()).ok_or_else(|| anyhow!("radio link needs a device or address"))?;
         let mut lora = LoRa::default();
         let (mut freq, mut txp, mut loss, mut peers) = (None, 14u8, 0.0f64, Vec::new());
         for kv in parts {
@@ -81,7 +82,13 @@ pub async fn open(spec: &LinkSpec) -> Result<Link> {
         #[cfg(unix)]
         LinkSpec::Rnode { path, freq_hz, lora, txp_dbm } => serial::open_rnode(
             path,
-            crate::kiss::RnodeConfig { freq_hz: *freq_hz, bw_hz: lora.bw_hz, sf: lora.sf, cr: lora.cr, txp_dbm: *txp_dbm },
+            crate::kiss::RnodeConfig {
+                freq_hz: *freq_hz,
+                bw_hz: lora.bw_hz,
+                sf: lora.sf,
+                cr: lora.cr,
+                txp_dbm: *txp_dbm,
+            },
         ),
         #[cfg(not(unix))]
         LinkSpec::Rnode { .. } => bail!("RNode links are only supported on Unix for now"),

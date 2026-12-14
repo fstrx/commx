@@ -60,13 +60,7 @@ pub fn sleep_gap(mono_elapsed: Duration, wall_elapsed: Duration) -> Duration {
 
 impl Power {
     pub fn new(enabled: bool) -> Self {
-        Self {
-            enabled,
-            child: None,
-            last_mono: Instant::now(),
-            last_wall: SystemTime::now(),
-            battery: None,
-        }
+        Self { enabled, child: None, last_mono: Instant::now(), last_wall: SystemTime::now(), battery: None }
     }
 
     /// Hold the sleep inhibitor iff some room is live.
@@ -93,10 +87,8 @@ impl Power {
     pub fn tick(&mut self) -> Duration {
         let mono = Instant::now();
         let wall = SystemTime::now();
-        let gap = sleep_gap(
-            mono.duration_since(self.last_mono),
-            wall.duration_since(self.last_wall).unwrap_or_default(),
-        );
+        let gap =
+            sleep_gap(mono.duration_since(self.last_mono), wall.duration_since(self.last_wall).unwrap_or_default());
         self.last_mono = mono;
         self.last_wall = wall;
         gap

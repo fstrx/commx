@@ -13,12 +13,12 @@ use commx_voice as voice;
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use commx_core::ipc::{IpcEvent, IpcRequest};
+use commx_core::local_ipc::{self, Writer};
+use commx_core::secmem::ZLines;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use std::path::PathBuf;
 use std::time::Duration;
-use commx_core::secmem::ZLines;
 use tokio::io::AsyncWriteExt;
-use commx_core::local_ipc::{self, Writer};
 use tokio::sync::mpsc;
 
 use app::App;
@@ -65,9 +65,9 @@ async fn send(w: &mut Writer, req: &IpcRequest) -> Result<()> {
 async fn main() -> Result<()> {
     commx_core::secmem::harden_process();
     let args = Args::parse();
-    let endpoint = args.socket.unwrap_or_else(|| {
-        local_ipc::default_endpoint(&args.data_dir.unwrap_or_else(commx_core::default_data_dir))
-    });
+    let endpoint = args
+        .socket
+        .unwrap_or_else(|| local_ipc::default_endpoint(&args.data_dir.unwrap_or_else(commx_core::default_data_dir)));
     let (r, mut w) = local_ipc::connect(&endpoint)
         .await
         .with_context(|| format!("can't reach commxd at {endpoint} — is the daemon running?"))?;
@@ -243,7 +243,8 @@ async fn main() -> Result<()> {
 fn on_input(app: &mut App, ev: Event) -> Vec<IpcRequest> {
     let Event::Key(k) = ev else { return Vec::new() };
     // Push-to-talk: hold Space with an empty input (see App::ptt_key).
-    if app.ptt && app.secret.is_none() && app.input.is_empty() && k.code == KeyCode::Char(' ') && k.modifiers.is_empty() {
+    if app.ptt && app.secret.is_none() && app.input.is_empty() && k.code == KeyCode::Char(' ') && k.modifiers.is_empty()
+    {
         app.ptt_key(k.kind != KeyEventKind::Release, Instant::now());
         return Vec::new();
     }

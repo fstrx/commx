@@ -37,14 +37,7 @@ pub struct Call {
 
 impl Call {
     fn new(id: [u8; 16], key: Locked<32>, starter: [u8; 32]) -> Self {
-        Self {
-            id,
-            key,
-            participants: vec![starter],
-            my_seq: 0,
-            replay: HashMap::new(),
-            rate: HashMap::new(),
-        }
+        Self { id, key, participants: vec![starter], my_seq: 0, replay: HashMap::new(), rate: HashMap::new() }
     }
 
     pub fn has(&self, pk: &[u8; 32]) -> bool {
@@ -88,7 +81,14 @@ impl Room {
     }
 
     /// A `Body::Call` block: a new call (replacing any old one), started by its author.
-    pub fn apply_call(&mut self, ev: &Events, p: &Payload, call_id: &[u8; 16], nonce: &[u8; 24], ct: &[u8]) -> Result<()> {
+    pub fn apply_call(
+        &mut self,
+        ev: &Events,
+        p: &Payload,
+        call_id: &[u8; 16],
+        nonce: &[u8; 24],
+        ct: &[u8],
+    ) -> Result<()> {
         let meta = self.open_call_meta(p, call_id, nonce, ct)?;
         let from = self
             .members
@@ -268,7 +268,12 @@ impl Room {
         }
         if call.has(&me) {
             let name = self.members.iter().find(|m| &m.id.sign_pk == from).map_or("?".into(), |m| m.name.clone());
-            ev.send(IpcEvent::VoiceIn { room_id: room_id_hex(&room_id), from: name, seq: *seq, opus: hex::encode(&*opus) });
+            ev.send(IpcEvent::VoiceIn {
+                room_id: room_id_hex(&room_id),
+                from: name,
+                seq: *seq,
+                opus: hex::encode(&*opus),
+            });
         }
     }
 }

@@ -17,15 +17,33 @@ use crate::RoomId;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Body {
     /// Ciphertext of a postcard-encoded `ChatPlain`, under the room key of `epoch`.
-    Msg { nonce: [u8; 24], ct: Vec<u8> },
+    Msg {
+        nonce: [u8; 24],
+        ct: Vec<u8>,
+    },
     /// New room key, sealed to each remaining member's sign_pk/dh_pk.
-    KeyRotate { new_epoch: u32, sealed: Vec<([u8; 32], Sealed)> },
-    Join { member: MemberInfo },
+    KeyRotate {
+        new_epoch: u32,
+        sealed: Vec<([u8; 32], Sealed)>,
+    },
+    Join {
+        member: MemberInfo,
+    },
     /// File announcement: postcard `FileMeta` sealed under the room key of `epoch`.
-    File { file_id: [u8; 16], nonce: [u8; 24], ct: Vec<u8> },
+    File {
+        file_id: [u8; 16],
+        nonce: [u8; 24],
+        ct: Vec<u8>,
+    },
     /// Call start: postcard `voice::CallMeta` sealed under the room key of `epoch`.
-    Call { call_id: [u8; 16], nonce: [u8; 24], ct: Vec<u8> },
-    Leave { sign_pk: [u8; 32] },
+    Call {
+        call_id: [u8; 16],
+        nonce: [u8; 24],
+        ct: Vec<u8>,
+    },
+    Leave {
+        sign_pk: [u8; 32],
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -115,15 +133,8 @@ impl Payload {
     }
 
     fn signing_bytes(&self) -> Vec<u8> {
-        postcard::to_allocvec(&(
-            "commx-payload-v1",
-            &self.room_id,
-            &self.author,
-            self.epoch,
-            self.ts_min,
-            &self.body,
-        ))
-        .expect("serialize payload")
+        postcard::to_allocvec(&("commx-payload-v1", &self.room_id, &self.author, self.epoch, self.ts_min, &self.body))
+            .expect("serialize payload")
     }
 
     pub fn verify_author(&self) -> bool {

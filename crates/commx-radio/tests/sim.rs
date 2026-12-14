@@ -51,7 +51,16 @@ struct Opts {
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { n: 3, loss: 0.0, kill: KillMode::HostOnly, grace: 20 * MIN, budget: 1.0, lora: LoRa::default(), seed: 7, skew: vec![] }
+        Opts {
+            n: 3,
+            loss: 0.0,
+            kill: KillMode::HostOnly,
+            grace: 20 * MIN,
+            budget: 1.0,
+            lora: LoRa::default(),
+            seed: 7,
+            skew: vec![],
+        }
     }
 }
 

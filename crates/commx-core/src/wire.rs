@@ -32,7 +32,9 @@ pub enum WireMsg {
         next_seq: u64,
         head: [u8; 32],
     },
-    JoinDenied { reason: String },
+    JoinDenied {
+        reason: String,
+    },
     /// Member → host: please sequence this payload.
     Submit(Payload),
     /// Host → members: a sequenced, signed block.
@@ -40,21 +42,50 @@ pub enum WireMsg {
     Heartbeat,
     /// Encrypted file chunk (bulk lane). Relayed by the host, never chained:
     /// its file's signed announcement carries the hash that authenticates it.
-    FileChunk { room_id: RoomId, file_id: [u8; 16], idx: u32, nonce: [u8; 24], ct: Vec<u8> },
+    FileChunk {
+        room_id: RoomId,
+        file_id: [u8; 16],
+        idx: u32,
+        nonce: [u8; 24],
+        ct: Vec<u8>,
+    },
     /// Call roster change. Member → host: about itself. Host → all: anyone.
-    CallPresence { room_id: RoomId, call_id: [u8; 16], member: [u8; 32], joined: bool },
+    CallPresence {
+        room_id: RoomId,
+        call_id: [u8; 16],
+        member: [u8; 32],
+        joined: bool,
+    },
     /// One sealed 20 ms voice frame (media lane: dropped, never queued, when late).
-    Voice { room_id: RoomId, call_id: [u8; 16], from: [u8; 32], seq: u64, nonce: [u8; 24], ct: Vec<u8> },
+    Voice {
+        room_id: RoomId,
+        call_id: [u8; 16],
+        from: [u8; 32],
+        seq: u64,
+        nonce: [u8; 24],
+        ct: Vec<u8>,
+    },
     /// Host → members: destroy this room now.
-    Nuke { room_id: RoomId, sig: Vec<u8> },
+    Nuke {
+        room_id: RoomId,
+        sig: Vec<u8>,
+    },
     /// Member → host: I'm leaving.
-    Leave { room_id: RoomId },
+    Leave {
+        room_id: RoomId,
+    },
     // Password invites (`cx2:`). New variants go last: postcard numbers them.
     /// Member → host, first message: prove you're the invite's host before I
     /// show you anything derived from the password.
-    JoinHello { room_id: RoomId, token: [u8; 16] },
+    JoinHello {
+        room_id: RoomId,
+        token: [u8; 16],
+    },
     /// Host → member: alias signature over `channel_binding(hash, "host")`.
-    HostProof { host: MemberInfo, sig: Vec<u8> },
+    HostProof {
+        host: MemberInfo,
+        sig: Vec<u8>,
+    },
     /// Member → host, after checking `HostProof`.
     JoinReqPw {
         room_id: RoomId,
@@ -69,7 +100,14 @@ pub enum WireMsg {
     /// `pair_key` is this member's key with the host, fresh per member and
     /// secret: it isn't covered by `sig`, the channel authenticates it.
     /// `sig` signs `radio_go_bytes`.
-    RadioGo { room_id: RoomId, head: [u8; 32], grace_secs: u64, hour: u32, pair_key: [u8; 32], sig: Vec<u8> },
+    RadioGo {
+        room_id: RoomId,
+        head: [u8; 32],
+        grace_secs: u64,
+        hour: u32,
+        pair_key: [u8; 32],
+        sig: Vec<u8>,
+    },
 }
 
 /// Noise prologue. Peers speaking a different channel version fail the

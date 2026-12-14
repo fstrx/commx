@@ -58,7 +58,9 @@ impl Daemon {
                 Ok(()) => After::Nothing,
                 Err(e) => After::Nuke(format!("integrity failure, host may be compromised: {e}"), true),
             },
-            (PeerKind::Host, WireMsg::RadioGo { room_id: rid, head, grace_secs, hour, pair_key, sig }) if rid == room_id => {
+            (PeerKind::Host, WireMsg::RadioGo { room_id: rid, head, grace_secs, hour, pair_key, sig })
+                if rid == room_id =>
+            {
                 After::Radio { head, grace: grace_secs, hour, pair_key: zeroize::Zeroizing::new(pair_key), sig }
             }
             (PeerKind::Host, WireMsg::Nuke { room_id: rid, sig }) => {
@@ -74,7 +76,9 @@ impl Daemon {
             After::Nothing => {}
             After::Gone(why) => self.peer_gone(room_id, kind, why),
             After::Nuke(reason, tell) => self.nuke(&room_id, &reason, tell),
-            After::Radio { head, grace, hour, pair_key, sig } => self.radio_go(&room_id, head, grace, hour, &pair_key, &sig),
+            After::Radio { head, grace, hour, pair_key, sig } => {
+                self.radio_go(&room_id, head, grace, hour, &pair_key, &sig)
+            }
         }
         Followup::default()
     }
@@ -154,10 +158,9 @@ impl Daemon {
         }
         if tell_peers {
             match &room.role {
-                Role::Host { .. } => room.send_all(&WireMsg::Nuke {
-                    room_id: *room_id,
-                    sig: room.me.sign(&nuke_bytes(room_id)),
-                }),
+                Role::Host { .. } => {
+                    room.send_all(&WireMsg::Nuke { room_id: *room_id, sig: room.me.sign(&nuke_bytes(room_id)) })
+                }
                 Role::Member { .. } => room.send_all(&WireMsg::Leave { room_id: *room_id }),
             }
         }
@@ -198,12 +201,8 @@ impl Daemon {
 
         let slept = self.power.tick();
         if !slept.is_zero() {
-            let ids: Vec<RoomId> = self
-                .rooms
-                .iter()
-                .filter(|(_, r)| slept.as_secs() >= r.cfg.grace_secs)
-                .map(|(id, _)| *id)
-                .collect();
+            let ids: Vec<RoomId> =
+                self.rooms.iter().filter(|(_, r)| slept.as_secs() >= r.cfg.grace_secs).map(|(id, _)| *id).collect();
             for id in ids {
                 let reason = format!("machine slept {}s, past the grace window", slept.as_secs());
                 self.nuke(&id, &reason, true);

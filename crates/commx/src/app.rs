@@ -1,9 +1,9 @@
 //! Client state: mirrors what the daemon tells us. Holds nothing the daemon
 //! doesn't already have, and forgets a room's lines the moment it's nuked.
 
+use crate::voice::DeviceChoice;
 use commx_core::ipc::{CallInfo, ChatLine, IpcEvent, IpcRequest, RoomSummary};
 use commx_core::secmem::SealedLog;
-use crate::voice::DeviceChoice;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -195,7 +195,11 @@ impl App {
         }
         let list = if mic { &self.device_lists.0 } else { &self.device_lists.1 };
         if let Ok(n) = arg.parse::<usize>() {
-            return list.get(n.wrapping_sub(1)).cloned().map(Some).ok_or_else(|| format!("no device #{n} (see /devices)"));
+            return list
+                .get(n.wrapping_sub(1))
+                .cloned()
+                .map(Some)
+                .ok_or_else(|| format!("no device #{n} (see /devices)"));
         }
         if let Some(exact) = list.iter().find(|d| *d == arg) {
             return Ok(Some(exact.clone()));
@@ -319,9 +323,8 @@ impl App {
                     self.log(format!("browser link (same invite): {link}"), false);
                     self.local_line(&room_id, format!("or open in a browser: {link}"));
                     if let Some(fp) = web_cert {
-                        let note = format!(
-                            "the browser will warn about a self-signed certificate: check its SHA-256 is {fp}"
-                        );
+                        let note =
+                            format!("the browser will warn about a self-signed certificate: check its SHA-256 is {fp}");
                         self.log(note.clone(), false);
                         self.local_line(&room_id, note);
                     }
@@ -518,7 +521,10 @@ impl App {
             },
             Command::Mute => {
                 self.muted = !self.muted;
-                self.notify(if self.muted { "microphone muted (still sending silence)" } else { "microphone on" }, false);
+                self.notify(
+                    if self.muted { "microphone muted (still sending silence)" } else { "microphone on" },
+                    false,
+                );
                 Vec::new()
             }
             Command::Ptt => {
@@ -526,7 +532,11 @@ impl App {
                 self.talking = false;
                 self.talk_until = None;
                 self.notify(
-                    if self.ptt { "push-to-talk on: hold Space with an empty input" } else { "push-to-talk off: open mic" },
+                    if self.ptt {
+                        "push-to-talk on: hold Space with an empty input"
+                    } else {
+                        "push-to-talk off: open mic"
+                    },
                     false,
                 );
                 Vec::new()
@@ -538,7 +548,11 @@ impl App {
                 }
                 self.echo = !self.echo;
                 self.notify(
-                    if self.echo { "echo test: speak, you'll hear yourself ~1s later (headphones!) — /echotest to stop" } else { "echo test stopped" },
+                    if self.echo {
+                        "echo test: speak, you'll hear yourself ~1s later (headphones!) — /echotest to stop"
+                    } else {
+                        "echo test stopped"
+                    },
                     false,
                 );
                 Vec::new()

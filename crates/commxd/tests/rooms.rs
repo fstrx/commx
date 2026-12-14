@@ -406,7 +406,9 @@ fn call_routes_voice_only_to_participants() {
     a.req(json!({"op": "call", "room_id": room}));
     b.expect_system("alice joined the call");
     c.expect("roster", 5, |v| {
-        v["ev"] == "call" && v["call"]["participants"].as_array().is_some_and(|p| p.len() == 2) && v["call"]["joined"] == false
+        v["ev"] == "call"
+            && v["call"]["participants"].as_array().is_some_and(|p| p.len() == 2)
+            && v["call"]["joined"] == false
     });
 
     let frame = |i: u8| hex::encode([i; 60]);
@@ -795,7 +797,8 @@ fn radio_specs(n: usize) -> Vec<String> {
     let addrs: Vec<String> = socks.iter().map(|s| s.local_addr().unwrap().to_string()).collect();
     (0..n)
         .map(|i| {
-            let peers: String = addrs.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, a)| format!(",peer={a}")).collect();
+            let peers: String =
+                addrs.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, a)| format!(",peer={a}")).collect();
             format!("udp:{}{peers}", addrs[i])
         })
         .collect()

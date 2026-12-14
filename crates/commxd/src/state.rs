@@ -4,11 +4,11 @@
 use anyhow::{anyhow, bail, Result};
 use commx_core::chain::{file_meta_aad, msg_aad, Block, Body, Chain, ChatPlain, FileMeta, Payload};
 use commx_core::crypto::{aead_decrypt, aead_encrypt, open_sealed, seal_to, RoomKey};
-use commx_core::secmem::{Locked, SealedLog};
 use commx_core::identity::{verify, Identity};
 use commx_core::invite::{check_password_proof, Invite};
 use commx_core::ipc::{AliasInfo, ChatLine, FileInfo, IpcEvent, RoomSummary};
 use commx_core::room::{KillMode, MemberInfo, RoomConfig, MIN_GRACE_SECS};
+use commx_core::secmem::{Locked, SealedLog};
 use commx_core::text::{clean, safe_file_name, valid_name};
 use commx_core::wire::{channel_binding, WireMsg};
 use commx_core::{room_id_hex, RoomId, MAX_TEXT_LEN};
@@ -821,7 +821,12 @@ impl Daemon {
 
     /// Host side, step one of a password join: prove our alias on this
     /// channel, but only to someone holding the current reusable invite.
-    pub fn pw_hello(&mut self, room_id: &RoomId, token: &[u8; 16], handshake_hash: &[u8]) -> std::result::Result<WireMsg, String> {
+    pub fn pw_hello(
+        &mut self,
+        room_id: &RoomId,
+        token: &[u8; 16],
+        handshake_hash: &[u8],
+    ) -> std::result::Result<WireMsg, String> {
         let room = self.rooms.get_mut(room_id).ok_or("invite invalid or revoked")?;
         let Some(pw) = room.pw_invite.as_mut().filter(|p| &p.token == token) else {
             return Err("invite invalid or revoked".into());
@@ -845,10 +850,8 @@ impl Daemon {
         let deny = |s: &str| Err(s.to_string());
         match auth {
             JoinAuth::Token(token) => {
-                let invite_ok = self
-                    .invites
-                    .remove(&token)
-                    .is_some_and(|i| i.room_id == room_id && i.expires > Instant::now());
+                let invite_ok =
+                    self.invites.remove(&token).is_some_and(|i| i.room_id == room_id && i.expires > Instant::now());
                 if !invite_ok {
                     return deny("invite invalid, used or expired");
                 }

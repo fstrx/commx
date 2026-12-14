@@ -43,9 +43,8 @@ impl Invite {
             (_, Some(b)) => (b, true),
             _ => return Err(anyhow!("not a commx invite")),
         };
-        let bytes = data_encoding::BASE32_NOPAD
-            .decode(body.to_uppercase().as_bytes())
-            .context("invite is corrupted")?;
+        let bytes =
+            data_encoding::BASE32_NOPAD.decode(body.to_uppercase().as_bytes()).context("invite is corrupted")?;
         let mut inv: Invite = postcard::from_bytes(&bytes).context("invite is corrupted")?;
         inv.password = password;
         Ok(inv)

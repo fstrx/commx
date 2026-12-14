@@ -60,7 +60,14 @@ impl WebFile {
         f
     }
 
-    fn new(no: u32, author: [u8; 32], from: String, meta: &FileMeta, data: Zeroizing<Vec<u8>>, state: FileState) -> Self {
+    fn new(
+        no: u32,
+        author: [u8; 32],
+        from: String,
+        meta: &FileMeta,
+        data: Zeroizing<Vec<u8>>,
+        state: FileState,
+    ) -> Self {
         Self {
             no,
             author,
@@ -154,7 +161,13 @@ impl Outgoing {
             bail!("file too large (max 256 MiB)");
         }
         let data = Zeroizing::new(data);
-        let meta = FileMeta { name, size, chunks: FileMeta::expected_chunks(size), hash: *blake3::hash(&data).as_bytes(), key };
+        let meta = FileMeta {
+            name,
+            size,
+            chunks: FileMeta::expected_chunks(size),
+            hash: *blake3::hash(&data).as_bytes(),
+            key,
+        };
         let chunks = meta.chunks;
         Ok((meta, Self { file_id, key: Zeroizing::new(key), data, next: 0, chunks }))
     }

@@ -128,7 +128,11 @@ fn room(f: &mut Frame, app: &App, area: Rect) {
                 if i > 0 {
                     t.spans.push(Span::raw(", "));
                 }
-                let style = if talking { Style::default().fg(Color::Black).bg(ACCENT).bold() } else { Style::default().fg(ACCENT) };
+                let style = if talking {
+                    Style::default().fg(Color::Black).bg(ACCENT).bold()
+                } else {
+                    Style::default().fg(ACCENT)
+                };
                 t.spans.push(Span::styled(if talking { format!("● {p}") } else { p.clone() }, style));
             }
             let status = if c.joined { format!(" · in call ({}) ", r.link) } else { " · /call to join ".into() };
@@ -155,9 +159,13 @@ fn chat_line(l: &ChatLine) -> Line<'static> {
         return Line::from(vec![ts, Span::styled(l.text.clone(), style)]);
     }
     if l.system {
-        return Line::from(vec![ts, Span::styled(format!("* {}", l.text), Style::default().fg(Color::Yellow).italic())]);
+        return Line::from(vec![
+            ts,
+            Span::styled(format!("* {}", l.text), Style::default().fg(Color::Yellow).italic()),
+        ]);
     }
-    let name_style = if l.mine { Style::default().fg(ACCENT).bold() } else { Style::default().fg(name_color(&l.from)).bold() };
+    let name_style =
+        if l.mine { Style::default().fg(ACCENT).bold() } else { Style::default().fg(name_color(&l.from)).bold() };
     Line::from(vec![ts, Span::styled(format!("{} ", l.from), name_style), Span::raw(l.text.clone())])
 }
 
@@ -183,15 +191,15 @@ fn scrolled(f: &mut Frame, lines: Vec<Line<'static>>, block: Block<'static>, are
 fn input_box(f: &mut Frame, app: &App, area: Rect) {
     let (title, shown) = match &app.secret {
         Some(Secret::Unlock) => (" passphrase to unlock (hidden) ".to_string(), "•".repeat(app.input.chars().count())),
-        Some(Secret::NewAlias(n)) => (
-            format!(" passphrase for '{n}' (8+ chars, hidden) "),
-            "•".repeat(app.input.chars().count()),
-        ),
-        Some(Secret::InvitePassword(_)) => (
-            " password for the reusable invite (8+ chars, hidden) ".to_string(),
-            "•".repeat(app.input.chars().count()),
-        ),
-        Some(Secret::JoinPassword(_)) => (" invite password (hidden) ".to_string(), "•".repeat(app.input.chars().count())),
+        Some(Secret::NewAlias(n)) => {
+            (format!(" passphrase for '{n}' (8+ chars, hidden) "), "•".repeat(app.input.chars().count()))
+        }
+        Some(Secret::InvitePassword(_)) => {
+            (" password for the reusable invite (8+ chars, hidden) ".to_string(), "•".repeat(app.input.chars().count()))
+        }
+        Some(Secret::JoinPassword(_)) => {
+            (" invite password (hidden) ".to_string(), "•".repeat(app.input.chars().count()))
+        }
         None => {
             let t = match app.current() {
                 Some(r) => format!(" message {}{} ", if r.is_dm { "@" } else { "#" }, r.name),
@@ -229,17 +237,17 @@ fn status_bar(f: &mut Frame, app: &App, area: Rect) {
             (false, true, false) => ("ptt", DIM),
             (false, false, _) => ("open mic", ACCENT),
         };
-        spans.push(Span::styled(format!("· 🎙 {meter} "), Style::default().fg(if app.mic_open() { ACCENT } else { DIM })));
+        spans.push(Span::styled(
+            format!("· 🎙 {meter} "),
+            Style::default().fg(if app.mic_open() { ACCENT } else { DIM }),
+        ));
         spans.push(Span::styled(format!("{state} "), Style::default().fg(color)));
         if app.echo {
             spans.push(Span::styled("· echo test ", Style::default().fg(Color::Yellow)));
         }
     }
     if let Some(n) = &app.notice {
-        spans.push(Span::styled(
-            format!("· {}", n.text),
-            Style::default().fg(if n.error { DANGER } else { ACCENT }),
-        ));
+        spans.push(Span::styled(format!("· {}", n.text), Style::default().fg(if n.error { DANGER } else { ACCENT })));
     }
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 }

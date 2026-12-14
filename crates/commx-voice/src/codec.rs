@@ -18,9 +18,8 @@ impl Encoder {
     /// nothing about speech. In-band FEC softens packet loss.
     pub fn new() -> Result<Self> {
         let mut err: c_int = 0;
-        let st = unsafe {
-            ffi::opus_encoder_create(SAMPLE_RATE as i32, 1, ffi::OPUS_APPLICATION_VOIP as c_int, &mut err)
-        };
+        let st =
+            unsafe { ffi::opus_encoder_create(SAMPLE_RATE as i32, 1, ffi::OPUS_APPLICATION_VOIP as c_int, &mut err) };
         if st.is_null() || err != 0 {
             bail!("opus encoder init failed ({err})");
         }

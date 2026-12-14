@@ -176,7 +176,13 @@ pub async fn run(cfg: Config, control: Control, shutdown: impl Future<Output = (
                     };
                     // Shed load instead of queueing unauthenticated strangers.
                     let Ok(permit) = preauth.clone().try_acquire_owned() else { continue };
-                    tokio::spawn(net::handle_inbound(shared.clone(), transport.clone(), stream, permit, web_dir.clone()));
+                    tokio::spawn(net::handle_inbound(
+                        shared.clone(),
+                        transport.clone(),
+                        stream,
+                        permit,
+                        web_dir.clone(),
+                    ));
                 }
             }
         });

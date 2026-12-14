@@ -276,9 +276,7 @@ impl BlobReader {
         // Never follow a symlink someone planted at the destination name.
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NOFOLLOW);
-        let mut out = opts
-            .open(dest)
-            .with_context(|| format!("can't create {}", dest.display()))?;
+        let mut out = opts.open(dest).with_context(|| format!("can't create {}", dest.display()))?;
         let res = self.stream(|p| Ok(out.write_all(p)?));
         if res.is_err() {
             let _ = std::fs::remove_file(dest);

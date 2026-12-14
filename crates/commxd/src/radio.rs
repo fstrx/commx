@@ -116,7 +116,15 @@ impl Daemon {
     }
 
     /// Member: the host says the room continues on radio.
-    pub fn radio_go(&mut self, room_id: &RoomId, head: [u8; 32], grace: u64, hour: u32, pair_key: &[u8; 32], sig: &[u8]) {
+    pub fn radio_go(
+        &mut self,
+        room_id: &RoomId,
+        head: [u8; 32],
+        grace: u64,
+        hour: u32,
+        pair_key: &[u8; 32],
+        sig: &[u8],
+    ) {
         let Some(room) = self.rooms.get(room_id) else { return };
         if room.is_host() || room.radio.is_some() {
             return;
@@ -244,7 +252,8 @@ impl Daemon {
         for e in events {
             match e {
                 Event::Msg { from, mine, text } => {
-                    let line = ChatLine { from, text: clean(&text), ts_min: commx_core::now_minute(), mine, system: false };
+                    let line =
+                        ChatLine { from, text: clean(&text), ts_min: commx_core::now_minute(), mine, system: false };
                     room.push(&ev, line);
                 }
                 Event::Unconfirmed { from, mine } => {

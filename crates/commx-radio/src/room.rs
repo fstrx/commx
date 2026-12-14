@@ -81,14 +81,29 @@ pub struct Setup {
 #[derive(Debug)]
 pub enum Event {
     /// A message, shown on arrival before the host has sequenced it.
-    Msg { from: String, mine: bool, text: Zeroizing<String> },
+    Msg {
+        from: String,
+        mine: bool,
+        text: Zeroizing<String>,
+    },
     /// Three `ORDER`s went by without this message: the host may be
     /// dropping it, or never heard it.
-    Unconfirmed { from: String, mine: bool },
-    MemberGone { name: String, id: PublicIdentity, why: &'static str },
-    Rekeyed { epoch: u32 },
+    Unconfirmed {
+        from: String,
+        mine: bool,
+    },
+    MemberGone {
+        name: String,
+        id: PublicIdentity,
+        why: &'static str,
+    },
+    Rekeyed {
+        epoch: u32,
+    },
     /// The room is dead. Drain `poll_transmit` (the host's `NUKE`), then drop it.
-    Nuked { reason: String },
+    Nuked {
+        reason: String,
+    },
 }
 
 /// `(sender, epoch, ctr)`: names one packet everywhere.
@@ -579,7 +594,15 @@ impl Radio {
                 let next_retry = now + 2 * self.order_ms();
                 self.track(
                     id,
-                    MsgState { hash, author: self.my_idx, mine: true, confirmed: false, orders_since: 0, retries: 0, next_retry },
+                    MsgState {
+                        hash,
+                        author: self.my_idx,
+                        mine: true,
+                        confirmed: false,
+                        orders_since: 0,
+                        retries: 0,
+                        next_retry,
+                    },
                 );
                 self.remember(id, pkt.clone());
                 if self.is_host() {
@@ -955,7 +978,9 @@ impl Radio {
 
     fn check_full_claim(&self, seq: u32, head4: [u8; 4]) -> std::result::Result<(), String> {
         match self.boundaries.get(&seq) {
-            Some(h) if h[..4] != head4 => Err("members disagree on the chain: the host showed them different histories".into()),
+            Some(h) if h[..4] != head4 => {
+                Err("members disagree on the chain: the host showed them different histories".into())
+            }
             Some(_) => Ok(()),
             None if self.boundaries.keys().next().is_some_and(|&lo| seq >= lo) => {
                 Err("members disagree on the chain: the host showed them different histories".into())
@@ -1232,8 +1257,15 @@ impl Radio {
     pub fn debug_state(&self) -> String {
         format!(
             "seq={} target={} wanted={} stash={} repair_due={} last_tx={} ctl={:?} heard0={:?} now={}",
-            self.next_seq, self.target_seq, self.wanted.len(), self.stash.len(), self.repair_due, self.last_tx,
-            self.ctl, self.heard.get(&0), self.now
+            self.next_seq,
+            self.target_seq,
+            self.wanted.len(),
+            self.stash.len(),
+            self.repair_due,
+            self.last_tx,
+            self.ctl,
+            self.heard.get(&0),
+            self.now
         )
     }
 
