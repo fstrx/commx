@@ -255,6 +255,8 @@ impl<R: tokio::io::AsyncRead + Unpin> ZLines<R> {
 /// Returns the steps that failed, with the OS error, so the caller can warn.
 #[must_use = "a failed hardening step means keys can leak; report it"]
 pub fn harden_process() -> Vec<(&'static str, std::io::Error)> {
+    // Only unix has steps that can fail; elsewhere this stays empty.
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut failed = Vec::new();
     #[cfg(unix)]
     unsafe {
