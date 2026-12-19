@@ -6,6 +6,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use commx_core::chain::{call_meta_aad, file_meta_aad, msg_aad, Block, Body, Chain, ChatPlain, FileMeta, Payload};
 use commx_core::crypto::{open_sealed, RoomKey};
+use commx_core::pending::{self, Kind, PendingSubmits};
 use commx_core::pq::{self, KemKeyPair};
 use commx_core::voice::{open_frame, seal_frame, CallMeta};
 use rand::{rngs::OsRng, RngCore};
@@ -89,6 +90,8 @@ struct RoomState {
     /// Our sealed voice frames waiting for the socket; the oldest are
     /// dropped when it can't keep up (late audio is useless).
     voice_tx: VecDeque<WireMsg>,
+    /// Own submissions waiting to come back from the host (OPEN-1).
+    pending: PendingSubmits,
 }
 
 /// Voice frames queued before the oldest is dropped (~100 ms).
@@ -350,6 +353,7 @@ impl Member {
                         uploads: VecDeque::new(),
                         call: None,
                         voice_tx: VecDeque::new(),
+                        pending: PendingSubmits::default(),
                     };
                     self.event(json!({
                         "ev": "joined",
@@ -376,8 +380,14 @@ impl Member {
                     WireMsg::Block(b) => self.apply_block(&mut room, &b)?,
                     // Liveness is event-driven: answer the host's heartbeat
                     // instead of relying on timers, which browsers throttle
-                    // in background tabs.
-                    WireMsg::Heartbeat => self.out.extend(t.seal(&WireMsg::Heartbeat)?),
+                    // in background tabs. The same beat checks for
+                    // submissions the host never sequenced.
+                    WireMsg::Heartbeat => {
+                        self.out.extend(t.seal(&WireMsg::Heartbeat)?);
+                        for kind in room.pending.overdue(commx_core::now_ms()) {
+                            self.system(pending::warning(kind));
+                        }
+                    }
                     WireMsg::Nuke { room_id, sig } => {
                         if room_id == self.invite.room_id && verify_nuke(&room.chain.host_pk, &room_id, &sig) {
                             self.die("host nuked the room");
@@ -477,6 +487,9 @@ impl Member {
         let p: &Payload = &block.payload;
         let from_host = p.author == room.host.id.sign_pk;
         let me_pk = self.me.public().sign_pk;
+        if p.author == me_pk {
+            room.pending.confirm(&p.author_sig);
+        }
         match &p.body {
             Body::Msg { nonce, ct } => {
                 let from = Self::name_of(room, &p.author).ok_or_else(|| anyhow!("message from non-member"))?;
@@ -582,6 +595,7 @@ impl Member {
         let me_pk = self.me.public().sign_pk;
         let (nonce, ct) = key.encrypt(&plain, &msg_aad(&room.chain.room_id, room.epoch, &me_pk))?;
         let payload = Payload::new(&self.me, room.chain.room_id, room.epoch, Body::Msg { nonce, ct });
+        room.pending.track(&payload.author_sig, Kind::Message, commx_core::now_ms());
         let bytes = t.seal(&WireMsg::Submit(payload))?;
         self.out.extend(bytes);
         Ok(())
@@ -600,6 +614,7 @@ impl Member {
         let plain = Zeroizing::new(postcard::to_allocvec(&meta)?);
         let (nonce, ct) = rkey.encrypt(&plain, &file_meta_aad(&room.chain.room_id, room.epoch, &me_pk, &file_id))?;
         let payload = Payload::new(&self.me, room.chain.room_id, room.epoch, Body::File { file_id, nonce, ct });
+        room.pending.track(&payload.author_sig, Kind::File, commx_core::now_ms());
         self.out.extend(t.seal(&WireMsg::Submit(payload))?);
         room.uploads.push_back(up);
         Ok(())
@@ -631,6 +646,7 @@ impl Member {
         let plain = Zeroizing::new(postcard::to_allocvec(&meta)?);
         let (nonce, ct) = key.encrypt(&plain, &call_meta_aad(&room.chain.room_id, room.epoch, &me_pk, &call_id))?;
         let payload = Payload::new(&self.me, room.chain.room_id, room.epoch, Body::Call { call_id, nonce, ct });
+        room.pending.track(&payload.author_sig, Kind::Call, commx_core::now_ms());
         self.out.extend(t.seal(&WireMsg::Submit(payload))?);
         Ok(())
     }

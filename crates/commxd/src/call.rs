@@ -14,6 +14,7 @@
 use anyhow::{anyhow, bail, Result};
 use commx_core::chain::{call_meta_aad, Body, Payload};
 use commx_core::ipc::{CallInfo, IpcEvent};
+use commx_core::pending::Kind;
 use commx_core::room_id_hex;
 use commx_core::secmem::Locked;
 use commx_core::voice::{open_frame, seal_frame, CallMeta, ReplayWindow, MAX_FPS};
@@ -120,8 +121,8 @@ impl Room {
         let payload = Payload::new(&self.me, self.id, self.epoch, Body::Call { call_id, nonce, ct });
         match &self.role {
             Role::Host { .. } => self.publish(ev, payload),
-            Role::Member { host } => {
-                host.send(WireMsg::Submit(payload));
+            Role::Member { .. } => {
+                self.submit(Kind::Call, payload);
                 Ok(())
             }
         }

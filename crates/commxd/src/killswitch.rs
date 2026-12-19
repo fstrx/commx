@@ -2,13 +2,14 @@
 
 use commx_core::chain::Body;
 use commx_core::ipc::IpcEvent;
+use commx_core::pending;
 use commx_core::room::KillMode;
 use commx_core::wire::{nuke_bytes, verify_nuke, WireMsg};
 use commx_core::{room_id_hex, RoomId};
 use std::time::{Duration, Instant};
 
 use crate::files::FileState;
-use crate::state::{Daemon, Events, Followup, PeerKind, Role, Room};
+use crate::state::{mono_ms, Daemon, Events, Followup, PeerKind, Role, Room};
 use crate::supervise::contain;
 
 const FILE_STALL: Duration = Duration::from_secs(90);
@@ -48,7 +49,9 @@ impl Daemon {
         }
         let after = match (kind, msg) {
             (PeerKind::Member(pk), WireMsg::Submit(p)) => {
-                if room.allow_submit(&pk) {
+                // Test hook: a host that swallows valid submissions (OPEN-1).
+                let dropping = cfg!(debug_assertions) && room.fault_armed == Some("drop");
+                if !dropping && room.allow_submit(&pk) {
                     room.host_submit(&ev, pk, p);
                 }
                 After::Nothing
@@ -285,6 +288,9 @@ fn tick_room(room: &mut Room, ev: &Events, now: Instant) -> Vec<(PeerKind, &'sta
                 gone.push((PeerKind::Host, "timed out"));
             }
         }
+    }
+    for kind in room.pending.overdue(mono_ms(now)) {
+        room.system(ev, pending::warning(kind));
     }
     let stalled: Vec<[u8; 16]> = room.files.values().filter(|f| f.stalled(FILE_STALL)).map(|f| f.id).collect();
     for id in stalled {

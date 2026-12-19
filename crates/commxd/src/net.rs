@@ -9,6 +9,7 @@ use commx_core::crypto::{open_sealed, RoomKey};
 use commx_core::identity::verify;
 use commx_core::invite::{password_key, password_proof, Invite};
 use commx_core::ipc::IpcEvent;
+use commx_core::pending::PendingSubmits;
 use commx_core::room::MemberInfo;
 use commx_core::secmem::Locked;
 use commx_core::text::{clean, safe_file_name};
@@ -324,6 +325,7 @@ pub async fn join(shared: Shared, transport: Arc<Net>, code: &str, password: Opt
             pw_invite: None,
             fault_armed: None,
             radio: None,
+            pending: PendingSubmits::default(),
         };
         room.system(
             &ev,

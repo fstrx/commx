@@ -9,6 +9,7 @@ pub mod ipc;
 pub mod keystore;
 #[cfg(feature = "native")]
 pub mod local_ipc;
+pub mod pending;
 pub mod pq;
 pub mod room;
 pub mod secmem;
@@ -24,14 +25,19 @@ pub const MAX_TEXT_LEN: usize = 8 * 1024;
 
 /// Current unix time coarsened to the minute, to leak less timing metadata.
 pub fn now_minute() -> u64 {
+    now_ms() / 60_000
+}
+
+/// Current unix time in milliseconds (wall clock: it can step).
+pub fn now_ms() -> u64 {
     // Browsers: std's clock panics on wasm32-unknown-unknown; ask JS.
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     {
-        (js_sys::Date::now() / 60_000.0) as u64
+        js_sys::Date::now() as u64
     }
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() / 60).unwrap_or(0)
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
     }
 }
 

@@ -390,9 +390,13 @@ async fn handle(
             match (scope.as_str(), room_id.as_deref().and_then(parse_room_id)) {
                 ("ipc", _) => panic!("injected fault: ipc handler"),
                 ("tick-task", _) => d.fault = Some(scope),
-                (s @ ("wire" | "tick"), Some(id)) => {
+                (s @ ("wire" | "tick" | "drop"), Some(id)) => {
                     let room = d.rooms.get_mut(&id).ok_or_else(|| anyhow!("no such room"))?;
-                    room.fault_armed = Some(if s == "wire" { "wire" } else { "tick" });
+                    room.fault_armed = Some(match s {
+                        "wire" => "wire",
+                        "tick" => "tick",
+                        _ => "drop",
+                    });
                 }
                 _ => return Err(anyhow!("unknown fault scope")),
             }

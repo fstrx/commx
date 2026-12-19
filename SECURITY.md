@@ -9,7 +9,7 @@ commx is unaudited by third parties. This file records the internal review and t
 - **Someone who records traffic and later seizes a running node.** Channel keys re-key every 64 frames and UDP and radio keys ratchet forward, so recorded traffic older than a few minutes (an hour or so on radio) stays sealed. Messages still on the node's screen are, of course, exposed.
 - **Non-member peers.** They can't join without an invite and can't read or inject anything.
 - **A malicious member.** They can't forge others' messages, can't make the host accept undecryptable data, and can't flood the room.
-- **A malicious host.** The host can't forge, reorder or drop messages without members detecting it and nuking the room.
+- **A malicious host.** The host can't forge, edit or reorder messages without members detecting it and nuking the room. If it drops a member's message, that member is warned (see Known limits).
 - **Someone who later gets your disk.** Saved aliases are passphrase-encrypted. Blobs are ciphertext whose keys only ever lived in RAM.
 - **Someone who dumps a running process's memory.** History is sealed in RAM and freed memory is wiped.
 
@@ -113,6 +113,7 @@ A daemon crash is a denial of service against every room on that node, since the
   - **Who joined:** anyone with both can join any number of times, as a fresh alias each time. Watch the join lines and fingerprints, and revoke when done.
 - **Late joiners miss running calls.** A member who joins while a call is already running doesn't get the call key, and can't join until a new call starts.
 - **No reconnect.** A real disconnect is a drop, by design.
+- **Dropped messages are flagged, not prevented.** A host can discard a member's valid message, file or call. The author gets a warning when it hasn't come back within 10 s; other members see nothing, and the host's own rate limit (5/s, burst 20) looks the same. A host can also show different members different histories (SPEC OPEN-2).
 - **Voice frames aren't signed per sender.** They're authenticated as "someone holding the call key". A malicious participant, or the host, could inject audio attributed to someone else. Chat messages and files *are* signed. Per-frame signatures would roughly double call bandwidth.
 - **UDP fast path (direct mode only).**
   - Each connection's UDP datagrams are encrypted and authenticated with per-direction keys derived from a secret only the two ends hold, ratcheted forward every 30 s (see M7).

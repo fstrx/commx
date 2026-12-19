@@ -7,6 +7,7 @@ use commx_core::crypto::{aead_decrypt, aead_encrypt, open_sealed, seal_to, RoomK
 use commx_core::identity::{verify, Identity};
 use commx_core::invite::{check_password_proof, Invite};
 use commx_core::ipc::{AliasInfo, ChatLine, FileInfo, IpcEvent, RoomSummary};
+use commx_core::pending::{Kind, PendingSubmits};
 use commx_core::room::{KillMode, MemberInfo, RoomConfig, MIN_GRACE_SECS};
 use commx_core::secmem::{Locked, SealedLog};
 use commx_core::text::{clean, safe_file_name, valid_name};
@@ -16,7 +17,7 @@ use rand::{rngs::OsRng, RngCore};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use zeroize::Zeroizing;
@@ -252,6 +253,12 @@ pub enum JoinAuth {
     Password { token: [u8; 16], proof: [u8; 32] },
 }
 
+/// Milliseconds on a monotonic clock, for the submit tracker.
+pub fn mono_ms(at: Instant) -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    at.saturating_duration_since(*START.get_or_init(Instant::now)).as_millis() as u64
+}
+
 pub struct Room {
     pub id: RoomId,
     pub cfg: RoomConfig,
@@ -283,6 +290,8 @@ pub struct Room {
     pub fault_armed: Option<&'static str>,
     /// Set once the room has moved to the radio link; IP is ignored from then on.
     pub radio: Option<commx_radio::Radio>,
+    /// Member: own submissions waiting to come back from the host (OPEN-1).
+    pub pending: PendingSubmits,
 }
 
 /// Work the connection task does after releasing the lock.
@@ -389,6 +398,9 @@ impl Room {
     fn apply_block(&mut self, ev: &Events, block: &Block) -> Result<()> {
         let p = &block.payload;
         let mine = p.author == self.me.public().sign_pk;
+        if mine {
+            self.pending.confirm(&p.author_sig);
+        }
         let from_host = p.author == self.host.id.sign_pk;
         match &p.body {
             Body::Msg { .. } => {
@@ -536,8 +548,9 @@ impl Room {
                 Ok(targets)
             }
             Role::Member { host } => {
-                host.send(WireMsg::Submit(payload));
-                Ok(vec![host.bulk()])
+                let bulk = host.bulk();
+                self.submit(Kind::File, payload);
+                Ok(vec![bulk])
             }
         }
     }
@@ -595,11 +608,20 @@ impl Room {
         match &self.role {
             Role::Host { .. } => self.publish(ev, payload),
             // Shown when the host's block comes back, so everyone sees one order.
-            Role::Member { host } => {
-                host.send(WireMsg::Submit(payload));
+            Role::Member { .. } => {
+                self.submit(Kind::Message, payload);
                 Ok(())
             }
         }
+    }
+
+    /// Member: hand a payload to the host and watch for it to come back.
+    pub(crate) fn submit(&mut self, kind: Kind, payload: Payload) {
+        let Role::Member { host } = &self.role else {
+            return;
+        };
+        self.pending.track(&payload.author_sig, kind, mono_ms(Instant::now()));
+        host.send(WireMsg::Submit(payload));
     }
 }
 
@@ -742,6 +764,7 @@ impl Daemon {
             pw_invite: None,
             fault_armed: None,
             radio: None,
+            pending: PendingSubmits::default(),
         };
         room.keys.insert(0, RoomKey::generate());
         let ev = self.events.clone();

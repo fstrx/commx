@@ -439,8 +439,17 @@ The host rate-limits submissions per member (token bucket: 5/s, burst 20).
 It authors `Join`, `Leave` and `KeyRotate` itself, and its own messages go
 straight into the chain.
 
-> **OPEN-1.** A host can also drop *valid* submissions, and the author is
-> never told. Nothing acknowledges a `Submit`.
+**Drop detection.** A host can also drop *valid* submissions. A member shows
+its own submission only once it comes back in a block, so that block is the
+acknowledgement. A member SHOULD remember the `author_sig` of each payload it
+submits and, if no block carrying it has arrived within 10 s, show a warning
+in the room. The entry is then forgotten; a block that arrives late is
+applied as normal. Members track signatures only, never content, and at most
+64 at a time. Browsers check on each host `Heartbeat` (at most 5 s apart)
+rather than on a timer, since background tabs throttle timers.
+
+This makes drops visible to the author, not impossible, and other members
+can't tell (OPEN-1). The host's rate limit drops too and reads the same.
 
 ## 11. Room keys
 
@@ -675,7 +684,7 @@ What the protocol does **not** provide:
   exact sizes, but who talks to whom (outside Tor), when and how much still
   show.
 - **Censorship resistance against the host.** It can drop submissions
-  (OPEN-1) and equivocate (OPEN-2).
+  (OPEN-1; the author is warned, §10.3) and equivocate (OPEN-2).
 - **Deletion by a modified client.** The kill switch is cooperative.
 - **Availability.** The kill switch is a denial of service by design: in
   `AnyMember`, anyone can end the room by disconnecting.
@@ -687,7 +696,7 @@ decisions.
 
 | id | issue | proposed fix |
 |---|---|---|
-| OPEN-1 | **Silent drops.** A host can discard valid submissions, and the author never knows. | Authors watch for their own payload (by hash) coming back in a block and warn after a timeout. Optionally the host returns a signed receipt. |
+| OPEN-1 | **Drops.** A host can discard valid submissions. | *Partly addressed:* authors watch for their own payload (by `author_sig`) to come back in a block and warn after 10 s (§10.3). Still open: other members can't tell, and the author can't prove the drop to them. A host-signed receipt per `Submit` would give the author that proof. |
 | OPEN-2 | **Equivocation.** The host can send different blocks at the same `seq` to different members. | Add `seen: (seq, head)` to `Payload`, covered by `author_sig`. Every member checks other members' `seen` against its own history of heads (kept as a short window of hashes), and nukes on a mismatch. The host can then only hide a fork from members who never speak. |
 | OPEN-3 | **Room config and snapshot not committed.** `cfg`, `members`, `next_seq` and `head` in `JoinOk` are taken on the host's word. The kill mode, the core of the thesis, is not signed into anything other members can compare. | Add a genesis block (`Body::Genesis { cfg }`, seq 0) and send the joiner a host-signed `(room_id, cfg_hash, next_seq, head, members)` snapshot. Members can then compare `cfg_hash` (and with OPEN-2, heads). |
 | OPEN-4 | **Voice frames aren't sender-authenticated.** | Per-sender keys: each participant derives `BLAKE3_derive_key("commx voice sender v1", call_key || sign_pk)`. That stops honest participants being confused but not a hostile one, who still holds every key. Full fix: per-frame signatures (doubles bandwidth) or a per-sender key announced in a signed chain entry, plus a MAC chain. |
@@ -698,7 +707,7 @@ decisions.
 | OPEN-9 | **Rust-shaped encoding.** | Byte-level layouts in this document plus test vectors (§17). Consider a tagged, length-delimited format if a second implementation finds postcard painful. |
 | OPEN-10 | **No formal analysis.** | Model the join (§9.1 and §9.2) and chain rules in Tamarin or ProVerif: host authentication, proof secrecy against a MITM, injective agreement on blocks. |
 | OPEN-11 | **Host-chosen timestamps.** `ts_min` is author-chosen and unchecked. | Members flag entries more than a few minutes off their own clock. |
-| OPEN-12 | **Uploads stall** when the host refuses an announcement: the sender never learns. | Fixed by OPEN-1 (the sender sees its announcement never comes back). |
+| OPEN-12 | **Uploads stall** when the host refuses an announcement. | *Addressed* with OPEN-1: an announcement that never comes back raises the drop warning (§10.3). |
 
 ## 17. Road to 1.0
 

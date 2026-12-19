@@ -85,8 +85,12 @@ impl Host {
 
 /// Move bytes between member and host until an event matches `pred`.
 async fn pump(m: &mut Member, sock: &mut TcpStream, what: &str, pred: impl Fn(&Value) -> bool) -> Value {
+    pump_for(m, sock, 10, what, pred).await
+}
+
+async fn pump_for(m: &mut Member, sock: &mut TcpStream, secs: u64, what: &str, pred: impl Fn(&Value) -> bool) -> Value {
     let mut buf = vec![0u8; 65536];
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(secs), async {
         loop {
             let out = m.take_outgoing();
             if !out.is_empty() {
@@ -151,6 +155,28 @@ async fn web_member_stays_alive_by_answering_heartbeats() {
     assert!(tokio::time::timeout(Duration::from_secs(6), quiet).await.is_err(), "member was dropped");
     host.req(json!({"op": "send", "room_id": room, "text": "still here?"}));
     pump(&mut m, &mut sock, "message after quiet", |e| e["ev"] == "line" && e["text"] == "still here?").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn web_member_learns_when_host_drops_its_message() {
+    let (host, code, room) = host_with_room("drop", 15).await;
+    let addr = commx_core::invite::Invite::decode(&code).unwrap().addr;
+    let mut m = Member::new(&code, "webby", None).unwrap();
+    let mut sock = TcpStream::connect(&addr).await.unwrap();
+    pump(&mut m, &mut sock, "joined", |e| e["ev"] == "joined").await;
+
+    m.send_text("delivered").unwrap();
+    pump(&mut m, &mut sock, "own message echoed", |e| e["ev"] == "line" && e["mine"] == true).await;
+
+    host.req(json!({"op": "debug_fault", "scope": "drop", "room_id": room}));
+    // Let the fault land before submitting.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    m.send_text("swallowed").unwrap();
+    let warn = pump_for(&mut m, &mut sock, 25, "drop warning", |e| {
+        e["ev"] == "line" && e["system"] == true && e["text"].as_str().unwrap_or("").contains("may have been dropped")
+    })
+    .await;
+    assert!(warn["text"].as_str().unwrap().contains("your message"), "{warn}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -863,3 +863,23 @@ fn member_without_a_radio_leaves_at_the_handover() {
     let why = b.expect_nuked(&room, 10);
     assert!(why.contains("no radio"), "{why}");
 }
+
+#[test]
+fn member_learns_when_host_drops_its_message() {
+    let (mut a, mut b) = (Node::spawn("drop-a"), Node::spawn("drop-b"));
+    a.alias("alice");
+    b.alias("bob");
+    let (room, code) = a.room("lounge", "HostOnly", 30, false);
+    b.join(&code);
+
+    b.send(&room, "delivered");
+    a.expect_msg("bob", "delivered");
+
+    fault(&mut a, "drop", Some(&room));
+    b.send(&room, "swallowed");
+    b.expect("drop warning", 20, |v| {
+        v["ev"] == "line"
+            && v["line"]["system"] == true
+            && v["line"]["text"].as_str().unwrap().contains("may have been dropped")
+    });
+}
