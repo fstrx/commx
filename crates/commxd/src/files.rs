@@ -183,8 +183,17 @@ impl FileEntry {
             return false;
         }
         // Authenticate now so garbage is caught early; plaintext is dropped (wiped).
-        if aead_decrypt(self.key.bytes(), nonce, ct, &chunk_aad(&self.id, idx)).is_err() {
+        let Ok(plain) = aead_decrypt(self.key.bytes(), nonce, ct, &chunk_aad(&self.id, idx)) else {
             self.state = FileState::Failed("corrupt chunk".into());
+            self.blob = None;
+            return false;
+        };
+        // Exact size: a bigger chunk would overflow its slot in write_slot,
+        // a smaller one would fail verify() after the whole transfer.
+        let start = idx as usize * FILE_CHUNK;
+        let want = (self.size as usize - start).min(FILE_CHUNK);
+        if plain.len() != want {
+            self.state = FileState::Failed("wrong chunk size".into());
             self.blob = None;
             return false;
         }
@@ -352,6 +361,26 @@ mod tests {
 
         drop(e);
         assert!(!blob_path.exists(), "blob unlinked on drop");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_chunk_fails_instead_of_panicking() {
+        // own dir name: tests run in parallel, don't share the roundtrip test's dir
+        let dir = std::env::temp_dir().join(format!("cx-files-big-{}", std::process::id()));
+        let mut key = [0u8; 32];
+        OsRng.fill_bytes(&mut key);
+        let size = (FILE_CHUNK * 2) as u64;
+        let meta = FileMeta { name: "x.bin".into(), size, chunks: FileMeta::expected_chunks(size), hash: [0; 32], key };
+        let id = [4u8; 16];
+        let mut e = FileEntry::incoming(1, id, [0; 32], "mallory".into(), &meta, &dir);
+
+        // validly encrypted (author has the key), but bigger than a chunk
+        let big = vec![7u8; FILE_CHUNK + 1000];
+        let (n, ct) = aead_encrypt(&key, &big, &chunk_aad(&id, 0)).unwrap();
+
+        assert!(!e.store_chunk(0, &n, &ct));
+        assert!(matches!(e.state, FileState::Failed(_)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
