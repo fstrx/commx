@@ -22,7 +22,9 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 
 use app::App;
-use ratatui::crossterm::event::{KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags};
+use ratatui::crossterm::event::{
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
 use std::collections::VecDeque;
 use std::time::Instant;
 
@@ -67,9 +69,9 @@ async fn main() -> Result<()> {
         eprintln!("commx: hardening failed: {step}: {err}");
     }
     let args = Args::parse();
-    let endpoint = args
-        .socket
-        .unwrap_or_else(|| local_ipc::default_endpoint(&args.data_dir.unwrap_or_else(commx_core::default_data_dir)));
+    let endpoint = args.socket.unwrap_or_else(|| {
+        local_ipc::default_endpoint(&args.data_dir.unwrap_or_else(commx_core::default_data_dir))
+    });
     let (r, mut w) = local_ipc::connect(&endpoint)
         .await
         .with_context(|| format!("can't reach commxd at {endpoint} — is the daemon running?"))?;
@@ -116,7 +118,8 @@ async fn main() -> Result<()> {
     let mut app = App::new();
     // Hold-to-talk needs key-release events: native on Windows, and via the
     // kitty keyboard protocol on terminals that support it.
-    app.release_keys = cfg!(windows) || ratatui::crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
+    app.release_keys = cfg!(windows)
+        || ratatui::crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
     let pushed_flags = !cfg!(windows)
         && app.release_keys
         && ratatui::crossterm::execute!(
@@ -245,7 +248,11 @@ async fn main() -> Result<()> {
 fn on_input(app: &mut App, ev: Event) -> Vec<IpcRequest> {
     let Event::Key(k) = ev else { return Vec::new() };
     // Push-to-talk: hold Space with an empty input (see App::ptt_key).
-    if app.ptt && app.secret.is_none() && app.input.is_empty() && k.code == KeyCode::Char(' ') && k.modifiers.is_empty()
+    if app.ptt
+        && app.secret.is_none()
+        && app.input.is_empty()
+        && k.code == KeyCode::Char(' ')
+        && k.modifiers.is_empty()
     {
         app.ptt_key(k.kind != KeyEventKind::Release, Instant::now());
         return Vec::new();

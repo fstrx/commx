@@ -80,7 +80,10 @@ mod tests {
     fn file_names_cannot_escape_or_trick_the_filesystem() {
         for (evil, want) in [
             ("../Library/LaunchAgents/com.apple.update.plist", "com.apple.update.plist"),
-            ("..\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\x.bat", "x.bat"),
+            (
+                "..\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\x.bat",
+                "x.bat",
+            ),
             ("/etc/passwd", "passwd"),
             ("C:\\Windows\\evil.dll", "evil.dll"),
             ("C:evil.dll", "C_evil.dll"),
@@ -105,7 +108,10 @@ mod tests {
         for evil in ["../../x", "/abs", "\\\\server\\share\\f", "x/..", "./.", "~/.bashrc"] {
             let out = safe_file_name(evil);
             let comps: Vec<_> = std::path::Path::new(&out).components().collect();
-            assert!(matches!(comps.as_slice(), [std::path::Component::Normal(_)]), "{evil:?} -> {out:?}");
+            assert!(
+                matches!(comps.as_slice(), [std::path::Component::Normal(_)]),
+                "{evil:?} -> {out:?}"
+            );
         }
     }
 }

@@ -31,13 +31,17 @@ fn expand_path(p: &str) -> String {
     let home = directories::UserDirs::new().map(|u| u.home_dir().to_path_buf());
     match (p.strip_prefix("~/").or(if p == "~" { Some("") } else { None }), home) {
         (Some(rest), Some(h)) => h.join(rest).to_string_lossy().into_owned(),
-        _ => std::path::absolute(p).map(|a| a.to_string_lossy().into_owned()).unwrap_or_else(|_| p.to_string()),
+        _ => std::path::absolute(p)
+            .map(|a| a.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| p.to_string()),
     }
 }
 
 fn default_download_dir() -> String {
     directories::UserDirs::new()
-        .and_then(|u| u.download_dir().map(|d| d.to_path_buf()).or_else(|| Some(u.home_dir().to_path_buf())))
+        .and_then(|u| {
+            u.download_dir().map(|d| d.to_path_buf()).or_else(|| Some(u.home_dir().to_path_buf()))
+        })
         .map(|d| d.to_string_lossy().into_owned())
         .unwrap_or_else(|| ".".into())
 }
@@ -133,7 +137,10 @@ impl App {
             mic_level: 0.0,
             speaking: Vec::new(),
         };
-        app.log("commx · end-to-end encrypted, memory-only chat. Nothing here touches disk.", false);
+        app.log(
+            "commx · end-to-end encrypted, memory-only chat. Nothing here touches disk.",
+            false,
+        );
         app.log("Start: /alias new <name> --ephemeral  (or /unlock for saved aliases)", false);
         for h in commands::HELP {
             app.log(*h, false);
@@ -173,8 +180,16 @@ impl App {
         self.device_lists = crate::voice::list_devices();
         let (mics, speakers) = self.device_lists.clone();
         let (cur_mic, cur_speaker) = (self.devices.mic.clone(), self.devices.speaker.clone());
-        for (title, list, chosen) in [("microphones", mics, cur_mic), ("speakers", speakers, cur_speaker)] {
-            self.log(format!("{title}{}:", if chosen.is_none() { " (using system default)" } else { "" }), false);
+        for (title, list, chosen) in
+            [("microphones", mics, cur_mic), ("speakers", speakers, cur_speaker)]
+        {
+            self.log(
+                format!(
+                    "{title}{}:",
+                    if chosen.is_none() { " (using system default)" } else { "" }
+                ),
+                false,
+            );
             if list.is_empty() {
                 self.log("  none found", true);
             }
@@ -205,7 +220,8 @@ impl App {
             return Ok(Some(exact.clone()));
         }
         let lower = arg.to_lowercase();
-        let hits: Vec<&String> = list.iter().filter(|d| d.to_lowercase().contains(&lower)).collect();
+        let hits: Vec<&String> =
+            list.iter().filter(|d| d.to_lowercase().contains(&lower)).collect();
         match hits.as_slice() {
             [one] => Ok(Some((*one).clone())),
             [] => Err(format!("no device matching '{arg}' (see /devices)")),
@@ -317,7 +333,10 @@ impl App {
                 };
                 self.log(format!("invite for #{name} ({kind}):"), false);
                 self.log(code.clone(), false);
-                self.local_line(&room_id, format!("invite ({kind}) — send it over a channel you trust:"));
+                self.local_line(
+                    &room_id,
+                    format!("invite ({kind}) — send it over a channel you trust:"),
+                );
                 self.local_line(&room_id, code);
                 if let Some(link) = web_link {
                     self.log(format!("browser link (same invite): {link}"), false);
@@ -329,7 +348,8 @@ impl App {
                         self.local_line(&room_id, note);
                     }
                 }
-                self.notice = Some(Notice { text: format!("invite ready for #{name}"), error: false });
+                self.notice =
+                    Some(Notice { text: format!("invite ready for #{name}"), error: false });
             }
             IpcEvent::Room { room } => {
                 let id = room.room_id.clone();
@@ -347,7 +367,8 @@ impl App {
             }
             IpcEvent::History { room_id, lines } => {
                 // Keep invite lines we added locally after whatever history says.
-                let local: Vec<ChatLine> = self.lines.remove(&room_id).map(|l| l.all()).unwrap_or_default();
+                let local: Vec<ChatLine> =
+                    self.lines.remove(&room_id).map(|l| l.all()).unwrap_or_default();
                 let log = self.log_for(&room_id);
                 for l in lines.iter().chain(local.iter().filter(|l| l.from == LOCAL)) {
                     log.push(l);
@@ -368,7 +389,14 @@ impl App {
                     self.local_line(&room_id, "no files in this room".into());
                 }
                 for f in list {
-                    let line = format!("#{} {} · {} · from {} · {}", f.no, f.name, human_size(f.size), f.from, f.state);
+                    let line = format!(
+                        "#{} {} · {} · from {} · {}",
+                        f.no,
+                        f.name,
+                        human_size(f.size),
+                        f.from,
+                        f.state
+                    );
                     self.local_line(&room_id, line);
                 }
             }
@@ -399,7 +427,9 @@ impl App {
                 Secret::NewAlias(name) => {
                     vec![IpcRequest::AliasNew { name, ephemeral: false, passphrase: Some(input) }]
                 }
-                Secret::InvitePassword(room_id) => vec![IpcRequest::InvitePassword { room_id, password: input }],
+                Secret::InvitePassword(room_id) => {
+                    vec![IpcRequest::InvitePassword { room_id, password: input }]
+                }
                 Secret::JoinPassword(code) => {
                     self.notice = Some(Notice { text: "connecting…".into(), error: false });
                     vec![IpcRequest::Join { code, password: Some(input) }]
@@ -522,7 +552,11 @@ impl App {
             Command::Mute => {
                 self.muted = !self.muted;
                 self.notify(
-                    if self.muted { "microphone muted (still sending silence)" } else { "microphone on" },
+                    if self.muted {
+                        "microphone muted (still sending silence)"
+                    } else {
+                        "microphone on"
+                    },
                     false,
                 );
                 Vec::new()
@@ -572,7 +606,10 @@ impl App {
                         } else {
                             self.devices.speaker = choice;
                         }
-                        self.notify(format!("{} → {label}", if mic { "microphone" } else { "speakers" }), false);
+                        self.notify(
+                            format!("{} → {label}", if mic { "microphone" } else { "speakers" }),
+                            false,
+                        );
                     }
                     Err(e) => self.notify(e, true),
                 }
@@ -657,7 +694,10 @@ mod tests {
     #[test]
     fn resolves_devices_by_number_name_and_substring() {
         let mut app = App::new();
-        app.device_lists = (vec!["MacBook Pro Microphone".into(), "USB Headset Mic".into()], vec!["AirPods".into()]);
+        app.device_lists = (
+            vec!["MacBook Pro Microphone".into(), "USB Headset Mic".into()],
+            vec!["AirPods".into()],
+        );
         assert_eq!(app.resolve_device("2", true).unwrap().as_deref(), Some("USB Headset Mic"));
         assert_eq!(app.resolve_device("usb", true).unwrap().as_deref(), Some("USB Headset Mic"));
         assert_eq!(app.resolve_device("default", true).unwrap(), None);

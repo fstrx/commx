@@ -89,7 +89,8 @@ mod imp {
     use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
     use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
     use windows_sys::Win32::Security::Authorization::{
-        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SDDL_REVISION_1,
     };
     use windows_sys::Win32::Security::{
         EqualSid, GetTokenInformation, TokenUser, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
@@ -109,7 +110,13 @@ mod imp {
             let mut len = 0u32;
             GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut len);
             let mut buf = vec![0u8; len as usize];
-            let ok = GetTokenInformation(token, TokenUser, buf.as_mut_ptr() as *mut c_void, len, &mut len);
+            let ok = GetTokenInformation(
+                token,
+                TokenUser,
+                buf.as_mut_ptr() as *mut c_void,
+                len,
+                &mut len,
+            );
             CloseHandle(token);
             if ok == 0 {
                 return Err(io::Error::last_os_error());
@@ -133,7 +140,8 @@ mod imp {
             let len = (0..).take_while(|&i| *sid_str.add(i) != 0).count();
             let sid = String::from_utf16_lossy(std::slice::from_raw_parts(sid_str, len));
             LocalFree(sid_str as *mut c_void);
-            let sddl: Vec<u16> = format!("D:P(A;;GA;;;{sid})").encode_utf16().chain(Some(0)).collect();
+            let sddl: Vec<u16> =
+                format!("D:P(A;;GA;;;{sid})").encode_utf16().chain(Some(0)).collect();
             let mut sd: *mut c_void = std::ptr::null_mut();
             if ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 sddl.as_ptr(),
@@ -182,7 +190,10 @@ mod imp {
             CloseHandle(proc);
             let mine = process_user(GetCurrentProcess())?;
             if EqualSid(sid_of(&theirs?), sid_of(&mine)) == 0 {
-                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "pipe is owned by another user"));
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "pipe is owned by another user",
+                ));
             }
         }
         let (r, w) = tokio::io::split(pipe);
@@ -198,7 +209,10 @@ mod imp {
         pub fn bind(endpoint: &str) -> io::Result<Self> {
             let next = create(endpoint, true).map_err(|e| {
                 if e.kind() == io::ErrorKind::PermissionDenied {
-                    io::Error::new(io::ErrorKind::AddrInUse, "commxd already running (or pipe name taken)")
+                    io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        "commxd already running (or pipe name taken)",
+                    )
                 } else {
                     e
                 }

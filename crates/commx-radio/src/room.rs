@@ -18,8 +18,8 @@ use zeroize::Zeroizing;
 
 use crate::airtime::{Budget, LoRa};
 use crate::packet::{
-    bucket, mac, short_hash, signing_bytes, unix_hour, unpad, EpochChain, Header, Kind, MAC_LEN, MAX_CTR, MAX_TEXT,
-    MTU, OVERHEAD, SIG_LEN,
+    bucket, mac, short_hash, signing_bytes, unix_hour, unpad, EpochChain, Header, Kind, MAC_LEN,
+    MAX_CTR, MAX_TEXT, MTU, OVERHEAD, SIG_LEN,
 };
 
 /// Most entries one `ORDER` sequences: 32 + 4 + 10 × 13 + 64 = 230.
@@ -270,7 +270,8 @@ fn rekey_crypto(
     m[..4].copy_from_slice(&epoch.to_be_bytes());
     m[4..8].copy_from_slice(&hour.to_be_bytes());
     m[8] = idx;
-    let nonce: [u8; 24] = blake3::derive_key("commx radio rekey nonce v1", &m)[..24].try_into().unwrap();
+    let nonce: [u8; 24] =
+        blake3::derive_key("commx radio rekey nonce v1", &m)[..24].try_into().unwrap();
     let mut aad = room_id.to_vec();
     aad.extend_from_slice(&m);
     (XChaCha20Poly1305::new(Key::from_slice(pair)), nonce, aad)
@@ -393,7 +394,11 @@ impl Radio {
     }
 
     fn name(&self, idx: u8) -> String {
-        self.members.get(idx as usize).and_then(|m| m.as_ref()).map(|m| m.name.clone()).unwrap_or_else(|| "?".into())
+        self.members
+            .get(idx as usize)
+            .and_then(|m| m.as_ref())
+            .map(|m| m.name.clone())
+            .unwrap_or_else(|| "?".into())
     }
 
     fn member(&self, idx: u8) -> Option<&Member> {
@@ -443,7 +448,14 @@ impl Radio {
         let this = *ctr;
         *ctr += 1;
         let (seen_seq, seen_head) = self.seen();
-        Some(Header { kind, sender: self.my_idx, ctr: this, epoch: epoch as u8, seen_seq, seen_head })
+        Some(Header {
+            kind,
+            sender: self.my_idx,
+            ctr: this,
+            epoch: epoch as u8,
+            seen_seq,
+            seen_head,
+        })
     }
 
     fn remember(&mut self, id: PktId, raw: Vec<u8>) {
@@ -608,7 +620,11 @@ impl Radio {
                 if self.is_host() {
                     self.unordered.push_back((id, hash));
                 }
-                self.events.push_back(Event::Msg { from: self.name(self.my_idx), mine: true, text });
+                self.events.push_back(Event::Msg {
+                    from: self.name(self.my_idx),
+                    mine: true,
+                    text,
+                });
                 Some(pkt)
             }
             Out::Order => {
@@ -667,13 +683,17 @@ impl Radio {
                     _ => return None,
                 };
                 let (hour, ck) = chain.chain_key();
-                let idxs: Vec<u8> = idxs.into_iter().filter(|i| self.pair.contains_key(i)).collect();
+                let idxs: Vec<u8> =
+                    idxs.into_iter().filter(|i| self.pair.contains_key(i)).collect();
                 let mut body = vec![new_epoch as u8, idxs.len() as u8];
                 body.extend_from_slice(&hour.to_be_bytes());
                 for idx in idxs {
                     let pk = self.pair.get(&idx)?;
-                    let (aead, nonce, aad) = rekey_crypto(pk.bytes(), &self.room_id, new_epoch, hour, idx);
-                    let ct = aead.encrypt(XNonce::from_slice(&nonce), Payload { msg: ck, aad: &aad }).ok()?;
+                    let (aead, nonce, aad) =
+                        rekey_crypto(pk.bytes(), &self.room_id, new_epoch, hour, idx);
+                    let ct = aead
+                        .encrypt(XNonce::from_slice(&nonce), Payload { msg: ck, aad: &aad })
+                        .ok()?;
                     body.push(idx);
                     body.extend_from_slice(&ct);
                 }
@@ -760,7 +780,12 @@ impl Radio {
 
     /// Check a host-signed packet whose unpadded body is `body[..len]`
     /// (signature last). Returns where the signature starts.
-    fn host_signed(&self, hdr: &Header, body: &[u8], len: usize) -> std::result::Result<usize, String> {
+    fn host_signed(
+        &self,
+        hdr: &Header,
+        body: &[u8],
+        len: usize,
+    ) -> std::result::Result<usize, String> {
         if hdr.sender != 0 {
             return Err(format!("{} sent a host-only packet", self.name(hdr.sender)));
         }
@@ -769,7 +794,11 @@ impl Radio {
             return Err("malformed packet from the host".into());
         };
         let host = self.member(0).ok_or("no host")?;
-        if !verify(&host.id.sign_pk, &signing_bytes(&self.room_id, hdr, &body[..split]), &body[split..]) {
+        if !verify(
+            &host.id.sign_pk,
+            &signing_bytes(&self.room_id, hdr, &body[..split]),
+            &body[split..],
+        ) {
             return Err("bad host signature".into());
         }
         Ok(split)
@@ -784,7 +813,11 @@ impl Radio {
             return Err(format!("malformed message from {from}"));
         };
         let author = self.member(hdr.sender).ok_or("unknown sender")?;
-        if !verify(&author.id.sign_pk, &signing_bytes(&self.room_id, hdr, &body[..split]), &body[split..]) {
+        if !verify(
+            &author.id.sign_pk,
+            &signing_bytes(&self.room_id, hdr, &body[..split]),
+            &body[split..],
+        ) {
             return Err(format!("forged message claiming to be from {from}"));
         }
         if self.msgs.contains_key(&id) {
@@ -802,7 +835,15 @@ impl Radio {
         let text = Zeroizing::new(String::from_utf8_lossy(&body[..end]).into_owned());
         self.track(
             id,
-            MsgState { hash, author: hdr.sender, mine: false, confirmed, orders_since: 0, retries: 0, next_retry: 0 },
+            MsgState {
+                hash,
+                author: hdr.sender,
+                mine: false,
+                confirmed,
+                orders_since: 0,
+                retries: 0,
+                next_retry: 0,
+            },
         );
         self.remember(id, pkt.to_vec());
         if self.is_host() {
@@ -833,7 +874,14 @@ impl Radio {
         *h.finalize().as_bytes()
     }
 
-    fn on_order(&mut self, hdr: &Header, body: &[u8], pkt: &[u8], id: PktId, fresh: bool) -> Handled {
+    fn on_order(
+        &mut self,
+        hdr: &Header,
+        body: &[u8],
+        pkt: &[u8],
+        id: PktId,
+        fresh: bool,
+    ) -> Handled {
         if body.len() < 4 || body[3] as usize > ORDER_MAX {
             return Err("malformed order from the host".into());
         }
@@ -849,7 +897,9 @@ impl Radio {
         }
         if first < self.next_seq {
             // Already applied: it must say exactly what we applied.
-            if let (Some(before), Some(after)) = (self.boundaries.get(&first), self.boundaries.get(&(first + n))) {
+            if let (Some(before), Some(after)) =
+                (self.boundaries.get(&first), self.boundaries.get(&(first + n)))
+            {
                 if self.next_head(before, first, entries) != *after {
                     return Err("the host sent two different orders for the same messages".into());
                 }
@@ -888,7 +938,13 @@ impl Radio {
         self.target_seq = self.target_seq.max(seq);
     }
 
-    fn apply_order(&mut self, first: u32, entries: &[u8], pkt: &[u8], id: PktId) -> std::result::Result<(), String> {
+    fn apply_order(
+        &mut self,
+        first: u32,
+        entries: &[u8],
+        pkt: &[u8],
+        id: PktId,
+    ) -> std::result::Result<(), String> {
         let n = (entries.len() / ENTRY_LEN) as u32;
         self.head = self.next_head(&self.head, first, entries);
         self.next_seq = first + n;
@@ -907,7 +963,9 @@ impl Radio {
             match self.msgs.get_mut(&eid) {
                 Some(m) if m.hash != e.hash => {
                     let who = self.name(eid.0);
-                    return Err(format!("the host's order names a different message from {who} than the one sent"));
+                    return Err(format!(
+                        "the host's order names a different message from {who} than the one sent"
+                    ));
                 }
                 Some(m) => m.confirmed = true,
                 None if eid.0 == self.my_idx => {
@@ -922,7 +980,8 @@ impl Radio {
             self.age_unconfirmed();
         }
         // Reported chain positions we've now reached.
-        let reached: Vec<(u32, [u8; 4])> = self.claims.iter().filter(|(s, _)| *s <= self.next_seq).copied().collect();
+        let reached: Vec<(u32, [u8; 4])> =
+            self.claims.iter().filter(|(s, _)| *s <= self.next_seq).copied().collect();
         self.claims.retain(|(s, _)| *s > self.next_seq);
         for (s, h) in reached {
             self.check_full_claim(s, h)?;
@@ -979,11 +1038,13 @@ impl Radio {
     fn check_full_claim(&self, seq: u32, head4: [u8; 4]) -> std::result::Result<(), String> {
         match self.boundaries.get(&seq) {
             Some(h) if h[..4] != head4 => {
-                Err("members disagree on the chain: the host showed them different histories".into())
+                Err("members disagree on the chain: the host showed them different histories"
+                    .into())
             }
             Some(_) => Ok(()),
             None if self.boundaries.keys().next().is_some_and(|&lo| seq >= lo) => {
-                Err("members disagree on the chain: the host showed them different histories".into())
+                Err("members disagree on the chain: the host showed them different histories"
+                    .into())
             }
             None => Ok(()),
         }
@@ -994,11 +1055,17 @@ impl Radio {
             return Ok(Verdict::Ignored);
         };
         let Some(pk) = self.pair.get(&hdr.sender) else { return Ok(Verdict::Ignored) };
-        Ok(if mac(pk.bytes(), hdr, &[]) == body[..] { Verdict::Authentic } else { Verdict::Ignored })
+        Ok(if mac(pk.bytes(), hdr, &[]) == body[..] {
+            Verdict::Authentic
+        } else {
+            Verdict::Ignored
+        })
     }
 
     fn on_repair(&mut self, hdr: &Header, body: &[u8], fresh: bool, now: u64) -> Handled {
-        let Some(body) = body.first().and_then(|&n| unpad(body, 1 + REPAIR_ENTRY * n as usize + MAC_LEN)) else {
+        let Some(body) =
+            body.first().and_then(|&n| unpad(body, 1 + REPAIR_ENTRY * n as usize + MAC_LEN))
+        else {
             return Ok(Verdict::Ignored);
         };
         if !fresh {
@@ -1007,7 +1074,9 @@ impl Radio {
         let split = body.len() - MAC_LEN;
         // Anyone may answer, but only the host can check who asked.
         let verdict = match self.pair.get(&hdr.sender) {
-            Some(pk) if self.is_host() && mac(pk.bytes(), hdr, &body[..split]) == body[split..] => Verdict::Authentic,
+            Some(pk) if self.is_host() && mac(pk.bytes(), hdr, &body[..split]) == body[split..] => {
+                Verdict::Authentic
+            }
             _ if self.is_host() => return Ok(Verdict::Ignored),
             _ => Verdict::Ignored,
         };
@@ -1044,7 +1113,11 @@ impl Radio {
         }
         if idx != 0 {
             if let Some(m) = self.members.get_mut(idx as usize).and_then(Option::take) {
-                self.events.push_back(Event::MemberGone { name: m.name, id: m.id, why: "removed by the host" });
+                self.events.push_back(Event::MemberGone {
+                    name: m.name,
+                    id: m.id,
+                    why: "removed by the host",
+                });
             }
         }
         Ok(Verdict::Authentic)
@@ -1054,7 +1127,8 @@ impl Radio {
         if body.len() < 2 || body[1] as usize > REKEY_MAX {
             return Err("malformed rekey from the host".into());
         }
-        let split = self.host_signed(hdr, body, REKEY_HEAD + REKEY_ENTRY * body[1] as usize + SIG_LEN)?;
+        let split =
+            self.host_signed(hdr, body, REKEY_HEAD + REKEY_ENTRY * body[1] as usize + SIG_LEN)?;
         let cur = self.epoch();
         if body[0] != cur.wrapping_add(1) as u8 {
             // Old news, or a rekey we already have.
@@ -1062,14 +1136,20 @@ impl Radio {
         }
         let new_epoch = cur + 1;
         let hour = u32::from_be_bytes(body[2..6].try_into().unwrap());
-        let mine = body[REKEY_HEAD..split].as_chunks::<REKEY_ENTRY>().0.iter().find(|e| e[0] == self.my_idx);
+        let mine = body[REKEY_HEAD..split]
+            .as_chunks::<REKEY_ENTRY>()
+            .0
+            .iter()
+            .find(|e| e[0] == self.my_idx);
         if let (Some(e), Some(pk)) = (mine, self.pair.get(&0)) {
-            let (aead, nonce, aad) = rekey_crypto(pk.bytes(), &self.room_id, new_epoch, hour, self.my_idx);
+            let (aead, nonce, aad) =
+                rekey_crypto(pk.bytes(), &self.room_id, new_epoch, hour, self.my_idx);
             let ck = aead
                 .decrypt(XNonce::from_slice(&nonce), Payload { msg: &e[1..], aad: &aad })
                 .map(Zeroizing::new)
                 .map_err(|_| "the host's new room key doesn't open".to_string())?;
-            let ck: &[u8; 32] = ck.as_slice().try_into().map_err(|_| "bad room key length".to_string())?;
+            let ck: &[u8; 32] =
+                ck.as_slice().try_into().map_err(|_| "bad room key length".to_string())?;
             self.switch_epoch(EpochChain::start(new_epoch, hour, ck));
             self.ctrs.retain(|e, _| *e >= cur);
         }
@@ -1123,7 +1203,11 @@ impl Radio {
         if !self.is_host() {
             let order_ms = self.order_ms();
             let mut retry = Vec::new();
-            for (id, m) in self.msgs.iter_mut().filter(|(_, m)| m.mine && !m.confirmed && m.retries < MAX_RETRIES) {
+            for (id, m) in self
+                .msgs
+                .iter_mut()
+                .filter(|(_, m)| m.mine && !m.confirmed && m.retries < MAX_RETRIES)
+            {
                 if now >= m.next_retry {
                     m.retries += 1;
                     m.next_retry = now + (2 * order_ms * (m.retries as u64 + 1)).min(4 * order_ms);
@@ -1135,12 +1219,14 @@ impl Radio {
                     self.ctl.push_back(Out::Raw(id));
                 }
                 if flag {
-                    self.events.push_back(Event::Unconfirmed { from: self.name(self.my_idx), mine: true });
+                    self.events
+                        .push_back(Event::Unconfirmed { from: self.name(self.my_idx), mine: true });
                 }
             }
         }
 
-        let due: Vec<PktId> = self.rb.iter().filter(|(_, &t)| t <= now).map(|(id, _)| *id).collect();
+        let due: Vec<PktId> =
+            self.rb.iter().filter(|(_, &t)| t <= now).map(|(id, _)| *id).collect();
         for id in due {
             self.rb.remove(&id);
             self.ctl.push_back(Out::Raw(id));
@@ -1169,7 +1255,10 @@ impl Radio {
             }
         }
 
-        if now.saturating_sub(self.last_tx) >= self.beat_ms() && self.ctl.is_empty() && self.texts.is_empty() {
+        if now.saturating_sub(self.last_tx) >= self.beat_ms()
+            && self.ctl.is_empty()
+            && self.texts.is_empty()
+        {
             self.ctl.push_back(if self.is_host() { Out::Order } else { Out::Beat });
         }
     }
@@ -1182,7 +1271,8 @@ impl Radio {
         self.events.push_back(Event::MemberGone { name: m.name, id: m.id, why });
         self.ctl.push_back(Out::Remove(idx));
         let new_epoch = self.epoch() + 1;
-        let rest: Vec<u8> = (1..self.members.len() as u8).filter(|&i| self.member(i).is_some()).collect();
+        let rest: Vec<u8> =
+            (1..self.members.len() as u8).filter(|&i| self.member(i).is_some()).collect();
         // A fresh random chain: nothing about it follows from earlier keys.
         let seed = Locked::<32>::random();
         let chain = EpochChain::start(new_epoch, unix_hour(self.now), seed.bytes());

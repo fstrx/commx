@@ -18,7 +18,13 @@ enum After {
     Nothing,
     Gone(&'static str),
     Nuke(String, bool),
-    Radio { head: [u8; 32], grace: u64, hour: u32, pair_key: zeroize::Zeroizing<[u8; 32]>, sig: Vec<u8> },
+    Radio {
+        head: [u8; 32],
+        grace: u64,
+        hour: u32,
+        pair_key: zeroize::Zeroizing<[u8; 32]>,
+        sig: Vec<u8>,
+    },
 }
 
 impl Daemon {
@@ -59,13 +65,20 @@ impl Daemon {
             (PeerKind::Member(_), WireMsg::Leave { .. }) => After::Gone("left"),
             (PeerKind::Host, WireMsg::Block(b)) => match room.member_block(&ev, &b) {
                 Ok(()) => After::Nothing,
-                Err(e) => After::Nuke(format!("integrity failure, host may be compromised: {e}"), true),
+                Err(e) => {
+                    After::Nuke(format!("integrity failure, host may be compromised: {e}"), true)
+                }
             },
-            (PeerKind::Host, WireMsg::RadioGo { room_id: rid, head, grace_secs, hour, pair_key, sig })
-                if rid == room_id =>
-            {
-                After::Radio { head, grace: grace_secs, hour, pair_key: zeroize::Zeroizing::new(pair_key), sig }
-            }
+            (
+                PeerKind::Host,
+                WireMsg::RadioGo { room_id: rid, head, grace_secs, hour, pair_key, sig },
+            ) if rid == room_id => After::Radio {
+                head,
+                grace: grace_secs,
+                hour,
+                pair_key: zeroize::Zeroizing::new(pair_key),
+                sig,
+            },
             (PeerKind::Host, WireMsg::Nuke { room_id: rid, sig }) => {
                 if rid == room_id && verify_nuke(&room.chain.host_pk, &rid, &sig) {
                     After::Nuke("host nuked the room".into(), false)
@@ -142,7 +155,9 @@ impl Daemon {
                     KillMode::HostOnly => {
                         // Members only receive blocks, never the key itself, so
                         // removing them + rotating locks them out going forward.
-                        let ok = room.host_body(&ev, Body::Leave { sign_pk: pk }).and_then(|_| room.rotate_key(&ev));
+                        let ok = room
+                            .host_body(&ev, Body::Leave { sign_pk: pk })
+                            .and_then(|_| room.rotate_key(&ev));
                         if ok.is_err() {
                             self.nuke(&room_id, "key rotation failed", true);
                         }
@@ -161,9 +176,10 @@ impl Daemon {
         }
         if tell_peers {
             match &room.role {
-                Role::Host { .. } => {
-                    room.send_all(&WireMsg::Nuke { room_id: *room_id, sig: room.me.sign(&nuke_bytes(room_id)) })
-                }
+                Role::Host { .. } => room.send_all(&WireMsg::Nuke {
+                    room_id: *room_id,
+                    sig: room.me.sign(&nuke_bytes(room_id)),
+                }),
                 Role::Member { .. } => room.send_all(&WireMsg::Leave { room_id: *room_id }),
             }
         }
@@ -204,8 +220,12 @@ impl Daemon {
 
         let slept = self.power.tick();
         if !slept.is_zero() {
-            let ids: Vec<RoomId> =
-                self.rooms.iter().filter(|(_, r)| slept.as_secs() >= r.cfg.grace_secs).map(|(id, _)| *id).collect();
+            let ids: Vec<RoomId> = self
+                .rooms
+                .iter()
+                .filter(|(_, r)| slept.as_secs() >= r.cfg.grace_secs)
+                .map(|(id, _)| *id)
+                .collect();
             for id in ids {
                 let reason = format!("machine slept {}s, past the grace window", slept.as_secs());
                 self.nuke(&id, &reason, true);
@@ -292,7 +312,8 @@ fn tick_room(room: &mut Room, ev: &Events, now: Instant) -> Vec<(PeerKind, &'sta
     for kind in room.pending.overdue(mono_ms(now)) {
         room.system(ev, pending::warning(kind));
     }
-    let stalled: Vec<[u8; 16]> = room.files.values().filter(|f| f.stalled(FILE_STALL)).map(|f| f.id).collect();
+    let stalled: Vec<[u8; 16]> =
+        room.files.values().filter(|f| f.stalled(FILE_STALL)).map(|f| f.id).collect();
     for id in stalled {
         if let Some(f) = room.files.get_mut(&id) {
             f.state = FileState::Failed("transfer stalled".into());

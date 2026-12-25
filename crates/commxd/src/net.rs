@@ -26,7 +26,8 @@ use zeroize::Zeroizing;
 
 use crate::files::hash_file;
 use crate::state::{
-    lock, Followup, JoinAuth, Lanes, Peer, PeerKind, Role, Room, Shared, BULK_QUEUE, MAX_LINES, MEDIA_QUEUE, PEER_QUEUE,
+    lock, Followup, JoinAuth, Lanes, Peer, PeerKind, Role, Room, Shared, BULK_QUEUE, MAX_LINES,
+    MEDIA_QUEUE, PEER_QUEUE,
 };
 use crate::supervise::contain;
 use crate::transport::{Net, SecureReader, SecureWriter};
@@ -153,8 +154,11 @@ pub async fn handle_inbound(
     let Ok(conn) = conn else { return };
     let mut reader = conn.reader;
     let mut writer = conn.writer;
-    let (room_id, auth, member, sig) = match tokio::time::timeout(JOIN_TIMEOUT, reader.recv()).await {
-        Ok(Ok(WireMsg::JoinReq { room_id, token, member, sig })) => (room_id, JoinAuth::Token(token), member, sig),
+    let (room_id, auth, member, sig) = match tokio::time::timeout(JOIN_TIMEOUT, reader.recv()).await
+    {
+        Ok(Ok(WireMsg::JoinReq { room_id, token, member, sig })) => {
+            (room_id, JoinAuth::Token(token), member, sig)
+        }
         // Password invite: prove who we are first, then take the proof.
         Ok(Ok(WireMsg::JoinHello { room_id, token })) => {
             let hello = contain(|| lock(&shared).pw_hello(&room_id, &token, &conn.handshake_hash))
@@ -183,7 +187,8 @@ pub async fn handle_inbound(
         let udp = d.udp_out.clone().map(|out| UdpPath::new(conn.secret.bytes(), false, None, out));
         let udp_id = udp.as_ref().map(|u| u.id);
         let peer = Peer::new(lanes, cancel_tx, udp);
-        let res = match contain(|| d.admit(room_id, auth, member, &sig, &conn.handshake_hash, peer)) {
+        let res = match contain(|| d.admit(room_id, auth, member, &sig, &conn.handshake_hash, peer))
+        {
             Ok(r) => r,
             Err(()) => {
                 d.contained_fault(&room_id);
@@ -207,14 +212,20 @@ pub async fn handle_inbound(
 }
 
 /// Member side: dial a host from an invite code and join its room.
-pub async fn join(shared: Shared, transport: Arc<Net>, code: &str, password: Option<&str>) -> Result<RoomId> {
+pub async fn join(
+    shared: Shared,
+    transport: Arc<Net>,
+    code: &str,
+    password: Option<&str>,
+) -> Result<RoomId> {
     let invite = Invite::decode(code)?;
     // Derive before dialing, so the host isn't kept waiting on Argon2.
     let pw_key = match (invite.password, password) {
         (false, _) => None,
         (true, None) => bail!("that invite needs a password"),
         (true, Some(pw)) => {
-            let (pw, room_id, token) = (Zeroizing::new(pw.to_string()), invite.room_id, invite.token);
+            let (pw, room_id, token) =
+                (Zeroizing::new(pw.to_string()), invite.room_id, invite.token);
             Some(tokio::task::spawn_blocking(move || password_key(&pw, &room_id, &token)).await??)
         }
     };
@@ -234,15 +245,33 @@ pub async fn join(shared: Shared, transport: Arc<Net>, code: &str, password: Opt
     let member = MemberInfo { name: me.name.clone(), id: me.public() };
     let sig = me.sign(&channel_binding(&conn.handshake_hash, "member"));
     match &pw_key {
-        None => writer.send(&WireMsg::JoinReq { room_id: invite.room_id, token: invite.token, member, sig }).await?,
+        None => {
+            writer
+                .send(&WireMsg::JoinReq {
+                    room_id: invite.room_id,
+                    token: invite.token,
+                    member,
+                    sig,
+                })
+                .await?
+        }
         Some(key) => {
             // Nothing derived from the password leaves until the far end has
             // proven, on this very channel, that it is the invite's host.
-            writer.send(&WireMsg::JoinHello { room_id: invite.room_id, token: invite.token }).await?;
-            match tokio::time::timeout(JOIN_TIMEOUT, reader.recv()).await.context("host didn't answer")?? {
+            writer
+                .send(&WireMsg::JoinHello { room_id: invite.room_id, token: invite.token })
+                .await?;
+            match tokio::time::timeout(JOIN_TIMEOUT, reader.recv())
+                .await
+                .context("host didn't answer")??
+            {
                 WireMsg::HostProof { host, sig: host_sig } => {
                     if host.id != invite.host
-                        || !verify(&host.id.sign_pk, &channel_binding(&conn.handshake_hash, "host"), &host_sig)
+                        || !verify(
+                            &host.id.sign_pk,
+                            &channel_binding(&conn.handshake_hash, "host"),
+                            &host_sig,
+                        )
                     {
                         bail!("host failed identity proof");
                     }
@@ -252,12 +281,19 @@ pub async fn join(shared: Shared, transport: Arc<Net>, code: &str, password: Opt
             }
             let proof = password_proof(key, &conn.handshake_hash);
             writer
-                .send(&WireMsg::JoinReqPw { room_id: invite.room_id, token: invite.token, member, sig, proof })
+                .send(&WireMsg::JoinReqPw {
+                    room_id: invite.room_id,
+                    token: invite.token,
+                    member,
+                    sig,
+                    proof,
+                })
                 .await?;
         }
     }
 
-    let reply = tokio::time::timeout(JOIN_TIMEOUT, reader.recv()).await.context("host didn't answer")??;
+    let reply =
+        tokio::time::timeout(JOIN_TIMEOUT, reader.recv()).await.context("host didn't answer")??;
     let (cfg, host, host_sig, epoch, sealed_key, members, next_seq, head) = match reply {
         WireMsg::JoinOk { cfg, host, host_sig, epoch, sealed_key, members, next_seq, head } => {
             (cfg, host, host_sig, epoch, sealed_key, members, next_seq, head)
@@ -272,7 +308,9 @@ pub async fn join(shared: Shared, transport: Arc<Net>, code: &str, password: Opt
     if !verify(&host.id.sign_pk, &channel_binding(&conn.handshake_hash, "host"), &host_sig) {
         bail!("host failed identity proof");
     }
-    let key = RoomKey::from_bytes(&open_sealed(&me, &sealed_key).map_err(|_| anyhow!("can't open room key"))?)?;
+    let key = RoomKey::from_bytes(
+        &open_sealed(&me, &sealed_key).map_err(|_| anyhow!("can't open room key"))?,
+    )?;
 
     // The host's UDP port is its TCP port (same advertised address). Resolve
     // only when the UDP fast path is actually on: in Tor mode the system
@@ -292,7 +330,8 @@ pub async fn join(shared: Shared, transport: Arc<Net>, code: &str, password: Opt
     // Everything the host told us about the room is displayed; scrub it.
     let mut cfg = cfg;
     cfg.name = clean(&cfg.name);
-    let members: Vec<MemberInfo> = members.into_iter().map(|m| MemberInfo { name: clean(&m.name), id: m.id }).collect();
+    let members: Vec<MemberInfo> =
+        members.into_iter().map(|m| MemberInfo { name: clean(&m.name), id: m.id }).collect();
     let host = MemberInfo { name: clean(&host.name), id: host.id };
     {
         let mut d = lock(&shared);
@@ -311,7 +350,9 @@ pub async fn join(shared: Shared, transport: Arc<Net>, code: &str, password: Opt
                 host: Peer::new(
                     lanes,
                     cancel_tx,
-                    d.udp_out.clone().map(|out| UdpPath::new(conn.secret.bytes(), true, host_udp, out)),
+                    d.udp_out
+                        .clone()
+                        .map(|out| UdpPath::new(conn.secret.bytes(), true, host_udp, out)),
                 ),
             },
             last_hb: Instant::now(),
@@ -365,12 +406,15 @@ pub async fn send_file(
     if size > MAX_FILE_SIZE {
         bail!("file too large (max {})", human_size(MAX_FILE_SIZE));
     }
-    let mut name = safe_file_name(&path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+    let mut name = safe_file_name(
+        &path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+    );
     if let (true, Some(raw)) = (cfg!(debug_assertions), raw_name) {
         name = raw;
     }
     let key = Locked::<32>::random();
-    let meta = FileMeta { name, size, chunks: FileMeta::expected_chunks(size), hash, key: *key.bytes() };
+    let meta =
+        FileMeta { name, size, chunks: FileMeta::expected_chunks(size), hash, key: *key.bytes() };
     let mut file_id = [0u8; 16];
     OsRng.fill_bytes(&mut file_id);
 
@@ -406,12 +450,20 @@ pub async fn send_file(
     if let Some(room) = d.rooms.get_mut(&room_id) {
         let changed = sent != size;
         if let Some(e) = room.files.get_mut(&file_id) {
-            e.state = if changed { FileState::Failed("file changed while sending".into()) } else { FileState::Sent };
+            e.state = if changed {
+                FileState::Failed("file changed while sending".into())
+            } else {
+                FileState::Sent
+            };
         }
         let no = room.files.get(&file_id).map(|e| e.no).unwrap_or(0);
         room.system(
             &ev,
-            if changed { format!("📎 #{no} failed: file changed while sending") } else { format!("📎 #{no} sent") },
+            if changed {
+                format!("📎 #{no} failed: file changed while sending")
+            } else {
+                format!("📎 #{no} sent")
+            },
         );
     }
     Ok(())

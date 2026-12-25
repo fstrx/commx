@@ -67,7 +67,8 @@ pub struct StartOptions {
 
 impl Bridge {
     pub fn start(opts: StartOptions) -> Result<Self> {
-        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(2).build()?;
+        let rt =
+            tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(2).build()?;
 
         // The single UI client's pipe into the daemon.
         let (clients_tx, clients_rx) = mpsc::unbounded_channel();
@@ -150,10 +151,17 @@ impl Bridge {
                     if text.starts_with("{\"ev\":\"voice_in\"") {
                         if let Ok(v) = serde_json::from_str::<serde_json::Value>(text) {
                             let ours = lock(&call_room).as_deref() == v["room_id"].as_str();
-                            if let (true, Some(from), Some(seq), Some(Ok(opus))) =
-                                (ours, v["from"].as_str(), v["seq"].as_u64(), v["opus"].as_str().map(hex::decode))
-                            {
-                                let _ = voice_tx.send(VoiceCmd::Push { from: from.to_string(), seq, opus });
+                            if let (true, Some(from), Some(seq), Some(Ok(opus))) = (
+                                ours,
+                                v["from"].as_str(),
+                                v["seq"].as_u64(),
+                                v["opus"].as_str().map(hex::decode),
+                            ) {
+                                let _ = voice_tx.send(VoiceCmd::Push {
+                                    from: from.to_string(),
+                                    seq,
+                                    opus,
+                                });
                             }
                         }
                         continue;
@@ -196,7 +204,9 @@ impl Bridge {
         self.voice
             .send(VoiceCmd::Start { muted, devices: DeviceChoice::default(), reply })
             .map_err(|_| anyhow!("voice engine stopped"))?;
-        rx.recv_timeout(Duration::from_secs(10)).map_err(|_| anyhow!("audio didn't start"))?.map_err(|e| anyhow!(e))?;
+        rx.recv_timeout(Duration::from_secs(10))
+            .map_err(|_| anyhow!("audio didn't start"))?
+            .map_err(|e| anyhow!(e))?;
         *lock(&self.call_room) = Some(room_id.to_string());
         Ok(())
     }
@@ -221,19 +231,26 @@ impl Bridge {
             let _ = tx.send(());
         }
         if let Some(node) = lock(&self.node).take() {
-            let _ = self.rt.block_on(async { tokio::time::timeout(Duration::from_secs(3), node).await });
+            let _ = self
+                .rt
+                .block_on(async { tokio::time::timeout(Duration::from_secs(3), node).await });
         }
         self.rt.shutdown_timeout(Duration::from_secs(1));
     }
 }
 
-fn voice_thread(rx: std_mpsc::Receiver<VoiceCmd>, mic: mpsc::UnboundedSender<Vec<u8>>, audio: Arc<Mutex<AudioState>>) {
+fn voice_thread(
+    rx: std_mpsc::Receiver<VoiceCmd>,
+    mic: mpsc::UnboundedSender<Vec<u8>>,
+    audio: Arc<Mutex<AudioState>>,
+) {
     let mut engine: Option<VoiceEngine> = None;
     loop {
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(VoiceCmd::Start { muted, devices, reply }) => {
                 engine = None;
-                match VoiceEngine::start(mic.clone(), muted, devices).map_err(|e| format!("{e:#}")) {
+                match VoiceEngine::start(mic.clone(), muted, devices).map_err(|e| format!("{e:#}"))
+                {
                     Ok(e) => {
                         engine = Some(e);
                         let _ = reply.send(Ok(()));
@@ -311,7 +328,10 @@ mod jni_api {
         let ctx = env.new_global_ref(context)?;
         // cpal's AAudio backend needs the JavaVM + Context (audio routing).
         unsafe {
-            ndk_context::initialize_android_context(vm.get_java_vm_pointer().cast(), ctx.as_obj().as_raw().cast())
+            ndk_context::initialize_android_context(
+                vm.get_java_vm_pointer().cast(),
+                ctx.as_obj().as_raw().cast(),
+            )
         };
         std::mem::forget(ctx); // must outlive the process
         let _ = DONE.set(());
@@ -345,7 +365,11 @@ mod jni_api {
             let _ = commx_core::secmem::harden_process();
             commxd::install_panic_hook();
             init_android_context(&mut env, &context)?;
-            let b = Bridge::start(StartOptions { data_dir: data_dir.into(), listen, no_udp: no_udp == JNI_TRUE })?;
+            let b = Bridge::start(StartOptions {
+                data_dir: data_dir.into(),
+                listen,
+                no_udp: no_udp == JNI_TRUE,
+            })?;
             *lock(&BRIDGE) = Some(Arc::new(b));
             Ok(())
         });
@@ -364,7 +388,10 @@ mod jni_api {
         json: JString<'l>,
     ) -> jstring {
         let json = jstr(&mut env, &json);
-        let err = guard(|| bridge().map(|b| b.send(&json))).flatten().and_then(|r| r.err()).map(|e| e.to_string());
+        let err = guard(|| bridge().map(|b| b.send(&json)))
+            .flatten()
+            .and_then(|r| r.err())
+            .map(|e| e.to_string());
         out(&mut env, err)
     }
 
@@ -375,8 +402,10 @@ mod jni_api {
         _class: JClass<'l>,
         timeout_ms: jlong,
     ) -> jstring {
-        let ev =
-            guard(|| bridge().and_then(|b| b.next_event(Duration::from_millis(timeout_ms.max(0) as u64)))).flatten();
+        let ev = guard(|| {
+            bridge().and_then(|b| b.next_event(Duration::from_millis(timeout_ms.max(0) as u64)))
+        })
+        .flatten();
         out(&mut env, ev)
     }
 
@@ -398,7 +427,10 @@ mod jni_api {
     }
 
     #[no_mangle]
-    pub extern "system" fn Java_io_github_fstrx_commx_NativeBridge_voiceStop<'l>(_env: JNIEnv<'l>, _class: JClass<'l>) {
+    pub extern "system" fn Java_io_github_fstrx_commx_NativeBridge_voiceStop<'l>(
+        _env: JNIEnv<'l>,
+        _class: JClass<'l>,
+    ) {
         guard(|| bridge().map(|b| b.voice_stop()));
     }
 
@@ -419,14 +451,18 @@ mod jni_api {
     ) -> jstring {
         let s = guard(|| {
             let a = bridge().map(|b| b.audio_state()).unwrap_or_default();
-            serde_json::json!({"active": a.active, "level": a.level, "speaking": a.speaking}).to_string()
+            serde_json::json!({"active": a.active, "level": a.level, "speaking": a.speaking})
+                .to_string()
         });
         out(&mut env, s)
     }
 
     /// Nukes every room (peers are told) and stops the node.
     #[no_mangle]
-    pub extern "system" fn Java_io_github_fstrx_commx_NativeBridge_stop<'l>(_env: JNIEnv<'l>, _class: JClass<'l>) {
+    pub extern "system" fn Java_io_github_fstrx_commx_NativeBridge_stop<'l>(
+        _env: JNIEnv<'l>,
+        _class: JClass<'l>,
+    ) {
         guard(|| {
             if let Some(b) = lock(&BRIDGE).take() {
                 if let Ok(b) = Arc::try_unwrap(b) {
@@ -441,7 +477,11 @@ mod jni_api {
 mod tests {
     use super::*;
 
-    fn wait(b: &Bridge, what: &str, pred: impl Fn(&serde_json::Value) -> bool) -> serde_json::Value {
+    fn wait(
+        b: &Bridge,
+        what: &str,
+        pred: impl Fn(&serde_json::Value) -> bool,
+    ) -> serde_json::Value {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while std::time::Instant::now() < deadline {
             if let Some(line) = b.next_event(Duration::from_millis(200)) {
@@ -459,12 +499,17 @@ mod tests {
     fn embedded_node_round_trip() {
         let dir = std::env::temp_dir().join(format!("cx-android-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let b =
-            Bridge::start(StartOptions { data_dir: dir.clone(), listen: "127.0.0.1:0".into(), no_udp: true }).unwrap();
+        let b = Bridge::start(StartOptions {
+            data_dir: dir.clone(),
+            listen: "127.0.0.1:0".into(),
+            no_udp: true,
+        })
+        .unwrap();
         b.send(r#"{"op":"alias_new","name":"droid","ephemeral":true,"passphrase":null}"#).unwrap();
         let v = wait(&b, "status", |v| v["ev"] == "status");
         assert_eq!(v["alias"], "droid");
-        b.send(r#"{"op":"room_new","name":"r","kill_mode":"HostOnly","grace_secs":15,"dm":false}"#).unwrap();
+        b.send(r#"{"op":"room_new","name":"r","kill_mode":"HostOnly","grace_secs":15,"dm":false}"#)
+            .unwrap();
         let inv = wait(&b, "invite", |v| v["ev"] == "invite_code");
         assert!(inv["code"].as_str().unwrap().starts_with("cx1:"));
         assert!(b.send("{\n}").is_err(), "multi-line requests rejected");

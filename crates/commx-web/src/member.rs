@@ -4,7 +4,9 @@
 //! (length-prefixed Noise_XX frames), same chain verification, same crypto.
 
 use anyhow::{anyhow, bail, Context, Result};
-use commx_core::chain::{call_meta_aad, file_meta_aad, msg_aad, Block, Body, Chain, ChatPlain, FileMeta, Payload};
+use commx_core::chain::{
+    call_meta_aad, file_meta_aad, msg_aad, Block, Body, Chain, ChatPlain, FileMeta, Payload,
+};
 use commx_core::crypto::{open_sealed, RoomKey};
 use commx_core::pending::{self, Kind, PendingSubmits};
 use commx_core::pq::{self, KemKeyPair};
@@ -136,8 +138,10 @@ impl Member {
         let params: snow::params::NoiseParams = NOISE_PARAMS.parse()?;
         let kp = snow::Builder::new(params.clone()).generate_keypair()?;
         let private = Zeroizing::new(kp.private);
-        let mut hs =
-            snow::Builder::new(params).prologue(wire::NOISE_PROLOGUE).local_private_key(&private).build_initiator()?;
+        let mut hs = snow::Builder::new(params)
+            .prologue(wire::NOISE_PROLOGUE)
+            .local_private_key(&private)
+            .build_initiator()?;
         let mut buf = vec![0u8; MAX_FRAME];
         // Message 1 carries an ephemeral ML-KEM-768 public key (SPEC §7.1).
         let kem = KemKeyPair::generate();
@@ -190,7 +194,9 @@ impl Member {
                 match up.next_chunk() {
                     Ok(Some(SealedChunk { idx, nonce, ct })) => {
                         let file_id = up.file_id;
-                        if let Ok(b) = t.seal(&WireMsg::FileChunk { room_id, file_id, idx, nonce, ct }) {
+                        if let Ok(b) =
+                            t.seal(&WireMsg::FileChunk { room_id, file_id, idx, nonce, ct })
+                        {
                             out.extend(b);
                         }
                         if let Some(f) = room.files.get_mut(&file_id) {
@@ -302,7 +308,10 @@ impl Member {
                 if self.pw_key.is_some() {
                     // Nothing derived from the password goes out until the
                     // host proves itself on this channel.
-                    let hello = WireMsg::JoinHello { room_id: self.invite.room_id, token: self.invite.token };
+                    let hello = WireMsg::JoinHello {
+                        room_id: self.invite.room_id,
+                        token: self.invite.token,
+                    };
                     self.out.extend(t.seal(&hello)?);
                     self.event(json!({"ev": "status", "text": "checking host…"}));
                     self.stage = Stage::HostCheck(Box::new(t));
@@ -310,22 +319,34 @@ impl Member {
                     self.send_join(t)?;
                 }
             }
-            Stage::HostCheck(mut t) => match t.open(f)? {
-                WireMsg::HostProof { host, sig } => {
-                    if host.id != self.invite.host || !verify(&host.id.sign_pk, &channel_binding(&t.hash, "host"), &sig)
-                    {
-                        bail!("host failed identity proof");
+            Stage::HostCheck(mut t) => {
+                match t.open(f)? {
+                    WireMsg::HostProof { host, sig } => {
+                        if host.id != self.invite.host
+                            || !verify(&host.id.sign_pk, &channel_binding(&t.hash, "host"), &sig)
+                        {
+                            bail!("host failed identity proof");
+                        }
+                        self.send_join(*t)?;
                     }
-                    self.send_join(*t)?;
+                    WireMsg::JoinDenied { reason } => {
+                        self.event(json!({"ev": "error", "msg": format!("join denied: {}", clean(&reason))}));
+                        self.alive = false;
+                    }
+                    _ => bail!("unexpected reply from host"),
                 }
-                WireMsg::JoinDenied { reason } => {
-                    self.event(json!({"ev": "error", "msg": format!("join denied: {}", clean(&reason))}));
-                    self.alive = false;
-                }
-                _ => bail!("unexpected reply from host"),
-            },
+            }
             Stage::Joining(mut t) => match t.open(f)? {
-                WireMsg::JoinOk { cfg, host, host_sig, epoch, sealed_key, members, next_seq, head } => {
+                WireMsg::JoinOk {
+                    cfg,
+                    host,
+                    host_sig,
+                    epoch,
+                    sealed_key,
+                    members,
+                    next_seq,
+                    head,
+                } => {
                     // The invite pins the host's keys; the signature pins them to this channel.
                     if host.id != self.invite.host {
                         bail!("host identity doesn't match the invite");
@@ -334,13 +355,16 @@ impl Member {
                         bail!("host failed identity proof");
                     }
                     let key = RoomKey::from_bytes(
-                        &open_sealed(&self.me, &sealed_key).map_err(|_| anyhow!("can't open room key"))?,
+                        &open_sealed(&self.me, &sealed_key)
+                            .map_err(|_| anyhow!("can't open room key"))?,
                     )?;
                     let mut cfg = cfg;
                     cfg.name = clean(&cfg.name);
                     let host = MemberInfo { name: clean(&host.name), id: host.id };
-                    let members: Vec<MemberInfo> =
-                        members.into_iter().map(|m| MemberInfo { name: clean(&m.name), id: m.id }).collect();
+                    let members: Vec<MemberInfo> = members
+                        .into_iter()
+                        .map(|m| MemberInfo { name: clean(&m.name), id: m.id })
+                        .collect();
                     let room = RoomState {
                         chain: Chain::resume(self.invite.room_id, host.id.sign_pk, next_seq, head),
                         keys: HashMap::from([(epoch, key)]),
@@ -370,7 +394,9 @@ impl Member {
                     self.stage = Stage::Room(t, Box::new(room));
                 }
                 WireMsg::JoinDenied { reason } => {
-                    self.event(json!({"ev": "error", "msg": format!("join denied: {}", clean(&reason))}));
+                    self.event(
+                        json!({"ev": "error", "msg": format!("join denied: {}", clean(&reason))}),
+                    );
                     self.alive = false;
                 }
                 _ => bail!("unexpected reply from host"),
@@ -389,7 +415,9 @@ impl Member {
                         }
                     }
                     WireMsg::Nuke { room_id, sig } => {
-                        if room_id == self.invite.room_id && verify_nuke(&room.chain.host_pk, &room_id, &sig) {
+                        if room_id == self.invite.room_id
+                            && verify_nuke(&room.chain.host_pk, &room_id, &sig)
+                        {
                             self.die("host nuked the room");
                             return Ok(());
                         }
@@ -401,7 +429,9 @@ impl Member {
                             if changed || f.got % 32 == 0 {
                                 if changed {
                                     let line = match &f.state {
-                                        FileState::Ready => format!("📎 #{} '{}' ready to save", f.no, f.name),
+                                        FileState::Ready => {
+                                            format!("📎 #{} '{}' ready to save", f.no, f.name)
+                                        }
                                         s => format!("📎 #{} {}", f.no, s.label(f.got, f.chunks)),
                                     };
                                     self.event(system_line(line));
@@ -430,10 +460,17 @@ impl Member {
                     WireMsg::Voice { call_id, from, seq, nonce, ct, .. } => {
                         let me = self.me.public().sign_pk;
                         let room_id = room.chain.room_id;
-                        if let Some(c) = room.call.as_mut().filter(|c| c.id == call_id && c.has(&from) && c.has(&me)) {
+                        if let Some(c) = room
+                            .call
+                            .as_mut()
+                            .filter(|c| c.id == call_id && c.has(&from) && c.has(&me))
+                        {
                             if c.replay.entry(from).or_default().accept(seq) {
-                                if let Ok(opus) = open_frame(&c.key, &room_id, &call_id, &from, seq, &nonce, &ct) {
-                                    let name = Self::name_of(&room, &from).unwrap_or_else(|| "?".into());
+                                if let Ok(opus) =
+                                    open_frame(&c.key, &room_id, &call_id, &from, seq, &nonce, &ct)
+                                {
+                                    let name =
+                                        Self::name_of(&room, &from).unwrap_or_else(|| "?".into());
                                     self.voice_in.push(&name, seq, &opus);
                                 }
                             }
@@ -456,7 +493,13 @@ impl Member {
         let sig = self.me.sign(&channel_binding(&t.hash, "member"));
         let req = match &self.pw_key {
             None => WireMsg::JoinReq { room_id, token, member, sig },
-            Some(k) => WireMsg::JoinReqPw { room_id, token, member, sig, proof: password_proof(k, &t.hash) },
+            Some(k) => WireMsg::JoinReqPw {
+                room_id,
+                token,
+                member,
+                sig,
+                proof: password_proof(k, &t.hash),
+            },
         };
         self.out.extend(t.seal(&req)?);
         self.event(json!({"ev": "status", "text": "joining…"}));
@@ -492,9 +535,11 @@ impl Member {
         }
         match &p.body {
             Body::Msg { nonce, ct } => {
-                let from = Self::name_of(room, &p.author).ok_or_else(|| anyhow!("message from non-member"))?;
+                let from = Self::name_of(room, &p.author)
+                    .ok_or_else(|| anyhow!("message from non-member"))?;
                 let key = room.keys.get(&p.epoch).ok_or_else(|| anyhow!("unknown key epoch"))?;
-                let plain = key.decrypt(nonce, ct, &msg_aad(&room.chain.room_id, p.epoch, &p.author))?;
+                let plain =
+                    key.decrypt(nonce, ct, &msg_aad(&room.chain.room_id, p.epoch, &p.author))?;
                 let msg: ChatPlain = postcard::from_bytes(&plain)?;
                 self.event(json!({
                     "ev": "line", "from": from, "text": clean(&msg.text), "ts_min": p.ts_min,
@@ -505,8 +550,10 @@ impl Member {
                 if !from_host {
                     bail!("key rotation not from host");
                 }
-                let (_, s) =
-                    sealed.iter().find(|(pk, _)| *pk == me_pk).ok_or_else(|| anyhow!("excluded from key rotation"))?;
+                let (_, s) = sealed
+                    .iter()
+                    .find(|(pk, _)| *pk == me_pk)
+                    .ok_or_else(|| anyhow!("excluded from key rotation"))?;
                 let key = RoomKey::from_bytes(&open_sealed(&self.me, s)?)?;
                 room.keys.insert(*new_epoch, key);
                 room.epoch = *new_epoch;
@@ -535,9 +582,14 @@ impl Member {
                 self.emit_members(room);
             }
             Body::File { nonce, ct, file_id } => {
-                let from = Self::name_of(room, &p.author).ok_or_else(|| anyhow!("file from non-member"))?;
+                let from = Self::name_of(room, &p.author)
+                    .ok_or_else(|| anyhow!("file from non-member"))?;
                 let key = room.keys.get(&p.epoch).ok_or_else(|| anyhow!("unknown key epoch"))?;
-                let plain = key.decrypt(nonce, ct, &file_meta_aad(&room.chain.room_id, p.epoch, &p.author, file_id))?;
+                let plain = key.decrypt(
+                    nonce,
+                    ct,
+                    &file_meta_aad(&room.chain.room_id, p.epoch, &p.author, file_id),
+                )?;
                 let mut meta: FileMeta = postcard::from_bytes(&plain)?;
                 if !meta.is_consistent() {
                     bail!("bad file metadata");
@@ -555,20 +607,35 @@ impl Member {
                     f.state = FileState::Sending;
                     f
                 } else {
-                    WebFile::incoming(no, p.author, from.clone(), &meta, MAX_HELD_BYTES.saturating_sub(held))
+                    WebFile::incoming(
+                        no,
+                        p.author,
+                        from.clone(),
+                        &meta,
+                        MAX_HELD_BYTES.saturating_sub(held),
+                    )
                 };
                 let note = match &f.state {
                     FileState::Failed(why) => format!(" — {why}"),
                     _ => String::new(),
                 };
                 room.files.insert(*file_id, f);
-                self.system(format!("📎 {from} is sharing #{no} '{}' ({}){note}", meta.name, human_size(meta.size)));
+                self.system(format!(
+                    "📎 {from} is sharing #{no} '{}' ({}){note}",
+                    meta.name,
+                    human_size(meta.size)
+                ));
                 self.event(files_event(room));
             }
             Body::Call { call_id, nonce, ct } => {
-                let from = Self::name_of(room, &p.author).ok_or_else(|| anyhow!("call from non-member"))?;
+                let from = Self::name_of(room, &p.author)
+                    .ok_or_else(|| anyhow!("call from non-member"))?;
                 let key = room.keys.get(&p.epoch).ok_or_else(|| anyhow!("unknown key epoch"))?;
-                let plain = key.decrypt(nonce, ct, &call_meta_aad(&room.chain.room_id, p.epoch, &p.author, call_id))?;
+                let plain = key.decrypt(
+                    nonce,
+                    ct,
+                    &call_meta_aad(&room.chain.room_id, p.epoch, &p.author, call_id),
+                )?;
                 let meta: CallMeta = postcard::from_bytes(&plain)?;
                 room.call = Some(WebCall::new(*call_id, meta.key, p.author));
                 let hint = if p.author == me_pk { "you're in" } else { "press Join call" };
@@ -594,7 +661,8 @@ impl Member {
         let plain = Zeroizing::new(postcard::to_allocvec(&ChatPlain { text: text.to_string() })?);
         let me_pk = self.me.public().sign_pk;
         let (nonce, ct) = key.encrypt(&plain, &msg_aad(&room.chain.room_id, room.epoch, &me_pk))?;
-        let payload = Payload::new(&self.me, room.chain.room_id, room.epoch, Body::Msg { nonce, ct });
+        let payload =
+            Payload::new(&self.me, room.chain.room_id, room.epoch, Body::Msg { nonce, ct });
         room.pending.track(&payload.author_sig, Kind::Message, commx_core::now_ms());
         let bytes = t.seal(&WireMsg::Submit(payload))?;
         self.out.extend(bytes);
@@ -612,8 +680,14 @@ impl Member {
         let rkey = room.keys.get(&room.epoch).ok_or_else(|| anyhow!("no room key"))?;
         let me_pk = self.me.public().sign_pk;
         let plain = Zeroizing::new(postcard::to_allocvec(&meta)?);
-        let (nonce, ct) = rkey.encrypt(&plain, &file_meta_aad(&room.chain.room_id, room.epoch, &me_pk, &file_id))?;
-        let payload = Payload::new(&self.me, room.chain.room_id, room.epoch, Body::File { file_id, nonce, ct });
+        let (nonce, ct) = rkey
+            .encrypt(&plain, &file_meta_aad(&room.chain.room_id, room.epoch, &me_pk, &file_id))?;
+        let payload = Payload::new(
+            &self.me,
+            room.chain.room_id,
+            room.epoch,
+            Body::File { file_id, nonce, ct },
+        );
         room.pending.track(&payload.author_sig, Kind::File, commx_core::now_ms());
         self.out.extend(t.seal(&WireMsg::Submit(payload))?);
         room.uploads.push_back(up);
@@ -644,8 +718,14 @@ impl Member {
         let key = room.keys.get(&room.epoch).ok_or_else(|| anyhow!("no room key"))?;
         let me_pk = self.me.public().sign_pk;
         let plain = Zeroizing::new(postcard::to_allocvec(&meta)?);
-        let (nonce, ct) = key.encrypt(&plain, &call_meta_aad(&room.chain.room_id, room.epoch, &me_pk, &call_id))?;
-        let payload = Payload::new(&self.me, room.chain.room_id, room.epoch, Body::Call { call_id, nonce, ct });
+        let (nonce, ct) =
+            key.encrypt(&plain, &call_meta_aad(&room.chain.room_id, room.epoch, &me_pk, &call_id))?;
+        let payload = Payload::new(
+            &self.me,
+            room.chain.room_id,
+            room.epoch,
+            Body::Call { call_id, nonce, ct },
+        );
         room.pending.track(&payload.author_sig, Kind::Call, commx_core::now_ms());
         self.out.extend(t.seal(&WireMsg::Submit(payload))?);
         Ok(())
@@ -656,7 +736,12 @@ impl Member {
         let me = self.me.public().sign_pk;
         let Stage::Room(t, room) = &mut self.stage else { bail!("not in a room") };
         let call = room.call.as_mut().ok_or_else(|| anyhow!("no call in this room"))?;
-        let msg = WireMsg::CallPresence { room_id: room.chain.room_id, call_id: call.id, member: me, joined };
+        let msg = WireMsg::CallPresence {
+            room_id: room.chain.room_id,
+            call_id: call.id,
+            member: me,
+            joined,
+        };
         self.out.extend(t.seal(&msg)?);
         if call.set(me, joined) {
             if call.participants.is_empty() {
@@ -677,7 +762,14 @@ impl Member {
         call.my_seq += 1;
         let seq = call.my_seq;
         let (nonce, ct) = seal_frame(&call.key, &room_id, &call.id, &me, seq, opus)?;
-        room.voice_tx.push_back(WireMsg::Voice { room_id, call_id: call.id, from: me, seq, nonce, ct });
+        room.voice_tx.push_back(WireMsg::Voice {
+            room_id,
+            call_id: call.id,
+            from: me,
+            seq,
+            nonce,
+            ct,
+        });
         while room.voice_tx.len() > VOICE_QUEUE {
             room.voice_tx.pop_front();
         }
@@ -701,8 +793,11 @@ fn system_line(text: String) -> Event {
 
 fn call_event(me: &[u8; 32], room: &RoomState) -> Event {
     let call = room.call.as_ref().map(|c| {
-        let names: Vec<String> =
-            c.participants.iter().map(|pk| Member::name_of(room, pk).unwrap_or_else(|| "?".into())).collect();
+        let names: Vec<String> = c
+            .participants
+            .iter()
+            .map(|pk| Member::name_of(room, pk).unwrap_or_else(|| "?".into()))
+            .collect();
         json!({"participants": names, "joined": c.has(me)})
     });
     json!({"ev": "call", "call": call})

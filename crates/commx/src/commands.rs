@@ -91,8 +91,10 @@ pub fn parse(input: &str) -> Result<Command, String> {
                     "--any-member" | "--any" => kill_mode = KillMode::AnyMember,
                     "--host-only" => kill_mode = KillMode::HostOnly,
                     "--grace" => {
-                        grace_secs =
-                            it.next().and_then(|g| g.parse().ok()).ok_or("--grace needs a number of seconds")?;
+                        grace_secs = it
+                            .next()
+                            .and_then(|g| g.parse().ok())
+                            .ok_or("--grace needs a number of seconds")?;
                     }
                     w => name.push(w),
                 }
@@ -115,7 +117,10 @@ pub fn parse(input: &str) -> Result<Command, String> {
         ("/send", _) => usage("/send <path>"),
         ("/files", _) => Ok(Command::Files),
         ("/save", [no, dest @ ..]) => {
-            let no = no.trim_start_matches('#').parse().map_err(|_| "file number expected".to_string())?;
+            let no = no
+                .trim_start_matches('#')
+                .parse()
+                .map_err(|_| "file number expected".to_string())?;
             Ok(Command::Save { no, dest: (!dest.is_empty()).then(|| dest.join(" ")) })
         }
         ("/save", _) => usage("/save <n> [path]"),
@@ -146,15 +151,31 @@ mod tests {
         assert_eq!(parse("hello").unwrap(), Command::Say("hello".into()));
         assert_eq!(
             parse("/room new war room --any-member --grace 30").unwrap(),
-            Command::RoomNew { name: "war room".into(), kill_mode: KillMode::AnyMember, grace_secs: 30 }
+            Command::RoomNew {
+                name: "war room".into(),
+                kill_mode: KillMode::AnyMember,
+                grace_secs: 30
+            }
         );
-        assert_eq!(parse("/alias new ghost -e").unwrap(), Command::AliasNew { name: "ghost".into(), ephemeral: true });
+        assert_eq!(
+            parse("/alias new ghost -e").unwrap(),
+            Command::AliasNew { name: "ghost".into(), ephemeral: true }
+        );
         assert_eq!(parse("/nuke all").unwrap(), Command::Nuke { all: true });
-        assert_eq!(parse("/send ~/My Docs/a.pdf").unwrap(), Command::SendFile("~/My Docs/a.pdf".into()));
+        assert_eq!(
+            parse("/send ~/My Docs/a.pdf").unwrap(),
+            Command::SendFile("~/My Docs/a.pdf".into())
+        );
         assert_eq!(parse("/save #3").unwrap(), Command::Save { no: 3, dest: None });
-        assert_eq!(parse("/mic MacBook Pro Microphone").unwrap(), Command::Mic("MacBook Pro Microphone".into()));
+        assert_eq!(
+            parse("/mic MacBook Pro Microphone").unwrap(),
+            Command::Mic("MacBook Pro Microphone".into())
+        );
         assert!(parse("/speaker").is_err());
-        assert_eq!(parse("/save 2 /tmp/x").unwrap(), Command::Save { no: 2, dest: Some("/tmp/x".into()) });
+        assert_eq!(
+            parse("/save 2 /tmp/x").unwrap(),
+            Command::Save { no: 2, dest: Some("/tmp/x".into()) }
+        );
         assert!(parse("/room new").is_err());
         assert!(parse("/grace --x").is_err());
     }

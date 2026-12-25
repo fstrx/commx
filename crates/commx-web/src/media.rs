@@ -25,9 +25,13 @@ pub enum FileState {
 impl FileState {
     pub fn label(&self, got: u32, chunks: u32) -> String {
         match self {
-            Self::Receiving => format!("receiving {}%", (u64::from(got) * 100 / u64::from(chunks.max(1))).min(99)),
+            Self::Receiving => {
+                format!("receiving {}%", (u64::from(got) * 100 / u64::from(chunks.max(1))).min(99))
+            }
             Self::Ready => "ready".into(),
-            Self::Sending => format!("sending {}%", (u64::from(got) * 100 / u64::from(chunks.max(1))).min(99)),
+            Self::Sending => {
+                format!("sending {}%", (u64::from(got) * 100 / u64::from(chunks.max(1))).min(99))
+            }
             Self::Sent => "sent".into(),
             Self::Failed(why) => format!("failed: {why}"),
         }
@@ -52,10 +56,19 @@ pub struct WebFile {
 }
 
 impl WebFile {
-    pub fn incoming(no: u32, author: [u8; 32], from: String, meta: &FileMeta, room_for: u64) -> Self {
-        let mut f = Self::new(no, author, from, meta, Zeroizing::new(Vec::new()), FileState::Receiving);
+    pub fn incoming(
+        no: u32,
+        author: [u8; 32],
+        from: String,
+        meta: &FileMeta,
+        room_for: u64,
+    ) -> Self {
+        let mut f =
+            Self::new(no, author, from, meta, Zeroizing::new(Vec::new()), FileState::Receiving);
         if meta.size > room_for {
-            f.state = FileState::Failed("too large to hold in a browser tab; use the desktop or Android app".into());
+            f.state = FileState::Failed(
+                "too large to hold in a browser tab; use the desktop or Android app".into(),
+            );
         }
         f
     }
@@ -92,7 +105,13 @@ impl WebFile {
     }
 
     /// Store one chunk. Returns true when the state changed (done or failed).
-    pub fn store_chunk(&mut self, file_id: &[u8; 16], idx: u32, nonce: &[u8; 24], ct: &[u8]) -> bool {
+    pub fn store_chunk(
+        &mut self,
+        file_id: &[u8; 16],
+        idx: u32,
+        nonce: &[u8; 24],
+        ct: &[u8],
+    ) -> bool {
         if self.state != FileState::Receiving || idx >= self.chunks {
             return false;
         }
@@ -155,7 +174,12 @@ pub struct Outgoing {
 
 impl Outgoing {
     /// Hash and key a file for announcing. Returns (meta, upload state).
-    pub fn prepare(name: String, data: Vec<u8>, file_id: [u8; 16], key: [u8; 32]) -> Result<(FileMeta, Self)> {
+    pub fn prepare(
+        name: String,
+        data: Vec<u8>,
+        file_id: [u8; 16],
+        key: [u8; 32],
+    ) -> Result<(FileMeta, Self)> {
         let size = data.len() as u64;
         if size > commx_core::chain::MAX_FILE_SIZE {
             bail!("file too large (max 256 MiB)");
@@ -180,7 +204,8 @@ impl Outgoing {
         let idx = self.next;
         let start = (idx as usize * FILE_CHUNK).min(self.data.len());
         let end = (start + FILE_CHUNK).min(self.data.len());
-        let (nonce, ct) = aead_encrypt(&self.key, &self.data[start..end], &chunk_aad(&self.file_id, idx))?;
+        let (nonce, ct) =
+            aead_encrypt(&self.key, &self.data[start..end], &chunk_aad(&self.file_id, idx))?;
         self.next += 1;
         Ok(Some(SealedChunk { idx, nonce, ct }))
     }
@@ -197,7 +222,13 @@ pub struct WebCall {
 
 impl WebCall {
     pub fn new(id: [u8; 16], key: [u8; 32], starter: [u8; 32]) -> Self {
-        Self { id, key: Zeroizing::new(key), participants: vec![starter], my_seq: 0, replay: HashMap::new() }
+        Self {
+            id,
+            key: Zeroizing::new(key),
+            participants: vec![starter],
+            my_seq: 0,
+            replay: HashMap::new(),
+        }
     }
 
     pub fn has(&self, pk: &[u8; 32]) -> bool {

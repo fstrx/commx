@@ -29,7 +29,10 @@ use std::time::{Duration, Instant};
 /// only, so a contained panic is debuggable without leaking content.
 pub fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
-        let at = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_else(|| "?".into());
+        let at = info
+            .location()
+            .map(|l| format!("{}:{}", l.file(), l.line()))
+            .unwrap_or_else(|| "?".into());
         eprintln!("commxd: contained panic at {at}");
     }));
 }

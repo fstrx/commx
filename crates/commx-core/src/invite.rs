@@ -43,8 +43,9 @@ impl Invite {
             (_, Some(b)) => (b, true),
             _ => return Err(anyhow!("not a commx invite")),
         };
-        let bytes =
-            data_encoding::BASE32_NOPAD.decode(body.to_uppercase().as_bytes()).context("invite is corrupted")?;
+        let bytes = data_encoding::BASE32_NOPAD
+            .decode(body.to_uppercase().as_bytes())
+            .context("invite is corrupted")?;
         let mut inv: Invite = postcard::from_bytes(&bytes).context("invite is corrupted")?;
         inv.password = password;
         Ok(inv)
@@ -58,11 +59,16 @@ pub const MIN_PASSWORD_CHARS: usize = 8;
 /// same password on another room or a revoked invite gives a different key.
 /// Moderate Argon2id cost (19 MiB, t=2): it also runs in browsers, and the
 /// proof it keys is only ever shown to the authenticated host.
-pub fn password_key(password: &str, room_id: &RoomId, token: &[u8; 16]) -> Result<Zeroizing<[u8; 32]>> {
+pub fn password_key(
+    password: &str,
+    room_id: &RoomId,
+    token: &[u8; 16],
+) -> Result<Zeroizing<[u8; 32]>> {
     let mut salt = b"commx-invite-v1:".to_vec();
     salt.extend_from_slice(room_id);
     salt.extend_from_slice(token);
-    let params = argon2::Params::new(19 * 1024, 2, 1, Some(32)).map_err(|e| anyhow!("argon2: {e}"))?;
+    let params =
+        argon2::Params::new(19 * 1024, 2, 1, Some(32)).map_err(|e| anyhow!("argon2: {e}"))?;
     let mut out = Zeroizing::new([0u8; 32]);
     argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params)
         .hash_password_into(password.as_bytes(), &salt, out.as_mut())
@@ -72,7 +78,8 @@ pub fn password_key(password: &str, room_id: &RoomId, token: &[u8; 16]) -> Resul
 
 /// Proof of the password, bound to one Noise channel: useless on any other.
 pub fn password_proof(key: &[u8; 32], handshake_hash: &[u8]) -> [u8; 32] {
-    *blake3::keyed_hash(key, &crate::wire::channel_binding(handshake_hash, "invite-password")).as_bytes()
+    *blake3::keyed_hash(key, &crate::wire::channel_binding(handshake_hash, "invite-password"))
+        .as_bytes()
 }
 
 /// Constant-time check of a joiner's proof.

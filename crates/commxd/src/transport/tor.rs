@@ -121,7 +121,9 @@ impl Tor {
 
         let mut ctl_addr = None;
         for _ in 0..600 {
-            if let Some(a) = std::fs::read_to_string(&port_file).ok().and_then(|s| parse_port_file(&s)) {
+            if let Some(a) =
+                std::fs::read_to_string(&port_file).ok().and_then(|s| parse_port_file(&s))
+            {
                 ctl_addr = Some(a);
                 break;
             }
@@ -152,7 +154,9 @@ impl Tor {
             .ctl
             .lock()
             .await
-            .cmd(&format!("ADD_ONION NEW:ED25519-V3 Flags=DiscardPK Port={ONION_PORT},127.0.0.1:{local_port}"))
+            .cmd(&format!(
+                "ADD_ONION NEW:ED25519-V3 Flags=DiscardPK Port={ONION_PORT},127.0.0.1:{local_port}"
+            ))
             .await?;
         lines
             .iter()
@@ -202,7 +206,12 @@ fn socks_error(code: u8) -> &'static str {
     }
 }
 
-async fn socks5_connect(proxy: SocketAddr, host: &str, port: u16, isolation: &str) -> Result<TcpStream> {
+async fn socks5_connect(
+    proxy: SocketAddr,
+    host: &str,
+    port: u16,
+    isolation: &str,
+) -> Result<TcpStream> {
     let mut s = TcpStream::connect(proxy).await.context("tor SOCKS port unreachable")?;
     s.set_nodelay(true)?;
     // Offer only username/password auth: tor uses the creds purely for isolation.
@@ -247,10 +256,15 @@ mod tests {
 
     #[test]
     fn parses_control_replies() {
-        assert_eq!(parse_port_file("PORT=127.0.0.1:41234\n"), Some("127.0.0.1:41234".parse().unwrap()));
+        assert_eq!(
+            parse_port_file("PORT=127.0.0.1:41234\n"),
+            Some("127.0.0.1:41234".parse().unwrap())
+        );
         let socks = vec![r#"net/listeners/socks="127.0.0.1:39001" "127.0.0.1:39002""#.to_string()];
         assert_eq!(parse_socks_listener(&socks), Some("127.0.0.1:39001".parse().unwrap()));
-        let boot = vec!["status/bootstrap-phase=NOTICE BOOTSTRAP PROGRESS=45 TAG=loading_status".to_string()];
+        let boot =
+            vec!["status/bootstrap-phase=NOTICE BOOTSTRAP PROGRESS=45 TAG=loading_status"
+                .to_string()];
         assert_eq!(parse_progress(&boot), Some(45));
     }
 

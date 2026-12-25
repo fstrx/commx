@@ -10,8 +10,8 @@ use anyhow::{anyhow, bail, Context, Result};
 use commx_core::pq::{self, KemKeyPair, KEM_CT_LEN};
 use commx_core::secmem::Locked;
 use commx_core::wire::{
-    self, WireMsg, HANDSHAKE_MSG1_PAYLOAD, HANDSHAKE_MSG2_PAYLOAD, HANDSHAKE_MSG3_PAYLOAD, HANDSHAKE_SECRET_LEN,
-    NOISE_PROLOGUE, REKEY_EVERY,
+    self, WireMsg, HANDSHAKE_MSG1_PAYLOAD, HANDSHAKE_MSG2_PAYLOAD, HANDSHAKE_MSG3_PAYLOAD,
+    HANDSHAKE_SECRET_LEN, NOISE_PROLOGUE, REKEY_EVERY,
 };
 use rand::{rngs::OsRng, RngCore};
 use std::path::PathBuf;
@@ -54,8 +54,10 @@ impl Net {
     }
 
     pub fn tor(key: NodeKey, local_port: u16) -> Self {
-        let mode =
-            Mode::Tor { tor: std::sync::RwLock::new(None), status: std::sync::Mutex::new("tor starting".into()) };
+        let mode = Mode::Tor {
+            tor: std::sync::RwLock::new(None),
+            status: std::sync::Mutex::new("tor starting".into()),
+        };
         Self { key, local_port, mode }
     }
 
@@ -112,11 +114,11 @@ impl Net {
 
     fn tor_ready(&self) -> Result<Arc<tor::Tor>> {
         match &self.mode {
-            Mode::Tor { tor, status } => tor
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-                .ok_or_else(|| anyhow!("not ready yet: {}", status.lock().unwrap_or_else(|e| e.into_inner()))),
+            Mode::Tor { tor, status } => {
+                tor.read().unwrap_or_else(|e| e.into_inner()).clone().ok_or_else(|| {
+                    anyhow!("not ready yet: {}", status.lock().unwrap_or_else(|e| e.into_inner()))
+                })
+            }
             Mode::Tcp { .. } => bail!("tor is off (start commxd with --tor)"),
         }
     }
@@ -159,7 +161,8 @@ impl Net {
     }
 
     pub async fn dial(&self, addr: &str) -> Result<Conn> {
-        let (host, port) = addr.rsplit_once(':').ok_or_else(|| anyhow!("address needs host:port"))?;
+        let (host, port) =
+            addr.rsplit_once(':').ok_or_else(|| anyhow!("address needs host:port"))?;
         let port: u16 = port.parse().context("bad port")?;
         let onion = host.ends_with(".onion");
         match &self.mode {
@@ -190,9 +193,12 @@ impl Net {
                         Err(_) => tokio::time::sleep(Duration::from_secs(5)).await,
                     }
                 };
-                tokio::time::timeout(TOR_HANDSHAKE_TIMEOUT, handshake(Box::new(stream), &self.key, true))
-                    .await
-                    .context("handshake timed out")?
+                tokio::time::timeout(
+                    TOR_HANDSHAKE_TIMEOUT,
+                    handshake(Box::new(stream), &self.key, true),
+                )
+                .await
+                .context("handshake timed out")?
             }
         }
     }
@@ -206,7 +212,9 @@ impl Net {
     /// Responder side over any byte stream (e.g. a bridged WebSocket).
     pub async fn respond_boxed(&self, stream: Box<dyn Stream>) -> Result<Conn> {
         let limit = if self.is_tor() { TOR_HANDSHAKE_TIMEOUT } else { TCP_TIMEOUT };
-        tokio::time::timeout(limit, handshake(stream, &self.key, false)).await.context("handshake timed out")?
+        tokio::time::timeout(limit, handshake(stream, &self.key, false))
+            .await
+            .context("handshake timed out")?
     }
 
     pub async fn respond(&self, stream: TcpStream) -> Result<Conn> {
@@ -279,7 +287,9 @@ async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, bytes: &[u8]) -> Result<(
 }
 
 pub async fn handshake(stream: Box<dyn Stream>, key: &NodeKey, initiator: bool) -> Result<Conn> {
-    let builder = snow::Builder::new(NOISE_PARAMS.parse()?).prologue(NOISE_PROLOGUE).local_private_key(&key.private);
+    let builder = snow::Builder::new(NOISE_PARAMS.parse()?)
+        .prologue(NOISE_PROLOGUE)
+        .local_private_key(&key.private);
     let mut hs = if initiator { builder.build_initiator()? } else { builder.build_responder()? };
     let (mut r, mut w) = tokio::io::split(stream);
     let mut buf = Zeroizing::new(vec![0u8; MAX_NOISE_MSG]);
@@ -316,14 +326,16 @@ pub async fn handshake(stream: Box<dyn Stream>, key: &NodeKey, initiator: bool) 
             let n = hs.read_message(&msg, &mut buf)?;
             match (step, n) {
                 (0, HANDSHAKE_MSG1_PAYLOAD) => {
-                    let (ct, ss) = pq::encapsulate(&buf[..n]).ok_or_else(|| anyhow!("peer sent a bad ML-KEM key"))?;
+                    let (ct, ss) = pq::encapsulate(&buf[..n])
+                        .ok_or_else(|| anyhow!("peer sent a bad ML-KEM key"))?;
                     kem_ct = Some(ct);
                     kem_ss = Some(ss);
                 }
                 (1, HANDSHAKE_MSG2_PAYLOAD) => {
                     theirs.copy_from_slice(&buf[..HANDSHAKE_SECRET_LEN]);
                     let kp = kem.as_ref().ok_or_else(unexpected)?;
-                    kem_ss = Some(kp.decapsulate(&buf[HANDSHAKE_SECRET_LEN..n]).ok_or_else(unexpected)?);
+                    kem_ss =
+                        Some(kp.decapsulate(&buf[HANDSHAKE_SECRET_LEN..n]).ok_or_else(unexpected)?);
                 }
                 (2, HANDSHAKE_MSG3_PAYLOAD) => theirs.copy_from_slice(&buf[..n]),
                 _ => return Err(unexpected()),
@@ -395,7 +407,8 @@ mod tests {
     async fn pair() -> (Conn, Conn) {
         let (a, b) = tokio::io::duplex(1 << 20);
         let (ka, kb) = (NodeKey::generate().unwrap(), NodeKey::generate().unwrap());
-        let (x, y) = tokio::join!(handshake(Box::new(a), &ka, true), handshake(Box::new(b), &kb, false));
+        let (x, y) =
+            tokio::join!(handshake(Box::new(a), &ka, true), handshake(Box::new(b), &kb, false));
         (x.unwrap(), y.unwrap())
     }
 

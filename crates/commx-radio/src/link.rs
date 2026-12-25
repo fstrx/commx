@@ -22,10 +22,14 @@ pub enum LinkSpec {
 
 impl LinkSpec {
     pub fn parse(s: &str) -> Result<Self> {
-        let (scheme, rest) = s.split_once(':').ok_or_else(|| anyhow!("radio link must start with rnode: or udp:"))?;
+        let (scheme, rest) = s
+            .split_once(':')
+            .ok_or_else(|| anyhow!("radio link must start with rnode: or udp:"))?;
         let mut parts = rest.split(',');
-        let target =
-            parts.next().filter(|t| !t.is_empty()).ok_or_else(|| anyhow!("radio link needs a device or address"))?;
+        let target = parts
+            .next()
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| anyhow!("radio link needs a device or address"))?;
         let mut lora = LoRa::default();
         let (mut freq, mut txp, mut loss, mut peers) = (None, 14u8, 0.0f64, Vec::new());
         for kv in parts {
@@ -49,7 +53,8 @@ impl LinkSpec {
             "rnode" => Ok(LinkSpec::Rnode {
                 path: target.to_string(),
                 // No default: the legal frequency depends on where you are.
-                freq_hz: freq.ok_or_else(|| anyhow!("rnode: needs freq=<Hz> (e.g. 869525000 in the EU)"))?,
+                freq_hz: freq
+                    .ok_or_else(|| anyhow!("rnode: needs freq=<Hz> (e.g. 869525000 in the EU)"))?,
                 lora,
                 txp_dbm: txp,
             }),
@@ -57,7 +62,12 @@ impl LinkSpec {
                 if !(0.0..1.0).contains(&loss) {
                     bail!("loss must be in [0, 1)");
                 }
-                Ok(LinkSpec::Udp { bind: target.parse().context("udp: bind address")?, peers, loss, lora })
+                Ok(LinkSpec::Udp {
+                    bind: target.parse().context("udp: bind address")?,
+                    peers,
+                    loss,
+                    lora,
+                })
             }
             _ => bail!("unknown radio link '{scheme}' (rnode: or udp:)"),
         }
@@ -96,7 +106,9 @@ pub async fn open(spec: &LinkSpec) -> Result<Link> {
 }
 
 async fn open_udp(bind: SocketAddr, peers: Vec<SocketAddr>, loss: f64) -> Result<Link> {
-    let sock = std::sync::Arc::new(UdpSocket::bind(bind).await.with_context(|| format!("radio udp bind {bind}"))?);
+    let sock = std::sync::Arc::new(
+        UdpSocket::bind(bind).await.with_context(|| format!("radio udp bind {bind}"))?,
+    );
     let (tx, mut out_rx) = mpsc::channel::<Vec<u8>>(64);
     let (in_tx, rx) = mpsc::channel::<Vec<u8>>(256);
     let s = sock.clone();
@@ -141,7 +153,8 @@ mod serial {
         unsafe {
             let fd = libc::open(c.as_ptr(), libc::O_RDWR | libc::O_NOCTTY);
             if fd < 0 {
-                return Err(std::io::Error::last_os_error()).with_context(|| format!("open {path}"));
+                return Err(std::io::Error::last_os_error())
+                    .with_context(|| format!("open {path}"));
             }
             let file = File::from_raw_fd(fd);
             let mut t: libc::termios = std::mem::zeroed();
@@ -211,7 +224,9 @@ mod tests {
             }
         );
         assert!(LinkSpec::parse("rnode:/dev/ttyACM0").is_err(), "frequency is required");
-        let u = LinkSpec::parse("udp:127.0.0.1:4801,peer=127.0.0.1:4802,peer=127.0.0.1:4803,loss=0.25").unwrap();
+        let u =
+            LinkSpec::parse("udp:127.0.0.1:4801,peer=127.0.0.1:4802,peer=127.0.0.1:4803,loss=0.25")
+                .unwrap();
         let LinkSpec::Udp { peers, loss, .. } = u else { panic!() };
         assert_eq!((peers.len(), loss), (2, 0.25));
         assert!(LinkSpec::parse("udp:127.0.0.1:1,sf=13").is_err());
@@ -228,7 +243,8 @@ mod tests {
         let la = open_udp(pa, vec![pb], 0.0).await.unwrap();
         let mut lb = open_udp(pb, vec![pa], 0.0).await.unwrap();
         la.tx.send(b"over the air".to_vec()).await.unwrap();
-        let got = tokio::time::timeout(std::time::Duration::from_secs(5), lb.rx.recv()).await.unwrap();
+        let got =
+            tokio::time::timeout(std::time::Duration::from_secs(5), lb.rx.recv()).await.unwrap();
         assert_eq!(got.as_deref(), Some(&b"over the air"[..]));
     }
 }

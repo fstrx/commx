@@ -50,8 +50,10 @@ fn device_name(d: &cpal::Device) -> String {
 /// (microphones, speakers), names as the OS reports them.
 pub fn list_devices() -> (Vec<String>, Vec<String>) {
     let host = cpal::default_host();
-    let ins = host.input_devices().map(|d| d.map(|x| device_name(&x)).collect()).unwrap_or_default();
-    let outs = host.output_devices().map(|d| d.map(|x| device_name(&x)).collect()).unwrap_or_default();
+    let ins =
+        host.input_devices().map(|d| d.map(|x| device_name(&x)).collect()).unwrap_or_default();
+    let outs =
+        host.output_devices().map(|d| d.map(|x| device_name(&x)).collect()).unwrap_or_default();
     (ins, outs)
 }
 
@@ -114,12 +116,20 @@ pub struct VoiceEngine {
 
 impl VoiceEngine {
     /// Open the default microphone and speakers. Encoded frames go to `mic`.
-    pub fn start(mic: mpsc::UnboundedSender<Vec<u8>>, muted: bool, devices: DeviceChoice) -> Result<Self> {
+    pub fn start(
+        mic: mpsc::UnboundedSender<Vec<u8>>,
+        muted: bool,
+        devices: DeviceChoice,
+    ) -> Result<Self> {
         let host = cpal::default_host();
         let input = pick(host.input_devices()?, &devices.mic, host.default_input_device())
-            .ok_or_else(|| anyhow!("microphone not found: {}", devices.mic.as_deref().unwrap_or("default")))?;
+            .ok_or_else(|| {
+                anyhow!("microphone not found: {}", devices.mic.as_deref().unwrap_or("default"))
+            })?;
         let output = pick(host.output_devices()?, &devices.speaker, host.default_output_device())
-            .ok_or_else(|| anyhow!("speakers not found: {}", devices.speaker.as_deref().unwrap_or("default")))?;
+            .ok_or_else(|| {
+            anyhow!("speakers not found: {}", devices.speaker.as_deref().unwrap_or("default"))
+        })?;
         let in_cfg = input.default_input_config().context("microphone config")?;
         let out_cfg = output.default_output_config().context("speaker config")?;
 
@@ -131,10 +141,19 @@ impl VoiceEngine {
         }));
 
         let level = Arc::new(AtomicU32::new(0));
-        let input_stream =
-            build_input(&input, in_cfg.config(), in_cfg.sample_format(), mic, muted.clone(), level.clone())?;
-        let output_stream = build_output(&output, out_cfg.config(), out_cfg.sample_format(), playback.clone())?;
-        input_stream.play().context("start microphone (check OS microphone permission for your terminal)")?;
+        let input_stream = build_input(
+            &input,
+            in_cfg.config(),
+            in_cfg.sample_format(),
+            mic,
+            muted.clone(),
+            level.clone(),
+        )?;
+        let output_stream =
+            build_output(&output, out_cfg.config(), out_cfg.sample_format(), playback.clone())?;
+        input_stream
+            .play()
+            .context("start microphone (check OS microphone permission for your terminal)")?;
         output_stream.play().context("start speakers")?;
         Ok(Self { _input: input_stream, _output: output_stream, playback, muted, level, devices })
     }
@@ -161,7 +180,10 @@ impl VoiceEngine {
         let mut pb = lock(&self.playback);
         if !pb.senders.contains_key(from) {
             let Ok(decoder) = Decoder::new() else { return };
-            pb.senders.insert(from.to_string(), Sender { jitter: JitterBuffer::default(), decoder, last_loud: None });
+            pb.senders.insert(
+                from.to_string(),
+                Sender { jitter: JitterBuffer::default(), decoder, last_loud: None },
+            );
         }
         if let Some(s) = pb.senders.get_mut(from) {
             s.jitter.push(seq, opus);
@@ -203,8 +225,13 @@ impl Capture {
             let sum: f32 = self.pending[..FRAME_SAMPLES].iter().map(|s| s * s).sum();
             self.level.store((sum / FRAME_SAMPLES as f32).sqrt().to_bits(), Ordering::Relaxed);
             let muted = self.muted.load(Ordering::Relaxed);
-            let pcm: [i16; FRAME_SAMPLES] =
-                std::array::from_fn(|i| if muted { 0 } else { (self.pending[i].clamp(-1.0, 1.0) * 32767.0) as i16 });
+            let pcm: [i16; FRAME_SAMPLES] = std::array::from_fn(|i| {
+                if muted {
+                    0
+                } else {
+                    (self.pending[i].clamp(-1.0, 1.0) * 32767.0) as i16
+                }
+            });
             self.pending.drain(..FRAME_SAMPLES);
             if let Ok(pkt) = self.encoder.encode(&pcm) {
                 let _ = self.mic.send(pkt);
@@ -233,9 +260,12 @@ fn build_input(
     };
     let err = |_| {};
     let stream = match fmt {
-        SampleFormat::F32 => {
-            dev.build_input_stream::<f32, _, _>(cfg, move |d, _| cap.feed(d.iter().copied()), err, None)
-        }
+        SampleFormat::F32 => dev.build_input_stream::<f32, _, _>(
+            cfg,
+            move |d, _| cap.feed(d.iter().copied()),
+            err,
+            None,
+        ),
         SampleFormat::I16 => dev.build_input_stream::<i16, _, _>(
             cfg,
             move |d, _| cap.feed(d.iter().map(|s| *s as f32 / 32768.0)),
@@ -247,7 +277,12 @@ fn build_input(
     stream.context("open microphone")
 }
 
-fn build_output(dev: &cpal::Device, cfg: StreamConfig, fmt: SampleFormat, pb: Arc<Mutex<Playback>>) -> Result<Stream> {
+fn build_output(
+    dev: &cpal::Device,
+    cfg: StreamConfig,
+    fmt: SampleFormat,
+    pb: Arc<Mutex<Playback>>,
+) -> Result<Stream> {
     let channels = cfg.channels.max(1) as usize;
     // Pull exactly what the speakers need, decoding more 20 ms slots on demand.
     let fill = move |frames: usize| -> Vec<f32> {
@@ -294,13 +329,20 @@ mod tests {
     /// → jitter buffer → decode → speaking detection → mix → resample.
     #[test]
     fn playback_pipeline_mixes_and_detects_speech() {
-        let mut pb =
-            Playback { senders: HashMap::new(), ring: VecDeque::new(), resampler: Resampler::new(SAMPLE_RATE, 44_100) };
+        let mut pb = Playback {
+            senders: HashMap::new(),
+            ring: VecDeque::new(),
+            resampler: Resampler::new(SAMPLE_RATE, 44_100),
+        };
         let mut enc = Encoder::new().unwrap();
         for name in ["talker", "quiet"] {
             pb.senders.insert(
                 name.into(),
-                Sender { jitter: JitterBuffer::default(), decoder: Decoder::new().unwrap(), last_loud: None },
+                Sender {
+                    jitter: JitterBuffer::default(),
+                    decoder: Decoder::new().unwrap(),
+                    last_loud: None,
+                },
             );
         }
         for seq in 0..25u64 {
@@ -321,7 +363,10 @@ mod tests {
         }
         // 20 frames of 20 ms at 44.1 kHz
         assert!((pb.ring.len() as i64 - 17_640).abs() < 10, "{}", pb.ring.len());
-        assert!(pb.ring.iter().map(|s| s.abs()).fold(0.0, f32::max) > 0.1, "audio reached the output ring");
+        assert!(
+            pb.ring.iter().map(|s| s.abs()).fold(0.0, f32::max) > 0.1,
+            "audio reached the output ring"
+        );
         assert!(pb.senders["talker"].last_loud.is_some(), "talker detected");
         assert!(pb.senders["quiet"].last_loud.is_none(), "silence not flagged as speech");
     }

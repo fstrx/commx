@@ -119,15 +119,30 @@ pub struct FileEntry {
 }
 
 impl FileEntry {
-    pub fn incoming(no: u32, id: [u8; 16], author: [u8; 32], from: String, meta: &FileMeta, data_dir: &Path) -> Self {
+    pub fn incoming(
+        no: u32,
+        id: [u8; 16],
+        author: [u8; 32],
+        from: String,
+        meta: &FileMeta,
+        data_dir: &Path,
+    ) -> Self {
         let (blob, state) = match Blob::create(data_dir) {
-            Ok(b) => (Some(b), FileState::Receiving { got: vec![false; meta.chunks as usize], count: 0 }),
+            Ok(b) => {
+                (Some(b), FileState::Receiving { got: vec![false; meta.chunks as usize], count: 0 })
+            }
             Err(e) => (None, FileState::Failed(format!("can't store: {e}"))),
         };
         Self::new(no, id, author, from, meta, blob, state)
     }
 
-    pub fn outgoing(no: u32, id: [u8; 16], author: [u8; 32], from: String, meta: &FileMeta) -> Self {
+    pub fn outgoing(
+        no: u32,
+        id: [u8; 16],
+        author: [u8; 32],
+        from: String,
+        meta: &FileMeta,
+    ) -> Self {
         Self::new(no, id, author, from, meta, None, FileState::Sending)
     }
 
@@ -173,7 +188,13 @@ impl FileEntry {
             FileState::Ready => "ready".into(),
             FileState::Failed(e) => format!("failed: {e}"),
         };
-        FileInfo { no: self.no, name: self.name.clone(), size: self.size, from: self.from.clone(), state }
+        FileInfo {
+            no: self.no,
+            name: self.name.clone(),
+            size: self.size,
+            from: self.from.clone(),
+            state,
+        }
     }
 
     /// Store one chunk. Returns true when the last missing chunk arrived.
@@ -254,7 +275,12 @@ impl BlobReader {
             if len > SLOT as usize - 28 {
                 bail!("corrupt blob");
             }
-            let plain = aead_decrypt(self.key.bytes(), &nonce, &slot[28..28 + len], &chunk_aad(&self.id, idx))?;
+            let plain = aead_decrypt(
+                self.key.bytes(),
+                &nonce,
+                &slot[28..28 + len],
+                &chunk_aad(&self.id, idx),
+            )?;
             total += plain.len() as u64;
             sink(&plain)?;
         }
@@ -285,7 +311,8 @@ impl BlobReader {
         // Never follow a symlink someone planted at the destination name.
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NOFOLLOW);
-        let mut out = opts.open(dest).with_context(|| format!("can't create {}", dest.display()))?;
+        let mut out =
+            opts.open(dest).with_context(|| format!("can't create {}", dest.display()))?;
         let res = self.stream(|p| Ok(out.write_all(p)?));
         if res.is_err() {
             let _ = std::fs::remove_file(dest);
@@ -349,7 +376,10 @@ mod tests {
         let blob_path = e.blob.as_ref().unwrap().path.clone();
         let on_disk = std::fs::read(&blob_path).unwrap();
         assert_eq!(on_disk.len() as u64, 4 * SLOT, "padded to bucket");
-        assert!(!on_disk.windows(64).any(|w| data.windows(64).next() == Some(w)), "no plaintext on disk");
+        assert!(
+            !on_disk.windows(64).any(|w| data.windows(64).next() == Some(w)),
+            "no plaintext on disk"
+        );
 
         let r = e.reader().unwrap();
         r.verify().unwrap();
@@ -371,7 +401,13 @@ mod tests {
         let mut key = [0u8; 32];
         OsRng.fill_bytes(&mut key);
         let size = (FILE_CHUNK * 2) as u64;
-        let meta = FileMeta { name: "x.bin".into(), size, chunks: FileMeta::expected_chunks(size), hash: [0; 32], key };
+        let meta = FileMeta {
+            name: "x.bin".into(),
+            size,
+            chunks: FileMeta::expected_chunks(size),
+            hash: [0; 32],
+            key,
+        };
         let id = [4u8; 16];
         let mut e = FileEntry::incoming(1, id, [0; 32], "mallory".into(), &meta, &dir);
 

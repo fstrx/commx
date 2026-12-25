@@ -68,7 +68,12 @@ pub struct ChannelKeys {
 /// includes the ML-KEM public key and ciphertext). `responder_rand` and
 /// `initiator_rand` travelled encrypted under X25519-derived keys; `kem_ss`
 /// never travelled at all.
-pub fn channel_keys(h: &[u8], responder_rand: &[u8], initiator_rand: &[u8], kem_ss: &[u8; 32]) -> ChannelKeys {
+pub fn channel_keys(
+    h: &[u8],
+    responder_rand: &[u8],
+    initiator_rand: &[u8],
+    kem_ss: &[u8; 32],
+) -> ChannelKeys {
     let mut hasher = blake3::Hasher::new_derive_key("commx channel secret v3");
     hasher.update(h);
     hasher.update(responder_rand);

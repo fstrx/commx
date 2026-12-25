@@ -84,11 +84,22 @@ impl Host {
 }
 
 /// Move bytes between member and host until an event matches `pred`.
-async fn pump(m: &mut Member, sock: &mut TcpStream, what: &str, pred: impl Fn(&Value) -> bool) -> Value {
+async fn pump(
+    m: &mut Member,
+    sock: &mut TcpStream,
+    what: &str,
+    pred: impl Fn(&Value) -> bool,
+) -> Value {
     pump_for(m, sock, 10, what, pred).await
 }
 
-async fn pump_for(m: &mut Member, sock: &mut TcpStream, secs: u64, what: &str, pred: impl Fn(&Value) -> bool) -> Value {
+async fn pump_for(
+    m: &mut Member,
+    sock: &mut TcpStream,
+    secs: u64,
+    what: &str,
+    pred: impl Fn(&Value) -> bool,
+) -> Value {
     let mut buf = vec![0u8; 65536];
     tokio::time::timeout(Duration::from_secs(secs), async {
         loop {
@@ -131,15 +142,23 @@ async fn web_member_joins_and_chats_both_ways() {
     let joined = pump(&mut m, &mut sock, "joined", |e| e["ev"] == "joined").await;
     assert_eq!(joined["name"], "lounge");
     assert_eq!(joined["host"], "alice");
-    host.expect("webby joined", |v| v["ev"] == "line" && v["line"]["text"].as_str().unwrap().contains("webby joined"))
-        .await;
+    host.expect("webby joined", |v| {
+        v["ev"] == "line" && v["line"]["text"].as_str().unwrap().contains("webby joined")
+    })
+    .await;
 
     host.req(json!({"op": "send", "room_id": room, "text": "hi from the host"}));
-    pump(&mut m, &mut sock, "host message", |e| e["ev"] == "line" && e["text"] == "hi from the host").await;
+    pump(&mut m, &mut sock, "host message", |e| {
+        e["ev"] == "line" && e["text"] == "hi from the host"
+    })
+    .await;
 
     m.send_text("hi from the browser").unwrap();
     pump(&mut m, &mut sock, "own message echoed", |e| e["ev"] == "line" && e["mine"] == true).await;
-    host.expect("browser message", |v| v["ev"] == "line" && v["line"]["text"] == "hi from the browser").await;
+    host.expect("browser message", |v| {
+        v["ev"] == "line" && v["line"]["text"] == "hi from the browser"
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -152,9 +171,15 @@ async fn web_member_stays_alive_by_answering_heartbeats() {
 
     // The member sends nothing on its own; only replies. Well past the 3 s grace:
     let quiet = pump(&mut m, &mut sock, "6 s of quiet", |e| e["ev"] == "nuked");
-    assert!(tokio::time::timeout(Duration::from_secs(6), quiet).await.is_err(), "member was dropped");
+    assert!(
+        tokio::time::timeout(Duration::from_secs(6), quiet).await.is_err(),
+        "member was dropped"
+    );
     host.req(json!({"op": "send", "room_id": room, "text": "still here?"}));
-    pump(&mut m, &mut sock, "message after quiet", |e| e["ev"] == "line" && e["text"] == "still here?").await;
+    pump(&mut m, &mut sock, "message after quiet", |e| {
+        e["ev"] == "line" && e["text"] == "still here?"
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -173,7 +198,9 @@ async fn web_member_learns_when_host_drops_its_message() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     m.send_text("swallowed").unwrap();
     let warn = pump_for(&mut m, &mut sock, 25, "drop warning", |e| {
-        e["ev"] == "line" && e["system"] == true && e["text"].as_str().unwrap_or("").contains("may have been dropped")
+        e["ev"] == "line"
+            && e["system"] == true
+            && e["text"].as_str().unwrap_or("").contains("may have been dropped")
     })
     .await;
     assert!(warn["text"].as_str().unwrap().contains("your message"), "{warn}");
@@ -283,7 +310,10 @@ async fn web_member_receives_a_file_and_verifies_it() {
     let src = std::env::temp_dir().join(format!("cx-web-{}-frecv.bin", std::process::id()));
     std::fs::write(&src, &data).unwrap();
     host.req(json!({"op": "send_file", "room_id": room, "path": src.to_str().unwrap()}));
-    let e = pump(&mut m, &mut sock, "file ready", |e| e["ev"] == "files" && e["list"][0]["ready"] == true).await;
+    let e = pump(&mut m, &mut sock, "file ready", |e| {
+        e["ev"] == "files" && e["list"][0]["ready"] == true
+    })
+    .await;
     assert_eq!(e["list"][0]["name"], src.file_name().unwrap().to_str().unwrap());
     assert_eq!(m.file_bytes(1).unwrap(), data);
     assert!(m.file_bytes(2).is_none());
@@ -305,7 +335,8 @@ async fn web_member_sends_a_file_the_host_can_save() {
     let _ = std::fs::remove_dir_all(&out);
     std::fs::create_dir_all(&out).unwrap();
     host.req(json!({"op": "save_file", "room_id": room, "no": 1, "dest": out.to_str().unwrap()}));
-    host.expect("saved", |v| v["ev"] == "ok" && v["msg"].as_str().unwrap().starts_with("saved #1")).await;
+    host.expect("saved", |v| v["ev"] == "ok" && v["msg"].as_str().unwrap().starts_with("saved #1"))
+        .await;
     assert_eq!(std::fs::read(out.join("report.bin")).unwrap(), data);
     let _ = std::fs::remove_dir_all(&out);
 }
@@ -329,7 +360,8 @@ fn frames(buf: &[u8]) -> Vec<(String, u64, Vec<u8>)> {
 async fn web_member_starts_a_call_and_talks_both_ways() {
     let (mut host, mut m, mut sock, room) = joined_member("call").await;
     m.start_call().unwrap();
-    pump(&mut m, &mut sock, "in the call", |e| e["ev"] == "call" && e["call"]["joined"] == true).await;
+    pump(&mut m, &mut sock, "in the call", |e| e["ev"] == "call" && e["call"]["joined"] == true)
+        .await;
     host.expect("call started", |v| {
         v["ev"] == "line" && v["line"]["text"].as_str().unwrap().contains("webby started a call")
     })
@@ -353,7 +385,9 @@ async fn web_member_starts_a_call_and_talks_both_ways() {
         if !out.is_empty() {
             sock.write_all(&out).await.unwrap();
         }
-        if let Ok(Ok(n)) = tokio::time::timeout(Duration::from_millis(100), sock.read(&mut buf)).await {
+        if let Ok(Ok(n)) =
+            tokio::time::timeout(Duration::from_millis(100), sock.read(&mut buf)).await
+        {
             m.on_bytes(&buf[..n]);
         }
         got.extend(frames(&m.take_voice()));
@@ -371,12 +405,17 @@ async fn web_member_starts_a_call_and_talks_both_ways() {
     }
     for i in 0..3u8 {
         let want = hex::encode(frame(200 + i));
-        host.expect("voice from webby", |v| v["ev"] == "voice_in" && v["from"] == "webby" && v["opus"] == want).await;
+        host.expect("voice from webby", |v| {
+            v["ev"] == "voice_in" && v["from"] == "webby" && v["opus"] == want
+        })
+        .await;
     }
 
     // Leaving ends our part; the host sees it.
     m.set_in_call(false).unwrap();
     sock.write_all(&m.take_outgoing()).await.unwrap();
-    host.expect("left", |v| v["ev"] == "line" && v["line"]["text"].as_str().unwrap().contains("webby left the call"))
-        .await;
+    host.expect("left", |v| {
+        v["ev"] == "line" && v["line"]["text"].as_str().unwrap().contains("webby left the call")
+    })
+    .await;
 }

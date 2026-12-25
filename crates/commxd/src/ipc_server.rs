@@ -183,9 +183,11 @@ async fn handle(
         IpcRequest::Unlock { passphrase } => {
             let dir = lock(shared).data_dir.join("aliases");
             // Argon2 is deliberately slow; keep it off the runtime threads.
-            let found = tokio::task::spawn_blocking(move || keystore::load_all(&dir, &passphrase)).await?;
+            let found =
+                tokio::task::spawn_blocking(move || keystore::load_all(&dir, &passphrase)).await?;
             let mut d = lock(shared);
-            let n = found.into_iter().map(|id| d.add_alias(id, false)).filter(|added| *added).count();
+            let n =
+                found.into_iter().map(|id| d.add_alias(id, false)).filter(|added| *added).count();
             if n == 0 {
                 return Err(anyhow!("no new aliases opened with that passphrase"));
             }
@@ -203,22 +205,36 @@ async fn handle(
             }
             let id = Identity::generate(&name);
             if !ephemeral {
-                let pass = passphrase.filter(|p| p.len() >= 8).ok_or_else(|| anyhow!("passphrase must be 8+ chars"))?;
+                let pass = passphrase
+                    .filter(|p| p.len() >= 8)
+                    .ok_or_else(|| anyhow!("passphrase must be 8+ chars"))?;
                 let dir = lock(shared).data_dir.join("aliases");
                 let secret = id.to_secret();
-                tokio::task::spawn_blocking(move || keystore::save(&dir, &Identity::from_secret(&secret), &pass))
-                    .await??;
+                tokio::task::spawn_blocking(move || {
+                    keystore::save(&dir, &Identity::from_secret(&secret), &pass)
+                })
+                .await??;
             }
             let mut d = lock(shared);
             d.add_alias(id, ephemeral);
             d.active = Some(d.aliases.len() - 1);
-            ok(tx, format!("alias '{name}' ready{}", if ephemeral { " (ephemeral, RAM only)" } else { "" }));
+            ok(
+                tx,
+                format!(
+                    "alias '{name}' ready{}",
+                    if ephemeral { " (ephemeral, RAM only)" } else { "" }
+                ),
+            );
             let _ = tx.send(d.alias_list());
             let _ = tx.send(d.status());
         }
         IpcRequest::AliasUse { name } => {
             let mut d = lock(shared);
-            let i = d.aliases.iter().position(|a| a.id.name == name).ok_or_else(|| anyhow!("no alias '{name}'"))?;
+            let i = d
+                .aliases
+                .iter()
+                .position(|a| a.id.name == name)
+                .ok_or_else(|| anyhow!("no alias '{name}'"))?;
             d.active = Some(i);
             ok(tx, format!("now using '{name}'"));
             let _ = tx.send(d.status());
@@ -274,13 +290,20 @@ async fn handle(
             lock(shared).can_pw_invite(&id)?;
             let mut token = [0u8; 16];
             OsRng.fill_bytes(&mut token);
-            let key = tokio::task::spawn_blocking(move || password_key(&password, &id, &token)).await??;
+            let key =
+                tokio::task::spawn_blocking(move || password_key(&password, &id, &token)).await??;
             let mut d = lock(shared);
             let code = d.install_pw_invite(&id, token, key)?;
             let name = d.rooms[&id].cfg.name.clone();
             let web_link = web_link(&d, &id, &code);
-            let _ =
-                tx.send(IpcEvent::InviteCode { room_id, name, code, web_link, web_cert: web_cert(&d), reusable: true });
+            let _ = tx.send(IpcEvent::InviteCode {
+                room_id,
+                name,
+                code,
+                web_link,
+                web_cert: web_cert(&d),
+                reusable: true,
+            });
         }
         IpcRequest::InviteRevoke { room_id } => {
             let id = room_arg(&room_id)?;
@@ -289,8 +312,13 @@ async fn handle(
         }
         IpcRequest::Join { code, password } => {
             let password = password.map(Zeroizing::new);
-            let id =
-                net::join(shared.clone(), transport.clone(), &code, password.as_deref().map(|p| p.as_str())).await?;
+            let id = net::join(
+                shared.clone(),
+                transport.clone(),
+                &code,
+                password.as_deref().map(|p| p.as_str()),
+            )
+            .await?;
             ok(tx, format!("joined {}", &room_id_hex(&id)[..8]));
         }
         IpcRequest::Send { room_id, text } => {
@@ -330,7 +358,8 @@ async fn handle(
         }
         IpcRequest::Files { room_id } => {
             let id = room_arg(&room_id)?;
-            let list = lock(shared).rooms.get(&id).ok_or_else(|| anyhow!("no such room"))?.file_list();
+            let list =
+                lock(shared).rooms.get(&id).ok_or_else(|| anyhow!("no such room"))?.file_list();
             let _ = tx.send(IpcEvent::Files { room_id, list });
         }
         IpcRequest::SaveFile { room_id, no, dest } => {
@@ -338,7 +367,11 @@ async fn handle(
             let (reader, name) = {
                 let d = lock(shared);
                 let room = d.rooms.get(&id).ok_or_else(|| anyhow!("no such room"))?;
-                let e = room.files.values().find(|e| e.no == no).ok_or_else(|| anyhow!("no file #{no}"))?;
+                let e = room
+                    .files
+                    .values()
+                    .find(|e| e.no == no)
+                    .ok_or_else(|| anyhow!("no file #{no}"))?;
                 if !matches!(e.state, FileState::Ready) {
                     return Err(anyhow!("file #{no} isn't ready ({})", e.info().state));
                 }
@@ -347,7 +380,10 @@ async fn handle(
             let dest = save_path(std::path::Path::new(&dest), &name)?;
             let out = dest.clone();
             tokio::task::spawn_blocking(move || reader.export(&out)).await??;
-            ok(tx, format!("saved #{no} to {} (decrypted copy — commx can't nuke it)", dest.display()));
+            ok(
+                tx,
+                format!("saved #{no} to {} (decrypted copy — commx can't nuke it)", dest.display()),
+            );
         }
         IpcRequest::Call { room_id } => {
             let id = room_arg(&room_id)?;

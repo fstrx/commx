@@ -77,7 +77,12 @@ impl FileMeta {
 }
 
 /// AAD for a file announcement's sealed `FileMeta`.
-pub fn file_meta_aad(room_id: &RoomId, epoch: u32, author: &[u8; 32], file_id: &[u8; 16]) -> Vec<u8> {
+pub fn file_meta_aad(
+    room_id: &RoomId,
+    epoch: u32,
+    author: &[u8; 32],
+    file_id: &[u8; 16],
+) -> Vec<u8> {
     let mut aad = msg_aad(room_id, epoch, author);
     aad.extend_from_slice(b"file");
     aad.extend_from_slice(file_id);
@@ -85,7 +90,12 @@ pub fn file_meta_aad(room_id: &RoomId, epoch: u32, author: &[u8; 32], file_id: &
 }
 
 /// AAD for a call announcement's sealed `voice::CallMeta`.
-pub fn call_meta_aad(room_id: &RoomId, epoch: u32, author: &[u8; 32], call_id: &[u8; 16]) -> Vec<u8> {
+pub fn call_meta_aad(
+    room_id: &RoomId,
+    epoch: u32,
+    author: &[u8; 32],
+    call_id: &[u8; 16],
+) -> Vec<u8> {
     let mut aad = msg_aad(room_id, epoch, author);
     aad.extend_from_slice(b"call");
     aad.extend_from_slice(call_id);
@@ -133,8 +143,15 @@ impl Payload {
     }
 
     fn signing_bytes(&self) -> Vec<u8> {
-        postcard::to_allocvec(&("commx-payload-v1", &self.room_id, &self.author, self.epoch, self.ts_min, &self.body))
-            .expect("serialize payload")
+        postcard::to_allocvec(&(
+            "commx-payload-v1",
+            &self.room_id,
+            &self.author,
+            self.epoch,
+            self.ts_min,
+            &self.body,
+        ))
+        .expect("serialize payload")
     }
 
     pub fn verify_author(&self) -> bool {
@@ -153,7 +170,8 @@ pub fn msg_aad(room_id: &RoomId, epoch: u32, author: &[u8; 32]) -> Vec<u8> {
 
 impl Block {
     fn signing_bytes(seq: u64, prev_hash: &[u8; 32], payload: &Payload) -> Vec<u8> {
-        postcard::to_allocvec(&("commx-block-v1", seq, prev_hash, payload)).expect("serialize block")
+        postcard::to_allocvec(&("commx-block-v1", seq, prev_hash, payload))
+            .expect("serialize block")
     }
 
     pub fn hash(&self) -> [u8; 32] {
@@ -193,7 +211,8 @@ impl Chain {
     /// Member side: accept a block only if it extends our head exactly.
     pub fn verify_append(&mut self, block: &Block) -> Result<()> {
         // Peer-chosen counters must never overflow (that would panic or wrap).
-        let next = self.next_seq.checked_add(1).ok_or_else(|| anyhow::anyhow!("sequence exhausted"))?;
+        let next =
+            self.next_seq.checked_add(1).ok_or_else(|| anyhow::anyhow!("sequence exhausted"))?;
         if block.payload.room_id != self.room_id {
             bail!("block for another room");
         }

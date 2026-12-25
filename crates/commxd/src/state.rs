@@ -388,7 +388,8 @@ impl Room {
 
     fn decrypt_msg(&self, p: &Payload) -> Result<String> {
         let Body::Msg { nonce, ct } = &p.body else { bail!("not a message") };
-        let key = self.keys.get(&p.epoch).ok_or_else(|| anyhow!("unknown key epoch {}", p.epoch))?;
+        let key =
+            self.keys.get(&p.epoch).ok_or_else(|| anyhow!("unknown key epoch {}", p.epoch))?;
         let plain = key.decrypt(nonce, ct, &msg_aad(&self.id, p.epoch, &p.author))?;
         let msg: ChatPlain = postcard::from_bytes(&plain)?;
         Ok(msg.text)
@@ -404,7 +405,8 @@ impl Room {
         let from_host = p.author == self.host.id.sign_pk;
         match &p.body {
             Body::Msg { .. } => {
-                let from = self.name_of(&p.author).ok_or_else(|| anyhow!("message from non-member"))?;
+                let from =
+                    self.name_of(&p.author).ok_or_else(|| anyhow!("message from non-member"))?;
                 let text = clean(&self.decrypt_msg(p)?);
                 self.push(ev, ChatLine { from, text, ts_min: p.ts_min, mine, system: false });
             }
@@ -434,7 +436,8 @@ impl Room {
                 ev.send(IpcEvent::Room { room: self.summary() });
             }
             Body::File { file_id, nonce, ct } => {
-                let from = self.name_of(&p.author).ok_or_else(|| anyhow!("file from non-member"))?;
+                let from =
+                    self.name_of(&p.author).ok_or_else(|| anyhow!("file from non-member"))?;
                 let meta = self.open_file_meta(p, file_id, nonce, ct)?;
                 if self.files.contains_key(file_id) {
                     bail!("duplicate file id");
@@ -513,9 +516,17 @@ impl Room {
         }
     }
 
-    fn open_file_meta(&self, p: &Payload, file_id: &[u8; 16], nonce: &[u8; 24], ct: &[u8]) -> Result<FileMeta> {
-        let key = self.keys.get(&p.epoch).ok_or_else(|| anyhow!("unknown key epoch {}", p.epoch))?;
-        let plain = key.decrypt(nonce, ct, &file_meta_aad(&self.id, p.epoch, &p.author, file_id))?;
+    fn open_file_meta(
+        &self,
+        p: &Payload,
+        file_id: &[u8; 16],
+        nonce: &[u8; 24],
+        ct: &[u8],
+    ) -> Result<FileMeta> {
+        let key =
+            self.keys.get(&p.epoch).ok_or_else(|| anyhow!("unknown key epoch {}", p.epoch))?;
+        let plain =
+            key.decrypt(nonce, ct, &file_meta_aad(&self.id, p.epoch, &p.author, file_id))?;
         let mut meta: FileMeta = postcard::from_bytes(&plain)?;
         if !meta.is_consistent() {
             bail!("bad file metadata");
@@ -539,8 +550,10 @@ impl Room {
         let key = self.keys.get(&self.epoch).ok_or_else(|| anyhow!("no room key"))?;
         let me_pk = self.me.public().sign_pk;
         let plain = Zeroizing::new(postcard::to_allocvec(meta)?);
-        let (nonce, ct) = key.encrypt(&plain, &file_meta_aad(&self.id, self.epoch, &me_pk, &file_id))?;
-        let payload = Payload::new(&self.me, self.id, self.epoch, Body::File { file_id, nonce, ct });
+        let (nonce, ct) =
+            key.encrypt(&plain, &file_meta_aad(&self.id, self.epoch, &me_pk, &file_id))?;
+        let payload =
+            Payload::new(&self.me, self.id, self.epoch, Body::File { file_id, nonce, ct });
         match &self.role {
             Role::Host { peers } => {
                 let targets = peers.values().map(Peer::bulk).collect();
@@ -572,7 +585,11 @@ impl Room {
             out.verify = entry.reader().map(|r| (self.id, *file_id, r));
         }
         if let (Role::Host { peers }, PeerKind::Member(author)) = (&self.role, kind) {
-            out.forward = peers.iter().filter(|(pk, _)| **pk != author).map(|(_, p)| (p.bulk(), msg.clone())).collect();
+            out.forward = peers
+                .iter()
+                .filter(|(pk, _)| **pk != author)
+                .map(|(_, p)| (p.bulk(), msg.clone()))
+                .collect();
         }
         out
     }
@@ -796,8 +813,17 @@ impl Daemon {
         }
         let mut token = [0u8; 16];
         OsRng.fill_bytes(&mut token);
-        let invite = Invite { addr: room.addr.clone(), host: room.host.id, room_id: *room_id, token, password: false };
-        self.invites.insert(token, PendingInvite { room_id: *room_id, expires: Instant::now() + INVITE_TTL });
+        let invite = Invite {
+            addr: room.addr.clone(),
+            host: room.host.id,
+            room_id: *room_id,
+            token,
+            password: false,
+        };
+        self.invites.insert(
+            token,
+            PendingInvite { room_id: *room_id, expires: Instant::now() + INVITE_TTL },
+        );
         Ok(invite.encode())
     }
 
@@ -818,16 +844,32 @@ impl Daemon {
 
     /// Install (or replace) the room's reusable invite; `key` is
     /// `invite::password_key(password, room_id, token)`.
-    pub fn install_pw_invite(&mut self, room_id: &RoomId, token: [u8; 16], key: Zeroizing<[u8; 32]>) -> Result<String> {
+    pub fn install_pw_invite(
+        &mut self,
+        room_id: &RoomId,
+        token: [u8; 16],
+        key: Zeroizing<[u8; 32]>,
+    ) -> Result<String> {
         self.can_pw_invite(room_id)?;
         let ev = self.events.clone();
         let room = self.rooms.get_mut(room_id).ok_or_else(|| anyhow!("no such room"))?;
-        let replaced = room.pw_invite.replace(PwInvite { token, key, fails: VecDeque::new() }).is_some();
+        let replaced =
+            room.pw_invite.replace(PwInvite { token, key, fails: VecDeque::new() }).is_some();
         room.system(
             &ev,
-            if replaced { "password invite replaced; the old one no longer works" } else { "password invite created" },
+            if replaced {
+                "password invite replaced; the old one no longer works"
+            } else {
+                "password invite created"
+            },
         );
-        let invite = Invite { addr: room.addr.clone(), host: room.host.id, room_id: *room_id, token, password: true };
+        let invite = Invite {
+            addr: room.addr.clone(),
+            host: room.host.id,
+            room_id: *room_id,
+            token,
+            password: true,
+        };
         Ok(invite.encode())
     }
 
@@ -857,7 +899,10 @@ impl Daemon {
         if pw.locked(Instant::now()) {
             return Err("too many wrong passwords; try again later".into());
         }
-        Ok(WireMsg::HostProof { host: room.host.clone(), sig: room.me.sign(&channel_binding(handshake_hash, "host")) })
+        Ok(WireMsg::HostProof {
+            host: room.host.clone(),
+            sig: room.me.sign(&channel_binding(handshake_hash, "host")),
+        })
     }
 
     /// Host side of a join. On success the JoinOk is already queued on `peer`.
@@ -873,8 +918,10 @@ impl Daemon {
         let deny = |s: &str| Err(s.to_string());
         match auth {
             JoinAuth::Token(token) => {
-                let invite_ok =
-                    self.invites.remove(&token).is_some_and(|i| i.room_id == room_id && i.expires > Instant::now());
+                let invite_ok = self
+                    .invites
+                    .remove(&token)
+                    .is_some_and(|i| i.room_id == room_id && i.expires > Instant::now());
                 if !invite_ok {
                     return deny("invite invalid, used or expired");
                 }

@@ -18,8 +18,14 @@ impl Encoder {
     /// nothing about speech. In-band FEC softens packet loss.
     pub fn new() -> Result<Self> {
         let mut err: c_int = 0;
-        let st =
-            unsafe { ffi::opus_encoder_create(SAMPLE_RATE as i32, 1, ffi::OPUS_APPLICATION_VOIP as c_int, &mut err) };
+        let st = unsafe {
+            ffi::opus_encoder_create(
+                SAMPLE_RATE as i32,
+                1,
+                ffi::OPUS_APPLICATION_VOIP as c_int,
+                &mut err,
+            )
+        };
         if st.is_null() || err != 0 {
             bail!("opus encoder init failed ({err})");
         }
@@ -42,7 +48,13 @@ impl Encoder {
     pub fn encode(&mut self, pcm: &[i16; FRAME_SAMPLES]) -> Result<Vec<u8>> {
         let mut out = [0u8; 256];
         let n = unsafe {
-            ffi::opus_encode(self.0, pcm.as_ptr(), FRAME_SAMPLES as c_int, out.as_mut_ptr(), out.len() as i32)
+            ffi::opus_encode(
+                self.0,
+                pcm.as_ptr(),
+                FRAME_SAMPLES as c_int,
+                out.as_mut_ptr(),
+                out.len() as i32,
+            )
         };
         if n < 0 {
             bail!("opus encode failed ({n})");
@@ -68,7 +80,9 @@ impl Decoder {
             Some(p) => (p.as_ptr(), p.len() as i32),
             None => (std::ptr::null(), 0),
         };
-        let n = unsafe { ffi::opus_decode(self.0, ptr, len, pcm.as_mut_ptr(), FRAME_SAMPLES as c_int, 0) };
+        let n = unsafe {
+            ffi::opus_decode(self.0, ptr, len, pcm.as_mut_ptr(), FRAME_SAMPLES as c_int, 0)
+        };
         if n < 0 {
             pcm = [0; FRAME_SAMPLES];
         }

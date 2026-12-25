@@ -57,7 +57,8 @@ pub fn open_identity(bytes: &[u8], passphrase: &str) -> Result<Identity> {
     let word = |i: usize| u32::from_le_bytes(bytes[4 + i * 4..8 + i * 4].try_into().unwrap());
     let key = derive(passphrase, &bytes[16..32], word(0), word(1), word(2))?;
     let nonce: [u8; 24] = bytes[32..56].try_into()?;
-    let plain = aead_decrypt(&key, &nonce, &bytes[HEADER..], &bytes[..16]).map_err(|_| anyhow!("wrong passphrase"))?;
+    let plain = aead_decrypt(&key, &nonce, &bytes[HEADER..], &bytes[..16])
+        .map_err(|_| anyhow!("wrong passphrase"))?;
     let secret: IdentitySecret = postcard::from_bytes(&plain)?;
     Ok(Identity::from_secret(&secret))
 }

@@ -21,7 +21,10 @@ impl Default for LoRa {
 
 impl LoRa {
     pub fn valid(&self) -> bool {
-        (7..=12).contains(&self.sf) && (5..=8).contains(&self.cr) && self.bw_hz >= 7_800 && self.bw_hz <= 500_000
+        (7..=12).contains(&self.sf)
+            && (5..=8).contains(&self.cr)
+            && self.bw_hz >= 7_800
+            && self.bw_hz <= 500_000
     }
 
     /// Time on air of one packet, in milliseconds. Semtech AN1200.13, with an

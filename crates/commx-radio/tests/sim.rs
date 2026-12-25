@@ -70,16 +70,22 @@ fn names(n: usize) -> Vec<String> {
 
 fn setups(o: &Opts, ids: &[Arc<Identity>]) -> Vec<Setup> {
     let key = Locked::<32>::random();
-    let members: Vec<Member> = ids.iter().map(|i| Member { name: i.name.clone(), id: i.public() }).collect();
+    let members: Vec<Member> =
+        ids.iter().map(|i| Member { name: i.name.clone(), id: i.public() }).collect();
     // What the host hands out over IP at handover: one key per member.
-    let pairs: Vec<(u8, Locked<32>)> = (1..ids.len() as u8).map(|i| (i, Locked::random())).collect();
+    let pairs: Vec<(u8, Locked<32>)> =
+        (1..ids.len() as u8).map(|i| (i, Locked::random())).collect();
     ids.iter()
         .enumerate()
         .map(|(i, me)| Setup {
             pair_keys: if i == 0 {
                 pairs.clone()
             } else {
-                pairs.iter().filter(|(j, _)| *j as usize == i).map(|(_, k)| (0, k.clone())).collect()
+                pairs
+                    .iter()
+                    .filter(|(j, _)| *j as usize == i)
+                    .map(|(_, k)| (0, k.clone()))
+                    .collect()
             },
             room_id: [5; 16],
             me: me.clone(),
@@ -98,7 +104,8 @@ fn setups(o: &Opts, ids: &[Arc<Identity>]) -> Vec<Setup> {
 
 impl Air {
     fn new(o: Opts) -> Self {
-        let ids: Vec<Arc<Identity>> = names(o.n).into_iter().map(|n| Arc::new(Identity::generate(n))).collect();
+        let ids: Vec<Arc<Identity>> =
+            names(o.n).into_iter().map(|n| Arc::new(Identity::generate(n))).collect();
         Self::from_setups(&o, setups(&o, &ids))
     }
 
@@ -198,7 +205,8 @@ impl Air {
     }
 
     fn texts(&self, i: usize) -> Vec<String> {
-        let mut v: Vec<String> = self.nodes[i].got.iter().map(|(f, t)| format!("{f}: {t}")).collect();
+        let mut v: Vec<String> =
+            self.nodes[i].got.iter().map(|(f, t)| format!("{f}: {t}")).collect();
         v.sort();
         v
     }
@@ -249,7 +257,12 @@ fn lossy_run(seed: u64) {
     want.sort();
     for i in 0..4 {
         assert_eq!(air.texts(i), want, "seed {seed} node {i}");
-        assert_eq!(air.nodes[i].r.seq(), 12, "seed {seed} node {i} chain {}", air.nodes[i].r.debug_state());
+        assert_eq!(
+            air.nodes[i].r.seq(),
+            12,
+            "seed {seed} node {i} chain {}",
+            air.nodes[i].r.debug_state()
+        );
     }
 }
 
@@ -284,7 +297,8 @@ fn host_silence_nukes_members_after_the_grace_window() {
 fn replayed_host_packets_dont_keep_a_dead_host_alive() {
     let mut air = Air::new(Opts { grace: 8 * MIN, ..Opts::default() });
     air.run(6 * MIN);
-    let host_pkts: Vec<Vec<u8>> = air.log.iter().filter(|(i, _)| *i == 0).map(|(_, p)| p.clone()).collect();
+    let host_pkts: Vec<Vec<u8>> =
+        air.log.iter().filter(|(i, _)| *i == 0).map(|(_, p)| p.clone()).collect();
     assert!(!host_pkts.is_empty());
     air.nodes[0].alive = false;
     for _ in 0..30 {
@@ -363,7 +377,8 @@ fn manual_nuke_reaches_members() {
 fn equivocating_host_is_caught_by_members() {
     // One host identity runs two radios that tell ana and bo different stories.
     let o = Opts::default();
-    let ids: Vec<Arc<Identity>> = names(3).into_iter().map(|n| Arc::new(Identity::generate(n))).collect();
+    let ids: Vec<Arc<Identity>> =
+        names(3).into_iter().map(|n| Arc::new(Identity::generate(n))).collect();
     let mut s = setups(&o, &ids);
     let evil_twin = Setup {
         room_id: s[0].room_id,
@@ -442,7 +457,10 @@ fn packets_from_other_rooms_are_ignored() {
 #[test]
 fn every_packet_is_one_of_four_sizes() {
     let mut air = Air::new(Opts { n: 4, grace: 8 * MIN, loss: 0.1, ..Opts::default() });
-    for (i, t) in ["a", "a slightly longer message", &"x".repeat(70), &"y".repeat(MAX_TEXT)].iter().enumerate() {
+    for (i, t) in ["a", "a slightly longer message", &"x".repeat(70), &"y".repeat(MAX_TEXT)]
+        .iter()
+        .enumerate()
+    {
         air.say(i % 4, t);
     }
     air.run(2 * MIN);

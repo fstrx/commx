@@ -38,7 +38,14 @@ pub struct Call {
 
 impl Call {
     fn new(id: [u8; 16], key: Locked<32>, starter: [u8; 32]) -> Self {
-        Self { id, key, participants: vec![starter], my_seq: 0, replay: HashMap::new(), rate: HashMap::new() }
+        Self {
+            id,
+            key,
+            participants: vec![starter],
+            my_seq: 0,
+            replay: HashMap::new(),
+            rate: HashMap::new(),
+        }
     }
 
     pub fn has(&self, pk: &[u8; 32]) -> bool {
@@ -65,7 +72,12 @@ impl Room {
             participants: c
                 .participants
                 .iter()
-                .map(|pk| self.members.iter().find(|m| &m.id.sign_pk == pk).map_or("?".into(), |m| m.name.clone()))
+                .map(|pk| {
+                    self.members
+                        .iter()
+                        .find(|m| &m.id.sign_pk == pk)
+                        .map_or("?".into(), |m| m.name.clone())
+                })
                 .collect(),
             joined: c.has(&me),
         })
@@ -75,9 +87,17 @@ impl Room {
         ev.send(IpcEvent::Call { room_id: room_id_hex(&self.id), call: self.call_info() });
     }
 
-    pub fn open_call_meta(&self, p: &Payload, call_id: &[u8; 16], nonce: &[u8; 24], ct: &[u8]) -> Result<CallMeta> {
-        let key = self.keys.get(&p.epoch).ok_or_else(|| anyhow!("unknown key epoch {}", p.epoch))?;
-        let plain = key.decrypt(nonce, ct, &call_meta_aad(&self.id, p.epoch, &p.author, call_id))?;
+    pub fn open_call_meta(
+        &self,
+        p: &Payload,
+        call_id: &[u8; 16],
+        nonce: &[u8; 24],
+        ct: &[u8],
+    ) -> Result<CallMeta> {
+        let key =
+            self.keys.get(&p.epoch).ok_or_else(|| anyhow!("unknown key epoch {}", p.epoch))?;
+        let plain =
+            key.decrypt(nonce, ct, &call_meta_aad(&self.id, p.epoch, &p.author, call_id))?;
         Ok(postcard::from_bytes(&plain)?)
     }
 
@@ -117,8 +137,10 @@ impl Room {
         let key = self.keys.get(&self.epoch).ok_or_else(|| anyhow!("no room key"))?;
         let plain = Zeroizing::new(postcard::to_allocvec(&meta)?);
         let me_pk = self.me.public().sign_pk;
-        let (nonce, ct) = key.encrypt(&plain, &call_meta_aad(&self.id, self.epoch, &me_pk, &call_id))?;
-        let payload = Payload::new(&self.me, self.id, self.epoch, Body::Call { call_id, nonce, ct });
+        let (nonce, ct) =
+            key.encrypt(&plain, &call_meta_aad(&self.id, self.epoch, &me_pk, &call_id))?;
+        let payload =
+            Payload::new(&self.me, self.id, self.epoch, Body::Call { call_id, nonce, ct });
         match &self.role {
             Role::Host { .. } => self.publish(ev, payload),
             Role::Member { .. } => {
@@ -147,13 +169,17 @@ impl Room {
         if !changed {
             return false;
         }
-        let name = self.members.iter().find(|m| m.id.sign_pk == pk).map_or("?".into(), |m| m.name.clone());
+        let name =
+            self.members.iter().find(|m| m.id.sign_pk == pk).map_or("?".into(), |m| m.name.clone());
         let empty = self.call.as_ref().is_some_and(|c| c.participants.is_empty());
         if empty {
             self.call = None;
             self.system(ev, "📞 call ended");
         } else {
-            self.system(ev, format!("📞 {name} {} the call", if joined { "joined" } else { "left" }));
+            self.system(
+                ev,
+                format!("📞 {name} {} the call", if joined { "joined" } else { "left" }),
+            );
         }
         self.emit_call(ev);
         true
@@ -185,7 +211,14 @@ impl Room {
         Ok(())
     }
 
-    pub fn on_presence(&mut self, ev: &Events, kind: PeerKind, call_id: [u8; 16], member: [u8; 32], joined: bool) {
+    pub fn on_presence(
+        &mut self,
+        ev: &Events,
+        kind: PeerKind,
+        call_id: [u8; 16],
+        member: [u8; 32],
+        joined: bool,
+    ) {
         if self.call.as_ref().map(|c| c.id) != Some(call_id) {
             return;
         }
@@ -259,7 +292,10 @@ impl Room {
             return;
         }
         // Drop anything that doesn't authenticate; never relay garbage.
-        let Ok(opus) = open_frame(call.key.bytes(), &room_id, call_id, from, *seq, nonce, ct) else { return };
+        let Ok(opus) = open_frame(call.key.bytes(), &room_id, call_id, from, *seq, nonce, ct)
+        else {
+            return;
+        };
         if let Role::Host { peers } = &self.role {
             for (pk, p) in peers {
                 if pk != from && call.has(pk) {
@@ -268,7 +304,11 @@ impl Room {
             }
         }
         if call.has(&me) {
-            let name = self.members.iter().find(|m| &m.id.sign_pk == from).map_or("?".into(), |m| m.name.clone());
+            let name = self
+                .members
+                .iter()
+                .find(|m| &m.id.sign_pk == from)
+                .map_or("?".into(), |m| m.name.clone());
             ev.send(IpcEvent::VoiceIn {
                 room_id: room_id_hex(&room_id),
                 from: name,

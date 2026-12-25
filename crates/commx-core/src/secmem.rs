@@ -68,7 +68,8 @@ fn page_size() -> usize {
     }
     #[cfg(windows)]
     {
-        let mut info: windows_sys::Win32::System::SystemInformation::SYSTEM_INFO = unsafe { std::mem::zeroed() };
+        let mut info: windows_sys::Win32::System::SystemInformation::SYSTEM_INFO =
+            unsafe { std::mem::zeroed() };
         unsafe { windows_sys::Win32::System::SystemInformation::GetSystemInfo(&mut info) };
         (info.dwPageSize as usize).max(4096)
     }

@@ -107,10 +107,17 @@ pub struct UdpPath {
 impl UdpPath {
     /// `secret` is the connection's channel secret; `initiator` says which
     /// end dialled (the member).
-    pub fn new(secret: &[u8; 32], initiator: bool, remote: Option<SocketAddr>, out: Outbox) -> Self {
+    pub fn new(
+        secret: &[u8; 32],
+        initiator: bool,
+        remote: Option<SocketAddr>,
+        out: Outbox,
+    ) -> Self {
         let id_full = blake3::derive_key("commx udp id v2", secret);
-        let i2r = Locked::from_bytes(&Zeroizing::new(blake3::derive_key("commx udp i2r v2", secret)));
-        let r2i = Locked::from_bytes(&Zeroizing::new(blake3::derive_key("commx udp r2i v2", secret)));
+        let i2r =
+            Locked::from_bytes(&Zeroizing::new(blake3::derive_key("commx udp i2r v2", secret)));
+        let r2i =
+            Locked::from_bytes(&Zeroizing::new(blake3::derive_key("commx udp r2i v2", secret)));
         let (send, recv) = if initiator { (i2r, r2i) } else { (r2i, i2r) };
         Self {
             id: id_full[..8].try_into().unwrap(),
@@ -266,7 +273,9 @@ fn handle_datagram(
         return;
     };
     let path = match (&mut room.role, kind) {
-        (Role::Host { peers }, PeerKind::Member(pk)) => peers.get_mut(&pk).and_then(|p| p.udp.as_mut()),
+        (Role::Host { peers }, PeerKind::Member(pk)) => {
+            peers.get_mut(&pk).and_then(|p| p.udp.as_mut())
+        }
         (Role::Member { host }, PeerKind::Host) => host.udp.as_mut(),
         _ => None,
     };

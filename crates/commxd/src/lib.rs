@@ -100,13 +100,18 @@ pub async fn run(cfg: Config, control: Control, shutdown: impl Future<Output = (
             // Create a missing socket parent privately, but never chmod an existing
             // directory (it might be /tmp). The socket itself is 0600 and peer-UID checked.
             #[cfg(unix)]
-            if let Some(parent) = Path::new(&endpoint).parent().filter(|p| !p.as_os_str().is_empty() && !p.exists()) {
+            if let Some(parent) =
+                Path::new(&endpoint).parent().filter(|p| !p.as_os_str().is_empty() && !p.exists())
+            {
                 private_dir(parent)?;
             }
-            let l = local_ipc::Listener::bind(&endpoint).with_context(|| format!("control endpoint {endpoint}"))?;
+            let l = local_ipc::Listener::bind(&endpoint)
+                .with_context(|| format!("control endpoint {endpoint}"))?;
             ipc_server::ControlSource::Listener(Arc::new(tokio::sync::Mutex::new(l)))
         }
-        Control::InProcess(rx) => ipc_server::ControlSource::InProcess(Arc::new(tokio::sync::Mutex::new(rx))),
+        Control::InProcess(rx) => {
+            ipc_server::ControlSource::InProcess(Arc::new(tokio::sync::Mutex::new(rx)))
+        }
     };
     files::purge_orphans(&data_dir);
 
@@ -129,15 +134,20 @@ pub async fn run(cfg: Config, control: Control, shutdown: impl Future<Output = (
         Arc::new(Net::tcp(key, bound.port(), advertise))
     };
 
-    let shared: Shared = Arc::new(Mutex::new(Daemon::new(data_dir, transport.clone(), cfg.keep_awake)));
+    let shared: Shared =
+        Arc::new(Mutex::new(Daemon::new(data_dir, transport.clone(), cfg.keep_awake)));
     let web = match cfg.web_dir.clone() {
         Some(dir) => {
-            let tls = if cfg.web_tls { Some(web::Tls::generate(&transport.advertised())?) } else { None };
+            let tls =
+                if cfg.web_tls { Some(web::Tls::generate(&transport.advertised())?) } else { None };
             if let Some(t) = &tls {
                 eprintln!("web client over https; certificate SHA-256 {}", t.fingerprint);
             }
             let mut d = lock(&shared);
-            d.web = Some(state::WebInfo { https: tls.is_some(), cert: tls.as_ref().map(|t| t.fingerprint.clone()) });
+            d.web = Some(state::WebInfo {
+                https: tls.is_some(),
+                cert: tls.as_ref().map(|t| t.fingerprint.clone()),
+            });
             Some(web::WebServe { dir, tls })
         }
         None => None,
@@ -163,7 +173,8 @@ pub async fn run(cfg: Config, control: Control, shutdown: impl Future<Output = (
         let tcp = Arc::new(tcp);
         let preauth = Arc::new(Semaphore::new(MAX_PREAUTH));
         supervise::supervise("peer listener", move || {
-            let (shared, transport, tcp, preauth) = (shared.clone(), transport.clone(), tcp.clone(), preauth.clone());
+            let (shared, transport, tcp, preauth) =
+                (shared.clone(), transport.clone(), tcp.clone(), preauth.clone());
             let web_dir = web_dir.clone();
             async move {
                 loop {

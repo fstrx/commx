@@ -56,12 +56,14 @@ impl Tls {
     #[cfg(feature = "web-tls")]
     pub fn generate(host: &str) -> Result<Self> {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let name = host.rsplit_once(':').map_or(host, |(h, _)| h).trim_matches(['[', ']']).to_string();
+        let name =
+            host.rsplit_once(':').map_or(host, |(h, _)| h).trim_matches(['[', ']']).to_string();
         let mut names = vec!["localhost".to_string(), "127.0.0.1".to_string()];
         if !name.is_empty() && !names.contains(&name) {
             names.push(name);
         }
-        let ck = rcgen::generate_simple_self_signed(names).map_err(|e| anyhow::anyhow!("tls cert: {e}"))?;
+        let ck = rcgen::generate_simple_self_signed(names)
+            .map_err(|e| anyhow::anyhow!("tls cert: {e}"))?;
         let der = ck.cert.der().clone();
         let key = rustls::pki_types::PrivateKeyDer::Pkcs8(ck.signing_key.serialize_der().into());
         let config = rustls::ServerConfig::builder()
@@ -69,9 +71,15 @@ impl Tls {
             .with_single_cert(vec![der.clone()], key)
             .map_err(|e| anyhow::anyhow!("tls config: {e}"))?;
         use sha2::Digest;
-        let fingerprint =
-            sha2::Sha256::digest(der.as_ref()).iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":");
-        Ok(Self { acceptor: tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config)), fingerprint })
+        let fingerprint = sha2::Sha256::digest(der.as_ref())
+            .iter()
+            .map(|b| format!("{b:02X}"))
+            .collect::<Vec<_>>()
+            .join(":");
+        Ok(Self {
+            acceptor: tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config)),
+            fingerprint,
+        })
     }
 
     #[cfg(not(feature = "web-tls"))]
@@ -100,11 +108,17 @@ pub async fn sniff(stream: &TcpStream) -> Sniff {
 
 /// A browser connection (plain or TLS). Returns a byte stream if it became a
 /// WebSocket, to be handed to the normal peer code.
-pub async fn serve(stream: TcpStream, kind: Sniff, web: &WebServe) -> Result<Option<tokio::io::DuplexStream>> {
+pub async fn serve(
+    stream: TcpStream,
+    kind: Sniff,
+    web: &WebServe,
+) -> Result<Option<tokio::io::DuplexStream>> {
     match (kind, &web.tls) {
         #[cfg(feature = "web-tls")]
         (Sniff::Tls, Some(tls)) => {
-            let s = tokio::time::timeout(HTTP_TIMEOUT, tls.acceptor.accept(stream)).await.context("slow tls")??;
+            let s = tokio::time::timeout(HTTP_TIMEOUT, tls.acceptor.accept(stream))
+                .await
+                .context("slow tls")??;
             accept(s, web, true).await
         }
         (Sniff::Http, Some(_)) => {
@@ -118,7 +132,9 @@ pub async fn serve(stream: TcpStream, kind: Sniff, web: &WebServe) -> Result<Opt
 
 /// `--web-tls`: plain http only points at https (the fragment survives).
 async fn redirect_to_https(mut stream: TcpStream) -> Result<()> {
-    let req = tokio::time::timeout(HTTP_TIMEOUT, read_head(&mut stream)).await.context("slow request")??;
+    let req = tokio::time::timeout(HTTP_TIMEOUT, read_head(&mut stream))
+        .await
+        .context("slow request")??;
     let path = req.path.split(['?', '#']).next().unwrap_or("/");
     let path = if FILES.iter().any(|(p, ..)| *p == path) { path } else { "/" };
     match req.host.as_deref().filter(|h| plain_host(h)) {
@@ -161,7 +177,8 @@ async fn read_head<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Request> {
     if method != "GET" {
         bail!("method not allowed");
     }
-    let mut req = Request { path: path.to_string(), host: None, origin: None, ws_key: None, upgrade: false };
+    let mut req =
+        Request { path: path.to_string(), host: None, origin: None, ws_key: None, upgrade: false };
     for l in lines {
         let Some((k, v)) = l.split_once(':') else { continue };
         let v = v.trim();
@@ -178,7 +195,9 @@ async fn read_head<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Request> {
 
 /// Is this a plain `host[:port]` (no spaces, quotes or `;`), safe to put in a header?
 fn plain_host(h: &str) -> bool {
-    !h.is_empty() && h.len() <= 255 && h.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b))
+    !h.is_empty()
+        && h.len() <= 255
+        && h.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b))
 }
 
 /// `connect-src 'self'` should cover our own `ws://`, but Safari (WebKit bug
@@ -232,16 +251,24 @@ fn ws_accept(key: &str) -> String {
 
 /// Handle an HTTP connection. Returns a byte stream if it became a WebSocket
 /// (to be handed to the normal peer code), or None if a file was served.
-async fn accept<S>(mut stream: S, web: &WebServe, https: bool) -> Result<Option<tokio::io::DuplexStream>>
+async fn accept<S>(
+    mut stream: S,
+    web: &WebServe,
+    https: bool,
+) -> Result<Option<tokio::io::DuplexStream>>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let dir = &web.dir;
-    let req = tokio::time::timeout(HTTP_TIMEOUT, read_head(&mut stream)).await.context("slow request")??;
+    let req = tokio::time::timeout(HTTP_TIMEOUT, read_head(&mut stream))
+        .await
+        .context("slow request")??;
     let path = req.path.split(['?', '#']).next().unwrap_or("");
     let host = req.host.as_deref();
     if path == "/ws" {
-        let (true, Some(key), true) = (req.upgrade, req.ws_key.as_deref(), same_origin(&req, https)) else {
+        let (true, Some(key), true) =
+            (req.upgrade, req.ws_key.as_deref(), same_origin(&req, https))
+        else {
             respond(&mut stream, host, "403 Forbidden", "text/plain", b"forbidden").await?;
             return Ok(None);
         };
@@ -255,7 +282,16 @@ where
     match FILES.iter().find(|(p, ..)| *p == path) {
         Some((_, file, ctype)) => match tokio::fs::read(dir.join(file)).await {
             Ok(body) => respond(&mut stream, host, "200 OK", ctype, &body).await?,
-            Err(_) => respond(&mut stream, host, "404 Not Found", "text/plain", b"web client not installed").await?,
+            Err(_) => {
+                respond(
+                    &mut stream,
+                    host,
+                    "404 Not Found",
+                    "text/plain",
+                    b"web client not installed",
+                )
+                .await?
+            }
         },
         None => respond(&mut stream, host, "404 Not Found", "text/plain", b"not found").await?,
     }

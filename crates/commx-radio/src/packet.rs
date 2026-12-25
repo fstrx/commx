@@ -163,7 +163,10 @@ impl HourKeys {
         aad[..TAG_LEN].copy_from_slice(&tag);
         aad[TAG_LEN..].copy_from_slice(&plain_hdr);
         let ct = XChaCha20Poly1305::new(Key::from_slice(self.radio.bytes()))
-            .encrypt(XNonce::from_slice(&self.nonce(hdr.sender, hdr.ctr)), Payload { msg: &padded, aad: &aad })
+            .encrypt(
+                XNonce::from_slice(&self.nonce(hdr.sender, hdr.ctr)),
+                Payload { msg: &padded, aad: &aad },
+            )
             .expect("radio seal");
         let mask = self.mask(&ct);
         let mut pkt = Vec::with_capacity(OVERHEAD + padded.len());
@@ -194,7 +197,10 @@ impl HourKeys {
         aad[..TAG_LEN].copy_from_slice(tag);
         aad[TAG_LEN..].copy_from_slice(&plain_hdr);
         let body = XChaCha20Poly1305::new(Key::from_slice(self.radio.bytes()))
-            .decrypt(XNonce::from_slice(&self.nonce(hdr.sender, hdr.ctr)), Payload { msg: ct, aad: &aad })
+            .decrypt(
+                XNonce::from_slice(&self.nonce(hdr.sender, hdr.ctr)),
+                Payload { msg: ct, aad: &aad },
+            )
             .ok()?;
         Some((hdr, Zeroizing::new(body)))
     }
@@ -225,7 +231,14 @@ impl EpochChain {
     pub fn start(epoch: u32, hour: u32, chain: &[u8; 32]) -> Self {
         let chain = Locked::from_bytes(chain);
         let next = HourKeys::derive(epoch, hour.wrapping_add(1), ratchet(chain.bytes()).bytes());
-        Self { epoch, hour, cur: HourKeys::derive(epoch, hour, chain.bytes()), chain, prev: None, next }
+        Self {
+            epoch,
+            hour,
+            cur: HourKeys::derive(epoch, hour, chain.bytes()),
+            chain,
+            prev: None,
+            next,
+        }
     }
 
     /// Start from a room key at the IP→radio handover. The room key itself
@@ -234,7 +247,11 @@ impl EpochChain {
         let mut m = Zeroizing::new([0u8; 36]);
         m[..32].copy_from_slice(room_key);
         m[32..].copy_from_slice(&hour.to_be_bytes());
-        Self::start(epoch, hour, &Zeroizing::new(blake3::derive_key("commx radio chain v1", &m[..])))
+        Self::start(
+            epoch,
+            hour,
+            &Zeroizing::new(blake3::derive_key("commx radio chain v1", &m[..])),
+        )
     }
 
     /// Hour this chain currently sends in.
@@ -264,7 +281,8 @@ impl EpochChain {
         while self.hour < hour {
             self.chain = ratchet(self.chain.bytes());
             self.hour += 1;
-            let next = HourKeys::derive(self.epoch, self.hour + 1, ratchet(self.chain.bytes()).bytes());
+            let next =
+                HourKeys::derive(self.epoch, self.hour + 1, ratchet(self.chain.bytes()).bytes());
             let cur = std::mem::replace(&mut self.next, next);
             self.prev = Some(std::mem::replace(&mut self.cur, cur));
         }
@@ -277,7 +295,10 @@ impl EpochChain {
 
     /// Keys for a received packet's tag: last, this or next hour.
     pub fn find(&self, tag: &[u8]) -> Option<&HourKeys> {
-        [Some(&self.cur), self.prev.as_ref(), Some(&self.next)].into_iter().flatten().find(|k| k.tag() == tag)
+        [Some(&self.cur), self.prev.as_ref(), Some(&self.next)]
+            .into_iter()
+            .flatten()
+            .find(|k| k.tag() == tag)
     }
 }
 
@@ -311,7 +332,14 @@ mod tests {
     use super::*;
 
     fn hdr() -> Header {
-        Header { kind: Kind::Msg, sender: 3, ctr: 0x01_02_03, epoch: 7, seen_seq: 513, seen_head: [9, 8, 7, 6] }
+        Header {
+            kind: Kind::Msg,
+            sender: 3,
+            ctr: 0x01_02_03,
+            epoch: 7,
+            seen_seq: 513,
+            seen_head: [9, 8, 7, 6],
+        }
     }
 
     #[test]

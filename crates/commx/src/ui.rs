@@ -41,8 +41,10 @@ fn hhmm(ts_min: u64) -> String {
 
 pub fn draw(f: &mut Frame, app: &App) {
     let [main, input, status] =
-        Layout::vertical([Constraint::Min(5), Constraint::Length(3), Constraint::Length(1)]).areas(f.area());
-    let [side, chat] = Layout::horizontal([Constraint::Length(28), Constraint::Min(20)]).areas(main);
+        Layout::vertical([Constraint::Min(5), Constraint::Length(3), Constraint::Length(1)])
+            .areas(f.area());
+    let [side, chat] =
+        Layout::horizontal([Constraint::Length(28), Constraint::Min(20)]).areas(main);
     sidebar(f, app, side);
     if app.sel == 0 {
         home(f, app, chat);
@@ -74,7 +76,8 @@ fn sidebar(f: &mut Frame, app: &App, area: Rect) {
         } else {
             Span::raw("")
         };
-        let host = if r.is_host { Span::styled(" host", Style::default().fg(DIM)) } else { Span::raw("") };
+        let host =
+            if r.is_host { Span::styled(" host", Style::default().fg(DIM)) } else { Span::raw("") };
         items.push(ListItem::new(Line::from(vec![
             Span::raw(format!(" {glyph} ")),
             Span::raw(r.name.clone()),
@@ -83,9 +86,9 @@ fn sidebar(f: &mut Frame, app: &App, area: Rect) {
             unread,
         ])));
     }
-    let list = List::new(items)
-        .block(panel(" commx ", false))
-        .highlight_style(Style::default().bg(Color::Rgb(40, 50, 45)).fg(ACCENT).add_modifier(Modifier::BOLD));
+    let list = List::new(items).block(panel(" commx ", false)).highlight_style(
+        Style::default().bg(Color::Rgb(40, 50, 45)).fg(ACCENT).add_modifier(Modifier::BOLD),
+    );
     let mut state = ListState::default().with_selected(Some(app.sel));
     f.render_stateful_widget(list, area, &mut state);
 }
@@ -124,7 +127,11 @@ fn room(f: &mut Frame, app: &App, area: Rect) {
             t.spans.push(Span::styled("📞 ", Style::default().fg(ACCENT).bold()));
             for (i, p) in c.participants.iter().enumerate() {
                 let me = c.joined && *p == r.alias;
-                let talking = if me { app.mic_open() && app.mic_level > 0.02 } else { app.speaking.contains(p) };
+                let talking = if me {
+                    app.mic_open() && app.mic_level > 0.02
+                } else {
+                    app.speaking.contains(p)
+                };
                 if i > 0 {
                     t.spans.push(Span::raw(", "));
                 }
@@ -133,9 +140,14 @@ fn room(f: &mut Frame, app: &App, area: Rect) {
                 } else {
                     Style::default().fg(ACCENT)
                 };
-                t.spans.push(Span::styled(if talking { format!("● {p}") } else { p.clone() }, style));
+                t.spans
+                    .push(Span::styled(if talking { format!("● {p}") } else { p.clone() }, style));
             }
-            let status = if c.joined { format!(" · in call ({}) ", r.link) } else { " · /call to join ".into() };
+            let status = if c.joined {
+                format!(" · in call ({}) ", r.link)
+            } else {
+                " · /call to join ".into()
+            };
             t.spans.push(Span::styled(status, Style::default().fg(DIM)));
             t
         }
@@ -143,7 +155,8 @@ fn room(f: &mut Frame, app: &App, area: Rect) {
     };
     // Decrypt only what can be on screen; it's dropped (and wiped) after drawing.
     let rows = area.height.saturating_sub(2) as usize;
-    let visible: Vec<ChatLine> = app.lines.get(&r.room_id).map(|l| l.tail(rows, app.scroll)).unwrap_or_default();
+    let visible: Vec<ChatLine> =
+        app.lines.get(&r.room_id).map(|l| l.tail(rows, app.scroll)).unwrap_or_default();
     let lines: Vec<Line> = visible.iter().map(chat_line).collect();
     scrolled(f, lines, panel(title, true), area, 0);
 }
@@ -164,13 +177,26 @@ fn chat_line(l: &ChatLine) -> Line<'static> {
             Span::styled(format!("* {}", l.text), Style::default().fg(Color::Yellow).italic()),
         ]);
     }
-    let name_style =
-        if l.mine { Style::default().fg(ACCENT).bold() } else { Style::default().fg(name_color(&l.from)).bold() };
-    Line::from(vec![ts, Span::styled(format!("{} ", l.from), name_style), Span::raw(l.text.clone())])
+    let name_style = if l.mine {
+        Style::default().fg(ACCENT).bold()
+    } else {
+        Style::default().fg(name_color(&l.from)).bold()
+    };
+    Line::from(vec![
+        ts,
+        Span::styled(format!("{} ", l.from), name_style),
+        Span::raw(l.text.clone()),
+    ])
 }
 
 /// Bottom-anchored text with wrap; `scroll` counts lines up from the bottom.
-fn scrolled(f: &mut Frame, lines: Vec<Line<'static>>, block: Block<'static>, area: Rect, scroll: usize) {
+fn scrolled(
+    f: &mut Frame,
+    lines: Vec<Line<'static>>,
+    block: Block<'static>,
+    area: Rect,
+    scroll: usize,
+) {
     let inner_w = area.width.saturating_sub(2).max(1) as usize;
     let inner_h = area.height.saturating_sub(2) as usize;
     let end = lines.len().saturating_sub(scroll);
@@ -190,13 +216,17 @@ fn scrolled(f: &mut Frame, lines: Vec<Line<'static>>, block: Block<'static>, are
 
 fn input_box(f: &mut Frame, app: &App, area: Rect) {
     let (title, shown) = match &app.secret {
-        Some(Secret::Unlock) => (" passphrase to unlock (hidden) ".to_string(), "•".repeat(app.input.chars().count())),
-        Some(Secret::NewAlias(n)) => {
-            (format!(" passphrase for '{n}' (8+ chars, hidden) "), "•".repeat(app.input.chars().count()))
+        Some(Secret::Unlock) => {
+            (" passphrase to unlock (hidden) ".to_string(), "•".repeat(app.input.chars().count()))
         }
-        Some(Secret::InvitePassword(_)) => {
-            (" password for the reusable invite (8+ chars, hidden) ".to_string(), "•".repeat(app.input.chars().count()))
-        }
+        Some(Secret::NewAlias(n)) => (
+            format!(" passphrase for '{n}' (8+ chars, hidden) "),
+            "•".repeat(app.input.chars().count()),
+        ),
+        Some(Secret::InvitePassword(_)) => (
+            " password for the reusable invite (8+ chars, hidden) ".to_string(),
+            "•".repeat(app.input.chars().count()),
+        ),
         Some(Secret::JoinPassword(_)) => {
             (" invite password (hidden) ".to_string(), "•".repeat(app.input.chars().count()))
         }
@@ -223,7 +253,10 @@ fn status_bar(f: &mut Frame, app: &App, area: Rect) {
             format!(" {} ", s.alias.as_deref().unwrap_or("locked")),
             Style::default().bg(ACCENT).fg(Color::Black).bold(),
         ),
-        Span::styled(format!(" {} ", s.fingerprint.as_deref().unwrap_or("-")), Style::default().fg(DIM)),
+        Span::styled(
+            format!(" {} ", s.fingerprint.as_deref().unwrap_or("-")),
+            Style::default().fg(DIM),
+        ),
         Span::styled(format!("· {} · {} ", s.listen, s.power), Style::default().fg(DIM)),
     ];
     if app.call_room().is_some() || app.echo {
@@ -247,7 +280,10 @@ fn status_bar(f: &mut Frame, app: &App, area: Rect) {
         }
     }
     if let Some(n) = &app.notice {
-        spans.push(Span::styled(format!("· {}", n.text), Style::default().fg(if n.error { DANGER } else { ACCENT })));
+        spans.push(Span::styled(
+            format!("· {}", n.text),
+            Style::default().fg(if n.error { DANGER } else { ACCENT }),
+        ));
     }
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 }

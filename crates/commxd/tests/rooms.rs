@@ -101,7 +101,9 @@ impl Node {
 
     fn join(&mut self, code: &str) {
         self.req(json!({"op": "join", "code": code}));
-        self.expect("join", 10, |v| v["ev"] == "ok" && v["msg"].as_str().unwrap().starts_with("joined"));
+        self.expect("join", 10, |v| {
+            v["ev"] == "ok" && v["msg"].as_str().unwrap().starts_with("joined")
+        });
     }
 
     fn send(&mut self, room: &str, text: &str) {
@@ -116,12 +118,16 @@ impl Node {
 
     fn expect_system(&self, contains: &str) {
         self.expect(&format!("system line '{contains}'"), 10, |v| {
-            v["ev"] == "line" && v["line"]["system"] == true && v["line"]["text"].as_str().unwrap().contains(contains)
+            v["ev"] == "line"
+                && v["line"]["system"] == true
+                && v["line"]["text"].as_str().unwrap().contains(contains)
         });
     }
 
     fn expect_nuked(&self, room: &str, secs: u64) -> String {
-        let v = self.expect(&format!("nuke of {room}"), secs, |v| v["ev"] == "nuked" && v["room_id"] == room);
+        let v = self.expect(&format!("nuke of {room}"), secs, |v| {
+            v["ev"] == "nuked" && v["room_id"] == room
+        });
         v["reason"].as_str().unwrap().to_string()
     }
 
@@ -216,7 +222,9 @@ fn dm_is_two_party_and_nukes_on_either_side() {
 
     // invites are single use
     c.req(json!({"op": "join", "code": code}));
-    c.expect("reused invite rejected", 10, |v| v["ev"] == "error" && v["msg"].as_str().unwrap().contains("denied"));
+    c.expect("reused invite rejected", 10, |v| {
+        v["ev"] == "error" && v["msg"].as_str().unwrap().contains("denied")
+    });
 
     b.send(&room, "psst");
     a.expect_msg("bob", "psst");
@@ -273,7 +281,9 @@ fn duplicate_alias_name_is_refused() {
     b.join(&code);
     let code = a.invite(&room);
     c.req(json!({"op": "join", "code": code}));
-    c.expect("name clash", 10, |v| v["ev"] == "error" && v["msg"].as_str().unwrap().contains("taken"));
+    c.expect("name clash", 10, |v| {
+        v["ev"] == "error" && v["msg"].as_str().unwrap().contains("taken")
+    });
 }
 
 #[test]
@@ -313,7 +323,10 @@ fn tor_room_over_onion_services() {
                 eprintln!("tor ready after {:?}", started.elapsed());
                 break;
             }
-            assert!(started.elapsed() < Duration::from_secs(180), "tor never bootstrapped: {label}");
+            assert!(
+                started.elapsed() < Duration::from_secs(180),
+                "tor never bootstrapped: {label}"
+            );
             std::thread::sleep(Duration::from_secs(1));
         }
     }
@@ -325,11 +338,15 @@ fn tor_room_over_onion_services() {
 
     let started = Instant::now();
     b.req(json!({"op": "join", "code": code}));
-    b.expect("join over tor", 200, |v| v["ev"] == "ok" && v["msg"].as_str().unwrap().starts_with("joined"));
+    b.expect("join over tor", 200, |v| {
+        v["ev"] == "ok" && v["msg"].as_str().unwrap().starts_with("joined")
+    });
     eprintln!("joined over tor after {:?}", started.elapsed());
 
     b.send(&room, "hello through three hops");
-    a.expect("message over tor", 60, |v| v["ev"] == "line" && v["line"]["text"] == "hello through three hops");
+    a.expect("message over tor", 60, |v| {
+        v["ev"] == "line" && v["line"]["text"] == "hello through three hops"
+    });
     a.send(&room, "and back");
     b.expect("reply over tor", 60, |v| v["ev"] == "line" && v["line"]["text"] == "and back");
 
@@ -368,7 +385,8 @@ fn file_shared_through_host_then_nuked_off_disk() {
     b.expect_system("📎 #1 sent");
 
     // At rest: only random-named, padded ciphertext blobs.
-    let blobs: Vec<_> = std::fs::read_dir(c.dir.join("blobs")).unwrap().flatten().map(|e| e.path()).collect();
+    let blobs: Vec<_> =
+        std::fs::read_dir(c.dir.join("blobs")).unwrap().flatten().map(|e| e.path()).collect();
     assert_eq!(blobs.len(), 1);
     let on_disk = std::fs::read(&blobs[0]).unwrap();
     assert!(on_disk.len() > data.len(), "padded");
@@ -377,7 +395,9 @@ fn file_shared_through_host_then_nuked_off_disk() {
     let out = c.dir.join("export");
     std::fs::create_dir_all(&out).unwrap();
     c.req(json!({"op": "save_file", "room_id": room, "no": 1, "dest": out.to_str().unwrap()}));
-    c.expect("save ok", 20, |v| v["ev"] == "ok" && v["msg"].as_str().unwrap().starts_with("saved #1"));
+    c.expect("save ok", 20, |v| {
+        v["ev"] == "ok" && v["msg"].as_str().unwrap().starts_with("saved #1")
+    });
     assert_eq!(std::fs::read(out.join("report.bin")).unwrap(), data);
 
     a.req(json!({"op": "nuke", "room_id": room}));
@@ -417,8 +437,12 @@ fn call_routes_voice_only_to_participants() {
         b.req(json!({"op": "voice_out", "room_id": room, "opus": frame(100 + i)}));
     }
     for i in 0..5u8 {
-        b.expect("voice from alice", 5, |v| v["ev"] == "voice_in" && v["from"] == "alice" && v["opus"] == frame(i));
-        a.expect("voice from bob", 5, |v| v["ev"] == "voice_in" && v["from"] == "bob" && v["opus"] == frame(100 + i));
+        b.expect("voice from alice", 5, |v| {
+            v["ev"] == "voice_in" && v["from"] == "alice" && v["opus"] == frame(i)
+        });
+        a.expect("voice from bob", 5, |v| {
+            v["ev"] == "voice_in" && v["from"] == "bob" && v["opus"] == frame(100 + i)
+        });
     }
     std::thread::sleep(Duration::from_millis(300));
     assert!(c.rx.try_iter().all(|v| v["ev"] != "voice_in"), "non-participant got audio");
@@ -434,7 +458,9 @@ fn wait_link(n: &mut Node, room: &str, want: &str) {
     loop {
         n.req(json!({"op": "status"}));
         let v = n.expect("status", 5, |v| v["ev"] == "status");
-        let link = v["rooms"].as_array().unwrap().iter().find(|r| r["room_id"] == room).unwrap()["link"].clone();
+        let link = v["rooms"].as_array().unwrap().iter().find(|r| r["room_id"] == room).unwrap()
+            ["link"]
+            .clone();
         if link == want {
             return;
         }
@@ -456,7 +482,9 @@ fn voice_both_ways(a: &mut Node, b: &mut Node, room: &str) {
     }
     for i in 0..20u8 {
         b.expect("voice a→b", 5, |v| v["ev"] == "voice_in" && v["opus"] == hex::encode([i; 60]));
-        a.expect("voice b→a", 5, |v| v["ev"] == "voice_in" && v["opus"] == hex::encode([i ^ 0xff; 60]));
+        a.expect("voice b→a", 5, |v| {
+            v["ev"] == "voice_in" && v["opus"] == hex::encode([i ^ 0xff; 60])
+        });
     }
 }
 
@@ -660,11 +688,18 @@ fn malicious_file_name_cannot_escape_the_save_directory() {
     b.req(json!({"op": "debug_send_file_as", "room_id": room, "path": payload.to_str().unwrap(),
                  "name": "../.ssh/authorized_keys"}));
     a.expect_system("ready — /save 1");
-    a.req(json!({"op": "save_file", "room_id": room, "no": 1, "dest": downloads.to_str().unwrap()}));
-    a.expect("saved", 10, |v| v["ev"] == "ok" && v["msg"].as_str().unwrap().starts_with("saved #1"));
+    a.req(
+        json!({"op": "save_file", "room_id": room, "no": 1, "dest": downloads.to_str().unwrap()}),
+    );
+    a.expect("saved", 10, |v| {
+        v["ev"] == "ok" && v["msg"].as_str().unwrap().starts_with("saved #1")
+    });
 
     assert!(!home.join(".ssh/authorized_keys").exists(), "wrote outside Downloads");
-    assert_eq!(std::fs::read(downloads.join("authorized_keys")).unwrap(), b"ssh-ed25519 AAAA attacker");
+    assert_eq!(
+        std::fs::read(downloads.join("authorized_keys")).unwrap(),
+        b"ssh-ed25519 AAAA attacker"
+    );
 }
 
 fn pw_invite(n: &mut Node, room: &str, password: &str) -> String {
@@ -681,7 +716,9 @@ fn join_err(n: &mut Node, code: &str, password: Option<&str>) -> String {
     loop {
         match n.rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(v) if v["ev"] == "error" => return v["msg"].as_str().unwrap().to_string(),
-            Ok(v) if v["ev"] == "ok" && v["msg"].as_str().unwrap().starts_with("joined") => panic!("join should fail"),
+            Ok(v) if v["ev"] == "ok" && v["msg"].as_str().unwrap().starts_with("joined") => {
+                panic!("join should fail")
+            }
             Ok(_) => {}
             Err(_) => panic!("timed out waiting for join error"),
         }
@@ -703,9 +740,13 @@ fn password_invite_is_reusable_and_needs_the_password() {
     a.expect_system("wrong password");
     // Same code, twice more: it's reusable.
     b.req(json!({"op": "join", "code": code, "password": "open sesame 42"}));
-    b.expect("bob joins", 10, |v| v["ev"] == "ok" && v["msg"].as_str().unwrap().starts_with("joined"));
+    b.expect("bob joins", 10, |v| {
+        v["ev"] == "ok" && v["msg"].as_str().unwrap().starts_with("joined")
+    });
     c.req(json!({"op": "join", "code": code, "password": "open sesame 42"}));
-    c.expect("carol joins", 10, |v| v["ev"] == "ok" && v["msg"].as_str().unwrap().starts_with("joined"));
+    c.expect("carol joins", 10, |v| {
+        v["ev"] == "ok" && v["msg"].as_str().unwrap().starts_with("joined")
+    });
     a.send(&room, "welcome both");
     b.expect_msg("alice", "welcome both");
     c.expect_msg("alice", "welcome both");
@@ -726,7 +767,9 @@ fn password_invite_locks_after_repeated_wrong_passwords() {
     let (room, _) = a.room("club", "HostOnly", 15, false);
     let code = pw_invite(&mut a, &room, "open sesame 42");
     for i in 0..5 {
-        assert!(join_err(&mut b, &code, Some(&format!("guess number {i}"))).contains("wrong password"));
+        assert!(
+            join_err(&mut b, &code, Some(&format!("guess number {i}"))).contains("wrong password")
+        );
     }
     a.expect_system("password invite paused");
     // Now even the right password is refused, before any proof is checked.
@@ -734,7 +777,9 @@ fn password_invite_locks_after_repeated_wrong_passwords() {
     // A fresh invite (new token) works again.
     let code2 = pw_invite(&mut a, &room, "new password 99");
     b.req(json!({"op": "join", "code": code2, "password": "new password 99"}));
-    b.expect("bob joins", 10, |v| v["ev"] == "ok" && v["msg"].as_str().unwrap().starts_with("joined"));
+    b.expect("bob joins", 10, |v| {
+        v["ev"] == "ok" && v["msg"].as_str().unwrap().starts_with("joined")
+    });
 }
 
 #[test]
@@ -771,7 +816,8 @@ fn web_tls_port_still_takes_native_peers_and_redirects_http() {
     b.alias("bob");
     a.req(json!({"op": "room_new", "name": "lounge", "kill_mode": "HostOnly", "grace_secs": 15, "dm": false}));
     let inv = a.expect("invite", 5, |v| v["ev"] == "invite_code");
-    let (room, code) = (inv["room_id"].as_str().unwrap().to_string(), inv["code"].as_str().unwrap().to_string());
+    let (room, code) =
+        (inv["room_id"].as_str().unwrap().to_string(), inv["code"].as_str().unwrap().to_string());
     assert!(inv["web_link"].as_str().unwrap().starts_with("https://"), "{inv}");
     assert_eq!(inv["web_cert"].as_str().unwrap().len(), 32 * 3 - 1, "{inv}");
 
@@ -793,12 +839,17 @@ fn web_tls_port_still_takes_native_peers_and_redirects_http() {
 
 /// UDP addresses for a simulated radio channel shared by `n` daemons.
 fn radio_specs(n: usize) -> Vec<String> {
-    let socks: Vec<std::net::UdpSocket> = (0..n).map(|_| std::net::UdpSocket::bind("127.0.0.1:0").unwrap()).collect();
+    let socks: Vec<std::net::UdpSocket> =
+        (0..n).map(|_| std::net::UdpSocket::bind("127.0.0.1:0").unwrap()).collect();
     let addrs: Vec<String> = socks.iter().map(|s| s.local_addr().unwrap().to_string()).collect();
     (0..n)
         .map(|i| {
-            let peers: String =
-                addrs.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, a)| format!(",peer={a}")).collect();
+            let peers: String = addrs
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .map(|(_, a)| format!(",peer={a}"))
+                .collect();
             format!("udp:{}{peers}", addrs[i])
         })
         .collect()
@@ -810,7 +861,9 @@ fn radio_specs(n: usize) -> Vec<String> {
 fn room_moves_to_radio_and_keeps_its_kill_switch() {
     let tmp = |tag: &str| std::env::temp_dir().join(format!("cx-{}-{tag}", std::process::id()));
     let specs = radio_specs(3);
-    let radio = |i: usize| vec!["--radio", specs[i].as_str(), "--radio-grace", "6", "--radio-budget", "100"];
+    let radio = |i: usize| {
+        vec!["--radio", specs[i].as_str(), "--radio-grace", "6", "--radio-budget", "100"]
+    };
     let mut a = Node::spawn_with(tmp("ra-a"), &radio(0));
     let mut b = Node::spawn_with(tmp("ra-b"), &radio(1));
     let mut c = Node::spawn_with(tmp("ra-c"), &radio(2));

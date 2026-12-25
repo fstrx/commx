@@ -44,7 +44,10 @@ pub struct RadioHw {
 pub const MIN_RADIO_GRACE: u64 = 4;
 
 pub fn unix_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// Open the link and start listening. Returns a label for the startup log.
@@ -68,16 +71,26 @@ pub async fn start(shared: Shared, opts: &RadioOpts) -> Result<String> {
         eprintln!("commxd: radio link closed");
     });
     let what = match &spec {
-        LinkSpec::Rnode { path, freq_hz, .. } => format!("RNode {path} at {:.3} MHz", *freq_hz as f64 / 1e6),
+        LinkSpec::Rnode { path, freq_hz, .. } => {
+            format!("RNode {path} at {:.3} MHz", *freq_hz as f64 / 1e6)
+        }
         LinkSpec::Udp { bind, .. } => format!("simulated radio on udp {bind}"),
     };
-    Ok(format!("{what}, SF{} {} kHz, airtime budget {}%", lora.sf, lora.bw_hz / 1000, opts.budget_pct))
+    Ok(format!(
+        "{what}, SF{} {} kHz, airtime budget {}%",
+        lora.sf,
+        lora.bw_hz / 1000,
+        opts.budget_pct
+    ))
 }
 
 impl Daemon {
     /// Host: move a room onto the radio. Members follow on `RadioGo`.
     pub fn radio_handover(&mut self, room_id: &RoomId) -> Result<()> {
-        let hw = self.radio.as_ref().ok_or_else(|| anyhow!("this node has no radio (start commxd with --radio)"))?;
+        let hw = self
+            .radio
+            .as_ref()
+            .ok_or_else(|| anyhow!("this node has no radio (start commxd with --radio)"))?;
         let grace = hw.grace_secs;
         if self.rooms.values().any(|r| r.radio.is_some()) {
             bail!("a room is already on the radio (one at a time)");
@@ -136,24 +149,44 @@ impl Daemon {
         let problem = if head != room.chain.head {
             Some("the host's chain doesn't match ours at the radio handover".to_string())
         } else if self.radio.is_none() {
-            Some("the host moved the room to radio, and this node has no radio (--radio)".to_string())
+            Some(
+                "the host moved the room to radio, and this node has no radio (--radio)"
+                    .to_string(),
+            )
         } else if self.rooms.values().any(|r| r.radio.is_some()) {
-            Some("the host moved the room to radio, but this node's radio is busy with another room".to_string())
+            Some(
+                "the host moved the room to radio, but this node's radio is busy with another room"
+                    .to_string(),
+            )
         } else if ours.abs_diff(hour) > 1 {
             // Radio keys change every hour; more skew than that and we'd
             // never hear each other.
-            Some("the host moved the room to radio, but our clocks differ by over an hour".to_string())
+            Some(
+                "the host moved the room to radio, but our clocks differ by over an hour"
+                    .to_string(),
+            )
         } else {
-            self.enter_radio(room_id, grace.max(MIN_RADIO_GRACE), hour, vec![(0, Locked::from_bytes(pair_key))])
-                .err()
-                .map(|e| format!("couldn't move to radio: {e}"))
+            self.enter_radio(
+                room_id,
+                grace.max(MIN_RADIO_GRACE),
+                hour,
+                vec![(0, Locked::from_bytes(pair_key))],
+            )
+            .err()
+            .map(|e| format!("couldn't move to radio: {e}"))
         };
         if let Some(reason) = problem {
             self.nuke(room_id, &reason, true);
         }
     }
 
-    fn enter_radio(&mut self, room_id: &RoomId, grace: u64, hour: u32, pair_keys: Vec<(u8, Locked<32>)>) -> Result<()> {
+    fn enter_radio(
+        &mut self,
+        room_id: &RoomId,
+        grace: u64,
+        hour: u32,
+        pair_keys: Vec<(u8, Locked<32>)>,
+    ) -> Result<()> {
         let hw = self.radio.as_ref().ok_or_else(|| anyhow!("no radio"))?;
         let (lora, budget) = (hw.lora, hw.budget);
         let ev = self.events.clone();
@@ -162,7 +195,11 @@ impl Daemon {
         let setup = Setup {
             room_id: *room_id,
             me: room.me.clone(),
-            members: room.members.iter().map(|m| Member { name: m.name.clone(), id: m.id }).collect(),
+            members: room
+                .members
+                .iter()
+                .map(|m| Member { name: m.name.clone(), id: m.id })
+                .collect(),
             room_key: Locked::from_bytes(key.as_bytes()),
             epoch: room.epoch,
             start_hour: hour,
@@ -252,13 +289,19 @@ impl Daemon {
         for e in events {
             match e {
                 Event::Msg { from, mine, text } => {
-                    let line =
-                        ChatLine { from, text: clean(&text), ts_min: commx_core::now_minute(), mine, system: false };
+                    let line = ChatLine {
+                        from,
+                        text: clean(&text),
+                        ts_min: commx_core::now_minute(),
+                        mine,
+                        system: false,
+                    };
                     room.push(&ev, line);
                 }
                 Event::Unconfirmed { from, mine } => {
                     let line = if mine {
-                        "⚠ the host hasn't sequenced your message yet; it may not have heard it".to_string()
+                        "⚠ the host hasn't sequenced your message yet; it may not have heard it"
+                            .to_string()
                     } else {
                         format!("⚠ the host hasn't sequenced a message from {from}")
                     };
@@ -269,7 +312,9 @@ impl Daemon {
                     room.system(&ev, format!("{name} dropped ({why})"));
                     ev.send(IpcEvent::Room { room: room.summary() });
                 }
-                Event::Rekeyed { epoch } => room.system(&ev, format!("room key rotated (epoch {epoch})")),
+                Event::Rekeyed { epoch } => {
+                    room.system(&ev, format!("room key rotated (epoch {epoch})"))
+                }
                 Event::Nuked { reason } => dead = Some(reason),
             }
         }
