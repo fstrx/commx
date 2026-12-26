@@ -29,8 +29,12 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev
       - if: runner.os == 'Linux'
         run: cargo fmt --all --check
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked --workspace
+      - run: bash .github/run.sh cargo clippy --locked --workspace --all-targets --keep-going -- -D warnings
+        shell: bash
+      # Also when clippy found something: one run should show all there is.
+      - if: ${{ !cancelled() }}
+        run: bash .github/run.sh cargo test --locked --workspace --no-fail-fast
+        shell: bash
       - name: Windows installer (with Tor, upgrade, uninstall)
         if: runner.os == 'Windows'
         shell: powershell
@@ -95,7 +99,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - run: cargo install cargo-deny --locked
-      - run: cargo deny --locked check advisories sources
+      - run: bash .github/run.sh cargo deny --locked check advisories sources
 
   # Memory errors and data races that ordinary tests can't see.
   sanitize:
@@ -106,18 +110,19 @@ jobs:
       - run: rustup toolchain install nightly --profile minimal --component miri,rust-src
       - run: sudo apt-get update && sudo apt-get install -y libasound2-dev
       # Miri can't run mlock or a real process, so only the code around them.
-      - run: cargo +nightly miri test -p commx-core --lib secmem
+      - run: bash .github/run.sh cargo +nightly miri test -p commx-core --lib secmem
         env:
           MIRIFLAGS: -Zmiri-disable-isolation
       - name: ThreadSanitizer
-        run: cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu -p commx-core -p commx-voice --lib
+        if: ${{ !cancelled() }}
+        run: bash .github/run.sh cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu -p commx-core -p commx-voice --lib
         env:
           RUSTFLAGS: -Zsanitizer=thread
       - run: cargo install cargo-fuzz --locked
       - name: Fuzz each decoder for a minute
         run: |
           for t in $(cargo +nightly fuzz list); do
-            cargo +nightly fuzz run "$t" -- -max_total_time=60
+            bash .github/run.sh cargo +nightly fuzz run "$t" -- -max_total_time=60
           done
 
   android:
