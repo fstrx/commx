@@ -1,7 +1,7 @@
 //! Encrypted, authenticated node-to-node channels.
 //!
-//! Every connection runs a Noise XX handshake with this run's node key, then
-//! carries length-prefixed Noise transport messages. Underneath is either a
+//! Every connection runs a Noise XX handshake with a key made for that
+//! connection alone, then carries length-prefixed Noise transport messages. Underneath is either a
 //! direct TCP stream or a Tor circuit; nothing above [`Net`] knows which.
 
 pub mod tor;
@@ -14,6 +14,7 @@ use commx_core::wire::{
     HANDSHAKE_SECRET_LEN, NOISE_PROLOGUE, REKEY_EVERY,
 };
 use rand::{rngs::OsRng, RngCore};
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -42,23 +43,37 @@ enum Mode {
 /// The daemon's network: dialing peers, accepting them, and giving each room
 /// an address to put in invites.
 pub struct Net {
-    key: NodeKey,
-    /// Loopback/LAN port our TCP listener is bound to.
-    local_port: u16,
     mode: Mode,
 }
 
+/// Where a new room can be reached.
+pub struct Endpoint {
+    /// Goes into invites.
+    pub addr: String,
+    pub onion: Option<Onion>,
+}
+
+/// A room's onion service, and the loopback port only it leads to: what comes
+/// in there can only be for that room, so one room's address can't be used to
+/// find out what else runs here.
+pub struct Onion {
+    pub id: String,
+    /// Clients without this key can't reach the service at all.
+    pub client_key: Option<Locked<32>>,
+    pub listener: TcpListener,
+}
+
 impl Net {
-    pub fn tcp(key: NodeKey, local_port: u16, advertise: String) -> Self {
-        Self { key, local_port, mode: Mode::Tcp { advertise } }
+    pub fn tcp(advertise: String) -> Self {
+        Self { mode: Mode::Tcp { advertise } }
     }
 
-    pub fn tor(key: NodeKey, local_port: u16) -> Self {
+    pub fn tor() -> Self {
         let mode = Mode::Tor {
             tor: std::sync::RwLock::new(None),
             status: std::sync::Mutex::new("tor starting".into()),
         };
-        Self { key, local_port, mode }
+        Self { mode }
     }
 
     pub fn is_tor(&self) -> bool {
@@ -69,21 +84,21 @@ impl Net {
     /// tor dies, the slot is cleared (new rooms/joins report "not ready") and
     /// tor is relaunched with backoff. Rooms hosted on the dead instance lose
     /// their onions and end via the kill switch, as they should.
-    pub fn start_tor(self: &Arc<Self>, bin: String, dir: PathBuf) {
+    pub fn start_tor(self: &Arc<Self>, opts: tor::TorOpts, dir: PathBuf) {
         let net = self.clone();
         crate::supervise::supervise("tor", move || {
-            let (net, bin, dir) = (net.clone(), bin.clone(), dir.clone());
-            async move { net.run_tor(&bin, &dir).await }
+            let (net, opts, dir) = (net.clone(), opts.clone(), dir.clone());
+            async move { net.run_tor(&opts, &dir).await }
         });
     }
 
-    async fn run_tor(&self, bin: &str, dir: &std::path::Path) {
+    async fn run_tor(&self, opts: &tor::TorOpts, dir: &std::path::Path) {
         let Mode::Tor { tor, status } = &self.mode else { return std::future::pending().await };
         let set = |s: String| *status.lock().unwrap_or_else(|e| e.into_inner()) = s;
         let slot = |t: Option<Arc<tor::Tor>>| *tor.write().unwrap_or_else(|e| e.into_inner()) = t;
         slot(None);
         set("tor starting".into());
-        let t = match tor::Tor::launch(bin, dir).await {
+        let t = match tor::Tor::launch(opts, dir).await {
             Ok(t) => Arc::new(t),
             Err(e) => {
                 set(format!("tor failed: {e}"));
@@ -139,13 +154,22 @@ impl Net {
         }
     }
 
-    /// Address for a new room's invites, plus the onion id to release on nuke.
-    pub async fn room_endpoint(&self) -> Result<(String, Option<String>)> {
+    /// Address for a new room. `private`: only people holding the invite can
+    /// connect (Tor only; browsers can't present the key, so not with --web).
+    pub async fn room_endpoint(&self, private: bool) -> Result<Endpoint> {
         match &self.mode {
-            Mode::Tcp { advertise } => Ok((advertise.clone(), None)),
+            Mode::Tcp { advertise } => Ok(Endpoint { addr: advertise.clone(), onion: None }),
             Mode::Tor { .. } => {
-                let id = self.tor_ready()?.add_onion(self.local_port).await?;
-                Ok((format!("{id}.onion:{}", tor::ONION_PORT), Some(id)))
+                let tor = self.tor_ready()?;
+                let listener = TcpListener::bind("127.0.0.1:0").await?;
+                let client_key = private.then(Locked::<32>::random);
+                let public = client_key.as_ref().map(|k| {
+                    *x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(*k.bytes()))
+                        .as_bytes()
+                });
+                let id = tor.add_onion(listener.local_addr()?.port(), public.as_ref()).await?;
+                let addr = format!("{id}.onion:{}", tor::ONION_PORT);
+                Ok(Endpoint { addr, onion: Some(Onion { id, client_key, listener }) })
             }
         }
     }
@@ -160,7 +184,8 @@ impl Net {
         });
     }
 
-    pub async fn dial(&self, addr: &str) -> Result<Conn> {
+    /// `onion_key`: from the invite, for services that need one.
+    pub async fn dial(&self, addr: &str, onion_key: Option<&[u8; 32]>) -> Result<Conn> {
         let (host, port) =
             addr.rsplit_once(':').ok_or_else(|| anyhow!("address needs host:port"))?;
         let port: u16 = port.parse().context("bad port")?;
@@ -175,7 +200,7 @@ impl Net {
                     .context("connect timed out")?
                     .with_context(|| format!("can't reach {addr}"))?;
                 stream.set_nodelay(true)?;
-                tokio::time::timeout(TCP_TIMEOUT, handshake(Box::new(stream), &self.key, true))
+                tokio::time::timeout(TCP_TIMEOUT, handshake(Box::new(stream), true))
                     .await
                     .context("handshake timed out")?
             }
@@ -185,6 +210,9 @@ impl Net {
                     bail!("refusing non-onion address in tor mode");
                 }
                 let tor = self.tor_ready()?;
+                if let Some(k) = onion_key {
+                    tor.add_client_key(host, k).await?;
+                }
                 let deadline = Instant::now() + TOR_DIAL_WINDOW;
                 let stream = loop {
                     match tor.connect(host, port).await {
@@ -193,48 +221,32 @@ impl Net {
                         Err(_) => tokio::time::sleep(Duration::from_secs(5)).await,
                     }
                 };
-                tokio::time::timeout(
-                    TOR_HANDSHAKE_TIMEOUT,
-                    handshake(Box::new(stream), &self.key, true),
-                )
-                .await
-                .context("handshake timed out")?
+                tokio::time::timeout(TOR_HANDSHAKE_TIMEOUT, handshake(Box::new(stream), true))
+                    .await
+                    .context("handshake timed out")?
             }
         }
     }
 
-    pub async fn accept(&self, listener: &TcpListener) -> Result<TcpStream> {
-        let (stream, _) = listener.accept().await?;
+    pub async fn accept(listener: &TcpListener) -> Result<(TcpStream, IpAddr)> {
+        let (stream, from) = listener.accept().await?;
         stream.set_nodelay(true)?;
-        Ok(stream)
+        Ok((stream, from.ip().to_canonical()))
     }
 
     /// Responder side over any byte stream (e.g. a bridged WebSocket).
     pub async fn respond_boxed(&self, stream: Box<dyn Stream>) -> Result<Conn> {
         let limit = if self.is_tor() { TOR_HANDSHAKE_TIMEOUT } else { TCP_TIMEOUT };
-        tokio::time::timeout(limit, handshake(stream, &self.key, false))
+        tokio::time::timeout(limit, handshake(stream, false))
             .await
             .context("handshake timed out")?
     }
 
     pub async fn respond(&self, stream: TcpStream) -> Result<Conn> {
         let limit = if self.is_tor() { TOR_HANDSHAKE_TIMEOUT } else { TCP_TIMEOUT };
-        tokio::time::timeout(limit, handshake(Box::new(stream), &self.key, false))
+        tokio::time::timeout(limit, handshake(Box::new(stream), false))
             .await
             .context("handshake timed out")?
-    }
-}
-
-/// Noise static key for this daemon run. Regenerated at every start and never
-/// written to disk, so it can't link aliases across sessions.
-pub struct NodeKey {
-    private: Zeroizing<Vec<u8>>,
-}
-
-impl NodeKey {
-    pub fn generate() -> Result<Self> {
-        let kp = snow::Builder::new(NOISE_PARAMS.parse()?).generate_keypair()?;
-        Ok(Self { private: Zeroizing::new(kp.private) })
     }
 }
 
@@ -286,10 +298,13 @@ async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, bytes: &[u8]) -> Result<(
     Ok(())
 }
 
-pub async fn handshake(stream: Box<dyn Stream>, key: &NodeKey, initiator: bool) -> Result<Conn> {
-    let builder = snow::Builder::new(NOISE_PARAMS.parse()?)
-        .prologue(NOISE_PROLOGUE)
-        .local_private_key(&key.private);
+pub async fn handshake(stream: Box<dyn Stream>, initiator: bool) -> Result<Conn> {
+    // A new key every time. Nobody relies on it (identities are proven by
+    // signing the handshake hash), and one that stayed the same would let
+    // anyone who meets us twice, under two aliases, tell we're one person.
+    let key = Zeroizing::new(snow::Builder::new(NOISE_PARAMS.parse()?).generate_keypair()?.private);
+    let builder =
+        snow::Builder::new(NOISE_PARAMS.parse()?).prologue(NOISE_PROLOGUE).local_private_key(&key);
     let mut hs = if initiator { builder.build_initiator()? } else { builder.build_responder()? };
     let (mut r, mut w) = tokio::io::split(stream);
     let mut buf = Zeroizing::new(vec![0u8; MAX_NOISE_MSG]);
@@ -362,24 +377,46 @@ pub async fn handshake(stream: Box<dyn Stream>, key: &NodeKey, initiator: bool) 
     })
 }
 
+/// Why a message didn't go out.
+#[derive(Debug)]
+pub enum SendError {
+    /// It doesn't fit a frame. Nothing was sent; the connection is fine.
+    TooLarge,
+    /// The connection is broken.
+    Broken(anyhow::Error),
+}
+
+impl std::fmt::Display for SendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SendError::TooLarge => f.write_str("message too large for one frame"),
+            SendError::Broken(e) => e.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for SendError {}
+
 impl SecureWriter {
-    pub async fn send(&mut self, msg: &WireMsg) -> Result<()> {
+    pub async fn send(&mut self, msg: &WireMsg) -> std::result::Result<(), SendError> {
         let mut plain = Zeroizing::new(wire::encode(msg));
         if plain.len() > MAX_NOISE_MSG - TAG_LEN {
-            bail!("message too large for one frame");
+            return Err(SendError::TooLarge);
         }
         wire::pad(&mut plain, MAX_NOISE_MSG - TAG_LEN);
         let mut out = vec![0u8; plain.len() + TAG_LEN];
         let n = {
             let mut nz = noise(&self.noise);
-            let n = nz.write_message(self.nonce, &plain, &mut out)?;
+            let n = nz
+                .write_message(self.nonce, &plain, &mut out)
+                .map_err(|e| SendError::Broken(e.into()))?;
             self.nonce += 1;
             if self.nonce.is_multiple_of(REKEY_EVERY) {
                 nz.rekey_outgoing();
             }
             n
         };
-        write_frame(&mut self.io, &out[..n]).await
+        write_frame(&mut self.io, &out[..n]).await.map_err(SendError::Broken)
     }
 }
 
@@ -406,9 +443,7 @@ mod tests {
 
     async fn pair() -> (Conn, Conn) {
         let (a, b) = tokio::io::duplex(1 << 20);
-        let (ka, kb) = (NodeKey::generate().unwrap(), NodeKey::generate().unwrap());
-        let (x, y) =
-            tokio::join!(handshake(Box::new(a), &ka, true), handshake(Box::new(b), &kb, false));
+        let (x, y) = tokio::join!(handshake(Box::new(a), true), handshake(Box::new(b), false));
         (x.unwrap(), y.unwrap())
     }
 
@@ -420,6 +455,15 @@ mod tests {
         assert_ne!(&a.secret.bytes()[..], &a.handshake_hash[..32]);
         let (c, _) = pair().await;
         assert_ne!(a.secret.bytes(), c.secret.bytes());
+    }
+
+    #[tokio::test]
+    async fn a_message_too_big_for_a_frame_leaves_the_connection_working() {
+        let (mut a, mut b) = pair().await;
+        let huge = WireMsg::JoinDenied { reason: "x".repeat(MAX_NOISE_MSG) };
+        assert!(matches!(a.writer.send(&huge).await, Err(SendError::TooLarge)));
+        a.writer.send(&WireMsg::Heartbeat).await.unwrap();
+        assert!(matches!(b.reader.recv().await.unwrap(), WireMsg::Heartbeat));
     }
 
     #[tokio::test]
@@ -441,7 +485,7 @@ mod tests {
         // Right prologue, but message 1 carries no ML-KEM key: no downgrade
         // to an X25519-only channel.
         let (a, b) = tokio::io::duplex(1 << 16);
-        let (ka, kb) = (NodeKey::generate().unwrap(), NodeKey::generate().unwrap());
+        let ka = snow::Builder::new(NOISE_PARAMS.parse().unwrap()).generate_keypair().unwrap();
         let classic = async move {
             let mut hs = snow::Builder::new(NOISE_PARAMS.parse().unwrap())
                 .prologue(NOISE_PROLOGUE)
@@ -453,7 +497,7 @@ mod tests {
             let n = hs.write_message(&[], &mut buf).unwrap();
             write_frame(&mut w, &buf[..n]).await.unwrap();
         };
-        let (_, res) = tokio::join!(classic, handshake(Box::new(b), &kb, false));
+        let (_, res) = tokio::join!(classic, handshake(Box::new(b), false));
         let err = res.err().expect("responder must refuse").to_string();
         assert!(err.contains("unexpected handshake payload"), "{err}");
     }
@@ -461,7 +505,7 @@ mod tests {
     #[tokio::test]
     async fn other_protocol_versions_fail_the_handshake() {
         let (a, b) = tokio::io::duplex(1 << 16);
-        let (ka, kb) = (NodeKey::generate().unwrap(), NodeKey::generate().unwrap());
+        let ka = snow::Builder::new(NOISE_PARAMS.parse().unwrap()).generate_keypair().unwrap();
         // An old peer: no prologue, empty payloads.
         let old = async move {
             let mut hs = snow::Builder::new(NOISE_PARAMS.parse().unwrap())
@@ -479,7 +523,7 @@ mod tests {
                 Ok(msg) => hs.read_message(&msg, &mut buf).is_err(),
             }
         };
-        let (old_failed, new) = tokio::join!(old, handshake(Box::new(b), &kb, false));
+        let (old_failed, new) = tokio::join!(old, handshake(Box::new(b), false));
         assert!(old_failed);
         assert!(new.is_err());
     }

@@ -20,9 +20,24 @@ use tokio::sync::Mutex;
 /// Virtual port every room onion listens on.
 pub const ONION_PORT: u16 = 4700;
 
+/// Longest wait for tor to answer one control command.
+const CMD_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How to run tor.
+#[derive(Clone, Debug, Default)]
+pub struct TorOpts {
+    pub bin: String,
+    /// Bridge lines, for networks that block Tor.
+    pub bridges: Vec<String>,
+    /// `ClientTransportPlugin` lines, e.g. `obfs4 exec /usr/bin/obfs4proxy`.
+    pub transports: Vec<String>,
+}
+
 struct Ctl {
     r: BufReader<OwnedReadHalf>,
     w: OwnedWriteHalf,
+    /// A command timed out: a late answer would be taken for the next one's.
+    broken: bool,
 }
 
 pub struct Tor {
@@ -34,6 +49,23 @@ pub struct Tor {
 impl Ctl {
     /// Send one control-port command; return the reply lines (codes stripped).
     async fn cmd(&mut self, line: &str) -> Result<Vec<String>> {
+        if self.broken {
+            bail!("tor stopped answering");
+        }
+        // Also covers the caller being dropped halfway.
+        self.broken = true;
+        let (lines, status) = tokio::time::timeout(CMD_TIMEOUT, self.exchange(line))
+            .await
+            .context("tor doesn't answer")??;
+        self.broken = false;
+        status.map(|()| lines)
+    }
+
+    /// Reply lines, and whether tor accepted the command.
+    async fn exchange(&mut self, line: &str) -> Result<(Vec<String>, Result<()>)> {
+        if line.contains(['\r', '\n']) {
+            bail!("bad tor command");
+        }
         self.w.write_all(format!("{line}\r\n").as_bytes()).await?;
         let mut out = Vec::new();
         loop {
@@ -64,8 +96,9 @@ impl Ctl {
                 }
                 b' ' if code.starts_with('2') => {
                     out.push(rest.to_string());
-                    return Ok(out);
+                    return Ok((out, Ok(())));
                 }
+                b' ' => return Ok((out, Err(anyhow!("tor: {l}")))),
                 _ => bail!("tor: {l}"),
             }
         }
@@ -92,11 +125,22 @@ fn parse_progress(lines: &[String]) -> Option<u8> {
 
 impl Tor {
     /// Start a private tor instance with its state in `dir`.
-    pub async fn launch(bin: &str, dir: &Path) -> Result<Self> {
+    pub async fn launch(opts: &TorOpts, dir: &Path) -> Result<Self> {
+        let bin = &opts.bin;
         let port_file = dir.join("control.port");
         let cookie_file = dir.join("control_auth_cookie");
         let _ = std::fs::remove_file(&port_file);
-        let child = Command::new(bin)
+        let mut cmd = Command::new(bin);
+        if !opts.bridges.is_empty() {
+            cmd.args(["--UseBridges", "1"]);
+        }
+        for b in &opts.bridges {
+            cmd.args(["--Bridge", b]);
+        }
+        for t in &opts.transports {
+            cmd.args(["--ClientTransportPlugin", t]);
+        }
+        let child = cmd
             .arg("--ignore-missing-torrc")
             .arg("-f")
             .arg(dir.join("torrc-none"))
@@ -131,7 +175,7 @@ impl Tor {
         }
         let ctl_addr = ctl_addr.ok_or_else(|| anyhow!("tor didn't open its control port"))?;
         let (r, w) = TcpStream::connect(ctl_addr).await?.into_split();
-        let mut ctl = Ctl { r: BufReader::new(r), w };
+        let mut ctl = Ctl { r: BufReader::new(r), w, broken: false };
 
         let cookie = std::fs::read(&cookie_file).context("read tor auth cookie")?;
         ctl.cmd(&format!("AUTHENTICATE {}", hex::encode(cookie))).await?;
@@ -149,20 +193,32 @@ impl Tor {
 
     /// New onion service forwarding to `127.0.0.1:local_port`. Returns the
     /// service id (address without `.onion`). The private key never leaves tor.
-    pub async fn add_onion(&self, local_port: u16) -> Result<String> {
-        let lines = self
-            .ctl
-            .lock()
-            .await
-            .cmd(&format!(
-                "ADD_ONION NEW:ED25519-V3 Flags=DiscardPK Port={ONION_PORT},127.0.0.1:{local_port}"
-            ))
-            .await?;
+    /// With `client`, only holders of the matching private key can connect.
+    pub async fn add_onion(&self, local_port: u16, client: Option<&[u8; 32]>) -> Result<String> {
+        let mut ctl = self.ctl.lock().await;
+        // Proof-of-work makes flooding the service cost something. Tor older
+        // than 0.4.9 doesn't know the option, and some builds lack it.
+        let lines = match ctl.cmd(&add_onion_cmd(local_port, client, true)).await {
+            Ok(l) => l,
+            Err(_) => ctl.cmd(&add_onion_cmd(local_port, client, false)).await?,
+        };
         lines
             .iter()
             .find_map(|l| l.strip_prefix("ServiceID="))
             .map(str::to_string)
             .ok_or_else(|| anyhow!("tor didn't return a service id"))
+    }
+
+    /// Use this key when connecting to `host` (RAM only, gone with tor).
+    pub async fn add_client_key(&self, host: &str, key: &[u8; 32]) -> Result<()> {
+        let id = host.strip_suffix(".onion").unwrap_or(host);
+        if id.len() != 56 || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            bail!("bad onion address");
+        }
+        let key = zeroize::Zeroizing::new(data_encoding::BASE64.encode(key));
+        let line = zeroize::Zeroizing::new(format!("ONION_CLIENT_AUTH_ADD {id} x25519:{}", *key));
+        self.ctl.lock().await.cmd(&line).await?;
+        Ok(())
     }
 
     pub async fn del_onion(&self, service_id: &str) -> Result<()> {
@@ -177,6 +233,21 @@ impl Tor {
         OsRng.fill_bytes(&mut iso);
         socks5_connect(self.socks, host, port, &hex::encode(iso)).await
     }
+}
+
+fn add_onion_cmd(local_port: u16, client: Option<&[u8; 32]>, pow: bool) -> String {
+    let mut s = format!(
+        "ADD_ONION NEW:ED25519-V3 Flags=DiscardPK{} ",
+        if client.is_some() { ",V3Auth" } else { "" }
+    );
+    if pow {
+        s.push_str("PoWDefensesEnabled=1 ");
+    }
+    s.push_str(&format!("Port={ONION_PORT},127.0.0.1:{local_port}"));
+    if let Some(pk) = client {
+        s.push_str(&format!(" ClientAuthV3={}", data_encoding::BASE32_NOPAD.encode(pk)));
+    }
+    s
 }
 
 fn connect_request(host: &str, port: u16) -> Result<Vec<u8>> {
@@ -266,6 +337,70 @@ mod tests {
             vec!["status/bootstrap-phase=NOTICE BOOTSTRAP PROGRESS=45 TAG=loading_status"
                 .to_string()];
         assert_eq!(parse_progress(&boot), Some(45));
+    }
+
+    #[test]
+    fn onion_commands() {
+        assert_eq!(
+            add_onion_cmd(5000, None, false),
+            "ADD_ONION NEW:ED25519-V3 Flags=DiscardPK Port=4700,127.0.0.1:5000"
+        );
+        let c = add_onion_cmd(5000, Some(&[7; 32]), true);
+        assert!(c.contains("Flags=DiscardPK,V3Auth PoWDefensesEnabled=1 Port="), "{c}");
+        assert_eq!(c.split("ClientAuthV3=").nth(1).unwrap().len(), 52);
+    }
+
+    /// A real tor accepts our commands. `DisableNetwork`: nothing leaves this
+    /// machine. Skipped where tor isn't installed.
+    #[tokio::test]
+    async fn an_offline_tor_understands_us() {
+        let dir = std::env::temp_dir().join(format!("cx-tor-cmd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cookie = dir.join("control_auth_cookie");
+        let port_file = dir.join("control.port");
+        let child = Command::new("tor")
+            .args(["--ignore-missing-torrc", "-f"])
+            .arg(dir.join("none"))
+            .arg("--DataDirectory")
+            .arg(&dir)
+            .args(["--DisableNetwork", "1", "--SocksPort", "0"])
+            .args(["--ControlPort", "127.0.0.1:auto", "--ControlPortWriteToFile"])
+            .arg(&port_file)
+            .args(["--CookieAuthentication", "1", "--CookieAuthFile"])
+            .arg(&cookie)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn();
+        let Ok(child) = child else {
+            eprintln!("no tor here; skipped");
+            return;
+        };
+        let mut addr = None;
+        for _ in 0..100 {
+            addr = std::fs::read_to_string(&port_file).ok().and_then(|s| parse_port_file(&s));
+            if addr.is_some() && cookie.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let (r, w) = TcpStream::connect(addr.expect("control port")).await.unwrap().into_split();
+        let mut ctl = Ctl { r: BufReader::new(r), w, broken: false };
+        let auth = hex::encode(std::fs::read(&cookie).unwrap());
+        ctl.cmd(&format!("AUTHENTICATE {auth}")).await.unwrap();
+        let t = Tor { ctl: Mutex::new(ctl), socks: "127.0.0.1:1".parse().unwrap(), _child: child };
+        let secret = x25519_dalek::StaticSecret::from([9; 32]);
+        let public = *x25519_dalek::PublicKey::from(&secret).as_bytes();
+        let id = t.add_onion(1, Some(&public)).await.unwrap();
+        t.add_client_key(&format!("{id}.onion"), secret.as_bytes()).await.unwrap();
+        let open = t.add_onion(1, None).await.unwrap();
+        assert_ne!(id, open);
+        assert!(t.ctl.lock().await.cmd("NONSENSE").await.is_err());
+        t.del_onion(&id).await.expect("an error reply doesn't break the connection");
+        assert!(t.del_onion(&id).await.is_err());
+        drop(t);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
