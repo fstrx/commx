@@ -51,7 +51,7 @@ const ECHO_NAME: &str = "you (echo)";
 const CLIPBOARD: Duration = Duration::from_secs(60);
 
 #[derive(Parser)]
-#[command(name = "commx", about = "private P2P chat — terminal client")]
+#[command(name = "commx", version, about = "private P2P chat — terminal client")]
 struct Args {
     /// commxd control endpoint: socket path, or pipe name on Windows [default: per data dir]
     #[arg(long)]

@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -9,6 +9,7 @@ use crate::RoomId;
 const PREFIX: &str = "cx1:";
 /// Reusable for the room's lifetime, but only together with a password.
 const PREFIX_PW: &str = "cx2:";
+const UNREADABLE: &str = "can't read this invite: part of it is missing, or it was made by a different commx version (everyone in a room needs the same one)";
 
 /// Shared out-of-band (Signal, in person, paper).
 ///
@@ -39,6 +40,8 @@ impl Invite {
         format!("{prefix}{}", data_encoding::BASE32_NOPAD.encode(&bytes).to_lowercase())
     }
 
+    /// Invites carry no version: one from a commx with another format just
+    /// doesn't parse, so the error has to name both causes.
     pub fn decode(s: &str) -> Result<Self> {
         let s = s.trim();
         let (body, password) = match (s.strip_prefix(PREFIX), s.strip_prefix(PREFIX_PW)) {
@@ -48,8 +51,8 @@ impl Invite {
         };
         let bytes = data_encoding::BASE32_NOPAD
             .decode(body.to_uppercase().as_bytes())
-            .context("invite is corrupted")?;
-        let mut inv: Invite = postcard::from_bytes(&bytes).context("invite is corrupted")?;
+            .map_err(|_| anyhow!(UNREADABLE))?;
+        let mut inv: Invite = postcard::from_bytes(&bytes).map_err(|_| anyhow!(UNREADABLE))?;
         inv.password = password;
         Ok(inv)
     }
@@ -115,6 +118,15 @@ mod tests {
         assert_eq!(Invite::decode(&code.to_uppercase().replace("CX1:", "cx1:")).unwrap(), inv);
         assert!(Invite::decode("cx1:zzzz").is_err());
         assert!(Invite::decode("nope").is_err());
+    }
+
+    #[test]
+    fn an_invite_from_0_7_names_the_version() {
+        // 0.7's invites end before `onion_key`, one byte here.
+        let bytes = postcard::to_allocvec(&invite(false)).unwrap();
+        let old = data_encoding::BASE32_NOPAD.encode(&bytes[..bytes.len() - 1]);
+        let err = Invite::decode(&format!("cx1:{old}")).unwrap_err();
+        assert!(format!("{err:#}").contains("different commx version"));
     }
 
     #[test]

@@ -12,7 +12,7 @@ use commx_core::local_ipc;
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "commxd", about = "commx node daemon")]
+#[command(name = "commxd", version, about = "commx node daemon")]
 struct Args {
     /// Where encrypted alias files live (nothing else is ever written).
     #[arg(long)]
