@@ -24,6 +24,9 @@ pub struct Invite {
     pub host: PublicIdentity,
     pub room_id: RoomId,
     pub token: [u8; 16],
+    /// Tor: private key a client needs to even find the room's onion service.
+    /// Everyone invited to the room shares it; it opens nothing else.
+    pub onion_key: Option<[u8; 32]>,
     /// Encoded in the prefix, not the body, so `cx1:` codes keep their format.
     #[serde(skip)]
     pub password: bool,
@@ -98,6 +101,7 @@ mod tests {
             host: Identity::generate("h").public(),
             room_id: [1; 16],
             token: [2; 16],
+            onion_key: password.then_some([3; 32]),
             password,
         }
     }
@@ -117,6 +121,7 @@ mod tests {
     fn password_invites_roundtrip_and_differ_only_in_prefix() {
         let a = invite(false);
         let b = Invite { password: true, ..a.clone() };
+        assert_eq!(Invite::decode(&invite(true).encode()).unwrap().onion_key, Some([3; 32]));
         let (ca, cb) = (a.encode(), b.encode());
         assert!(cb.starts_with("cx2:"));
         assert_eq!(ca[4..], cb[4..]);

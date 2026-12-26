@@ -13,9 +13,30 @@ use crate::identity::verify;
 use crate::room::{MemberInfo, RoomConfig};
 use crate::RoomId;
 
+/// What an end of a connection speaks, exchanged while joining. A changed
+/// handshake or chain format still needs a new `NOISE_PROLOGUE`; additions
+/// that older peers can do without get a feature bit instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Caps {
+    pub proto: u16,
+    pub features: u64,
+}
+
+pub const PROTO: u16 = 4;
+
+impl Caps {
+    pub const OURS: Caps = Caps { proto: PROTO, features: 0 };
+
+    /// Features both ends have.
+    pub fn common(self, other: Caps) -> u64 {
+        self.features & other.features
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum WireMsg {
     JoinReq {
+        caps: Caps,
         room_id: RoomId,
         token: [u8; 16],
         member: MemberInfo,
@@ -23,6 +44,7 @@ pub enum WireMsg {
         sig: Vec<u8>,
     },
     JoinOk {
+        caps: Caps,
         cfg: RoomConfig,
         host: MemberInfo,
         host_sig: Vec<u8>,
@@ -88,6 +110,7 @@ pub enum WireMsg {
     },
     /// Member → host, after checking `HostProof`.
     JoinReqPw {
+        caps: Caps,
         room_id: RoomId,
         token: [u8; 16],
         member: MemberInfo,
@@ -108,11 +131,60 @@ pub enum WireMsg {
         pair_key: [u8; 32],
         sig: Vec<u8>,
     },
+    /// Host → member: your submission with this signature won't be sequenced,
+    /// and why. (A host that lies by staying silent is still caught, see
+    /// `pending`.)
+    Refused {
+        author_sig: Vec<u8>,
+        reason: String,
+    },
+    /// Host → member: you've been removed from the room.
+    Removed {
+        room_id: RoomId,
+        reason: String,
+    },
+    /// Host → someone who just joined (or came back): a call is running, and
+    /// this is how to join it. `ct` is its `CallMeta`, sealed under the
+    /// current room key with the host as author.
+    CallInfo {
+        call_id: [u8; 16],
+        epoch: u32,
+        nonce: [u8; 24],
+        ct: Vec<u8>,
+        participants: Vec<[u8; 32]>,
+    },
+    /// Host → joiner: the invite is fine, a person has to let you in.
+    JoinWait,
+    /// Member → host, first message on a new connection: my old one broke and
+    /// the room allows coming back. `sig` signs `resume_bytes`.
+    Resume {
+        room_id: RoomId,
+        member: [u8; 32],
+        next_seq: u64,
+        sig: Vec<u8>,
+    },
+    /// Host → member: welcome back; the blocks you missed follow. `host_sig`
+    /// signs `channel_binding(hash, "host")`.
+    ResumeOk {
+        host_sig: Vec<u8>,
+    },
+}
+
+/// What a returning member signs: this channel, this room, this position.
+pub fn resume_bytes(handshake_hash: &[u8], room_id: &RoomId, next_seq: u64) -> Vec<u8> {
+    let mut v = channel_binding(handshake_hash, "resume");
+    v.extend_from_slice(room_id);
+    v.extend_from_slice(&next_seq.to_be_bytes());
+    v
 }
 
 /// Noise prologue. Peers speaking a different channel version fail the
 /// handshake outright instead of breaking later. v3: hybrid X25519 + ML-KEM-768.
-pub const NOISE_PROLOGUE: &[u8] = b"commx-noise-v3";
+/// v4: payloads sign the room settings and what their author had seen.
+pub const NOISE_PROLOGUE: &[u8] = b"commx-noise-v4";
+
+/// Largest encoded message one frame can carry (Noise limit minus the tag).
+pub const MAX_PLAIN: usize = 65_535 - 16;
 
 /// Each direction re-keys its Noise cipher (Noise §11.3) after this many
 /// frames, so a key taken from a running node opens at most the last few

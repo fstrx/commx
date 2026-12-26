@@ -78,6 +78,10 @@ pub fn open_frame(
 
 /// Sliding-window replay filter (like IPsec/DTLS): accepts each sequence
 /// number once, tolerates reordering within the last 64.
+///
+/// `check` before decrypting (a cheap way to drop repeats), `commit` only
+/// after the frame authenticated: otherwise a forged frame with a huge number
+/// moves the window and every real frame after it looks old.
 #[derive(Default)]
 pub struct ReplayWindow {
     top: u64,
@@ -86,7 +90,17 @@ pub struct ReplayWindow {
 }
 
 impl ReplayWindow {
-    pub fn accept(&mut self, seq: u64) -> bool {
+    /// Could `seq` still be new?
+    pub fn check(&self, seq: u64) -> bool {
+        if !self.seen_any || seq > self.top {
+            return true;
+        }
+        let back = self.top - seq;
+        back < 64 && self.bits & (1 << back) == 0
+    }
+
+    /// Record `seq` as used. Returns false if it already was.
+    pub fn commit(&mut self, seq: u64) -> bool {
         if !self.seen_any {
             self.seen_any = true;
             self.top = seq;
@@ -132,13 +146,17 @@ mod tests {
     #[test]
     fn replay_window() {
         let mut w = ReplayWindow::default();
-        assert!(w.accept(10));
-        assert!(!w.accept(10));
-        assert!(w.accept(12));
-        assert!(w.accept(11), "late but in window");
-        assert!(!w.accept(11));
-        assert!(w.accept(200));
-        assert!(!w.accept(100), "too old");
-        assert!(w.accept(199));
+        assert!(w.commit(10));
+        assert!(!w.commit(10));
+        assert!(w.commit(12));
+        assert!(w.commit(11), "late but in window");
+        assert!(!w.commit(11));
+        assert!(w.commit(200));
+        assert!(!w.commit(100), "too old");
+        assert!(w.commit(199));
+        // Looking doesn't move the window.
+        assert!(w.check(u64::MAX) && w.check(201));
+        assert!(!w.check(199) && !w.check(100));
+        assert!(w.commit(201));
     }
 }
