@@ -1,15 +1,39 @@
-# Install: cp dist/commxd.service ~/.config/systemd/user/ && systemctl --user enable --now commxd
+# Install:
+#   mkdir -p ~/.config/systemd/user ~/.local/share/commx
+#   cp dist/commxd.service ~/.config/systemd/user/
+#   systemctl --user enable --now commxd
+# Warnings (never content) are in: journalctl --user -u commxd
 [Unit]
 Description=commx node daemon
 After=network-online.target
 
 [Service]
-ExecStart=%h/.cargo/bin/commxd --listen 0.0.0.0:4700
+ExecStart=%h/.cargo/bin/commxd --listen [::]:4700
 Restart=on-failure
 StandardOutput=null
-StandardError=null
+StandardError=journal
+# Room for keys on locked pages.
+LimitMEMLOCK=64M
+LimitCORE=0
+
+# A break-in through commxd should find as little as possible to work with.
 NoNewPrivileges=yes
 PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+# /save writes to Downloads. Add other folders you save to.
+ReadWritePaths=%h/.local/share/commx -%h/Downloads
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
 
 [Install]
 WantedBy=default.target

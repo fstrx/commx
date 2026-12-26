@@ -1,0 +1,7 @@
+# cargo deny check advisories sources
+[advisories]
+yanked = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

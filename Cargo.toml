@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+exclude = ["fuzz"]
 members = ["crates/commx-core", "crates/commx-voice", "crates/commx-radio", "crates/commxd", "crates/commx", "crates/commx-android", "crates/commx-web"]
 
 [workspace.package]
@@ -39,6 +40,8 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_
 # panics so one bad peer/room/request can never take the daemon down.
 panic = "unwind"
 strip = true
+# A number that wraps is a bug; better a contained panic than a wrong answer.
+overflow-checks = true
 lto = true
 
 # Crypto (argon2, chacha, dalek) is painfully slow unoptimized; keep deps fast in dev/test.
