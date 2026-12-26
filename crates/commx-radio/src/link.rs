@@ -11,11 +11,91 @@ use tokio::sync::mpsc;
 
 use crate::airtime::LoRa;
 use crate::packet::MTU;
+use crate::rnode;
+
+/// Usual limits for unlicensed LoRa in one part of the world. A starting point:
+/// rules differ by country and change, and whoever transmits answers for it.
+#[derive(Debug, PartialEq)]
+pub struct Region {
+    pub name: &'static str,
+    /// Band the whole signal has to stay in.
+    pub lo_hz: u32,
+    pub hi_hz: u32,
+    pub freq_hz: u32,
+    pub bw_hz: u32,
+    pub max_txp_dbm: u8,
+    /// Most of the time this node may transmit, in percent.
+    pub duty_pct: f64,
+}
+
+pub const REGIONS: &[Region] = &[
+    // The 869.4-869.65 MHz sub-band: 10% duty cycle, 500 mW.
+    Region {
+        name: "eu868",
+        lo_hz: 869_400_000,
+        hi_hz: 869_650_000,
+        freq_hz: 869_525_000,
+        bw_hz: 125_000,
+        max_txp_dbm: 22,
+        duty_pct: 10.0,
+    },
+    // On one frequency, without hopping, these want at least 500 kHz.
+    Region {
+        name: "us915",
+        lo_hz: 902_000_000,
+        hi_hz: 928_000_000,
+        freq_hz: 914_000_000,
+        bw_hz: 500_000,
+        max_txp_dbm: 22,
+        duty_pct: 10.0,
+    },
+    Region {
+        name: "au915",
+        lo_hz: 915_000_000,
+        hi_hz: 928_000_000,
+        freq_hz: 921_000_000,
+        bw_hz: 500_000,
+        max_txp_dbm: 22,
+        duty_pct: 10.0,
+    },
+    Region {
+        name: "in865",
+        lo_hz: 865_000_000,
+        hi_hz: 867_000_000,
+        freq_hz: 866_000_000,
+        bw_hz: 125_000,
+        max_txp_dbm: 22,
+        duty_pct: 10.0,
+    },
+];
+
+impl Region {
+    fn check(&self, freq_hz: u32, lora: &LoRa, txp_dbm: u8) -> Result<()> {
+        let half = lora.bw_hz / 2;
+        if freq_hz.saturating_sub(half) < self.lo_hz || freq_hz.saturating_add(half) > self.hi_hz {
+            bail!(
+                "{freq_hz} Hz with {} Hz bandwidth leaves the {} band ({}-{} Hz)",
+                lora.bw_hz,
+                self.name,
+                self.lo_hz,
+                self.hi_hz
+            );
+        }
+        if lora.bw_hz < self.bw_hz && self.bw_hz == 500_000 {
+            bail!("{} needs bw=500000 on a fixed frequency", self.name);
+        }
+        if txp_dbm > self.max_txp_dbm {
+            bail!("txp={txp_dbm} is over the {} dBm limit for {}", self.max_txp_dbm, self.name);
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum LinkSpec {
-    /// `rnode:/dev/ttyACM0,freq=869525000[,sf=9][,bw=125000][,cr=5][,txp=14]`
-    Rnode { path: String, freq_hz: u32, lora: LoRa, txp_dbm: u8 },
+    /// `rnode:/dev/ttyACM0,region=eu868` or `rnode:COM3,freq=869525000`, then any of
+    /// `[,sf=9][,bw=125000][,cr=5][,txp=14]`
+    Rnode { path: String, freq_hz: u32, lora: LoRa, txp_dbm: u8, region: Option<&'static Region> },
     /// `udp:127.0.0.1:4801,peer=127.0.0.1:4802[,peer=...][,loss=0.2][,sf=9][,bw=125000]`
     Udp { bind: SocketAddr, peers: Vec<SocketAddr>, loss: f64, lora: LoRa },
 }
@@ -30,12 +110,24 @@ impl LinkSpec {
             .next()
             .filter(|t| !t.is_empty())
             .ok_or_else(|| anyhow!("radio link needs a device or address"))?;
+        let parts: Vec<&str> = parts.collect();
+        let mut region = None;
+        if let Some(name) = parts.iter().find_map(|p| p.strip_prefix("region=")) {
+            region = Some(REGIONS.iter().find(|r| r.name == name).ok_or_else(|| {
+                let known: Vec<&str> = REGIONS.iter().map(|r| r.name).collect();
+                anyhow!("unknown region '{name}' (known: {})", known.join(", "))
+            })?);
+        }
         let mut lora = LoRa::default();
+        if let Some(r) = region {
+            lora.bw_hz = r.bw_hz;
+        }
         let (mut freq, mut txp, mut loss, mut peers) = (None, 14u8, 0.0f64, Vec::new());
         for kv in parts {
             let (k, v) = kv.split_once('=').ok_or_else(|| anyhow!("bad radio option '{kv}'"))?;
             let bad = || anyhow!("bad value for radio option '{k}'");
             match k {
+                "region" => {}
                 "freq" => freq = Some(v.parse::<u32>().map_err(|_| bad())?),
                 "sf" => lora.sf = v.parse().map_err(|_| bad())?,
                 "bw" => lora.bw_hz = v.parse().map_err(|_| bad())?,
@@ -50,14 +142,16 @@ impl LinkSpec {
             bail!("LoRa settings out of range (sf 7-12, cr 5-8, bw 7800-500000)");
         }
         match scheme {
-            "rnode" => Ok(LinkSpec::Rnode {
-                path: target.to_string(),
+            "rnode" => {
                 // No default: the legal frequency depends on where you are.
-                freq_hz: freq
-                    .ok_or_else(|| anyhow!("rnode: needs freq=<Hz> (e.g. 869525000 in the EU)"))?,
-                lora,
-                txp_dbm: txp,
-            }),
+                let freq_hz = freq.or(region.map(|r| r.freq_hz)).ok_or_else(|| {
+                    anyhow!("rnode: needs region=<name> (such as eu868) or freq=<Hz>")
+                })?;
+                if let Some(r) = region {
+                    r.check(freq_hz, &lora, txp)?;
+                }
+                Ok(LinkSpec::Rnode { path: target.into(), freq_hz, lora, txp_dbm: txp, region })
+            }
             "udp" => {
                 if !(0.0..1.0).contains(&loss) {
                     bail!("loss must be in [0, 1)");
@@ -73,6 +167,14 @@ impl LinkSpec {
         }
     }
 
+    /// Airtime share to use when nobody says otherwise, in percent.
+    pub fn default_budget_pct(&self) -> f64 {
+        match self {
+            LinkSpec::Rnode { region: Some(r), .. } => r.duty_pct,
+            _ => 1.0,
+        }
+    }
+
     pub fn lora(&self) -> LoRa {
         match self {
             LinkSpec::Rnode { lora, .. } | LinkSpec::Udp { lora, .. } => *lora,
@@ -84,24 +186,28 @@ impl LinkSpec {
 pub struct Link {
     pub tx: mpsc::Sender<Vec<u8>>,
     pub rx: mpsc::Receiver<Vec<u8>>,
+    /// News about the device itself, for people.
+    pub notices: mpsc::Receiver<String>,
 }
 
 pub async fn open(spec: &LinkSpec) -> Result<Link> {
     match spec {
         LinkSpec::Udp { bind, peers, loss, .. } => open_udp(*bind, peers.clone(), *loss).await,
-        #[cfg(unix)]
-        LinkSpec::Rnode { path, freq_hz, lora, txp_dbm } => serial::open_rnode(
-            path,
-            crate::kiss::RnodeConfig {
+        LinkSpec::Rnode { path, freq_hz, lora, txp_dbm, .. } => {
+            let cfg = crate::kiss::RnodeConfig {
                 freq_hz: *freq_hz,
                 bw_hz: lora.bw_hz,
                 sf: lora.sf,
                 cr: lora.cr,
                 txp_dbm: *txp_dbm,
-            },
-        ),
-        #[cfg(not(unix))]
-        LinkSpec::Rnode { .. } => bail!("RNode links are only supported on Unix for now"),
+            };
+            let (path, lora) = (path.clone(), *lora);
+            // Checking the device takes up to a few seconds of waiting.
+            tokio::task::spawn_blocking(move || {
+                rnode::start(Box::new(move || rnode::open_port(&path)), cfg, lora)
+            })
+            .await?
+        }
     }
 }
 
@@ -134,77 +240,7 @@ async fn open_udp(bind: SocketAddr, peers: Vec<SocketAddr>, loss: f64) -> Result
             }
         }
     });
-    Ok(Link { tx, rx })
-}
-
-#[cfg(unix)]
-mod serial {
-    use super::*;
-    use crate::kiss::{frame, rnode_setup, Deframer, RnodeConfig, CMD_DATA};
-    use std::fs::File;
-    use std::io::{Read, Write};
-    use std::os::fd::FromRawFd;
-
-    /// Open a serial port raw at 115200 8N1.
-    fn open_raw(path: &str) -> Result<File> {
-        let c = std::ffi::CString::new(path).context("serial path")?;
-        // SAFETY: plain libc calls on a descriptor we own; the termios struct
-        // is fully initialised by tcgetattr before use.
-        unsafe {
-            let fd = libc::open(c.as_ptr(), libc::O_RDWR | libc::O_NOCTTY);
-            if fd < 0 {
-                return Err(std::io::Error::last_os_error())
-                    .with_context(|| format!("open {path}"));
-            }
-            let file = File::from_raw_fd(fd);
-            let mut t: libc::termios = std::mem::zeroed();
-            if libc::tcgetattr(fd, &mut t) != 0 {
-                return Err(std::io::Error::last_os_error()).context("tcgetattr");
-            }
-            libc::cfmakeraw(&mut t);
-            libc::cfsetispeed(&mut t, libc::B115200);
-            libc::cfsetospeed(&mut t, libc::B115200);
-            t.c_cflag |= libc::CLOCAL | libc::CREAD;
-            t.c_cc[libc::VMIN] = 1;
-            t.c_cc[libc::VTIME] = 0;
-            if libc::tcsetattr(fd, libc::TCSANOW, &t) != 0 {
-                return Err(std::io::Error::last_os_error()).context("tcsetattr");
-            }
-            Ok(file)
-        }
-    }
-
-    pub fn open_rnode(path: &str, cfg: RnodeConfig) -> Result<Link> {
-        let mut w = open_raw(path)?;
-        let mut r = w.try_clone()?;
-        w.write_all(&rnode_setup(&cfg)).context("configure RNode")?;
-        let (tx, mut out_rx) = mpsc::channel::<Vec<u8>>(64);
-        let (in_tx, rx) = mpsc::channel::<Vec<u8>>(256);
-        std::thread::spawn(move || {
-            let mut d = Deframer::default();
-            let mut buf = [0u8; 512];
-            while let Ok(n) = r.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-                for &b in &buf[..n] {
-                    if let Some((CMD_DATA, data)) = d.push(b) {
-                        if data.len() <= MTU && in_tx.blocking_send(data).is_err() {
-                            return;
-                        }
-                    }
-                }
-            }
-        });
-        std::thread::spawn(move || {
-            while let Some(pkt) = out_rx.blocking_recv() {
-                if w.write_all(&frame(CMD_DATA, &pkt)).is_err() {
-                    break;
-                }
-            }
-        });
-        Ok(Link { tx, rx })
-    }
+    Ok(Link { tx, rx, notices: mpsc::channel(1).1 })
 }
 
 #[cfg(test)]
@@ -220,10 +256,25 @@ mod tests {
                 path: "/dev/ttyACM0".into(),
                 freq_hz: 869_525_000,
                 lora: LoRa { sf: 7, ..LoRa::default() },
-                txp_dbm: 14
+                txp_dbm: 14,
+                region: None,
             }
         );
         assert!(LinkSpec::parse("rnode:/dev/ttyACM0").is_err(), "frequency is required");
+        for r in REGIONS {
+            let s = LinkSpec::parse(&format!("rnode:COM3,region={}", r.name)).unwrap();
+            assert_eq!(s.default_budget_pct(), r.duty_pct);
+        }
+        for bad in [
+            "region=mars",
+            "region=eu868,freq=915000000",
+            "region=eu868,bw=500000",
+            "region=eu868,txp=30",
+            "region=us915,bw=125000",
+            "freq=869400000,region=eu868",
+        ] {
+            assert!(LinkSpec::parse(&format!("rnode:x,{bad}")).is_err(), "{bad}");
+        }
         let u =
             LinkSpec::parse("udp:127.0.0.1:4801,peer=127.0.0.1:4802,peer=127.0.0.1:4803,loss=0.25")
                 .unwrap();
