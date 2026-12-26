@@ -30,13 +30,20 @@ use crate::crypto::{aead_decrypt, aead_encrypt};
 /// # Safety
 /// `ptr..ptr+len` must be valid for writes.
 unsafe fn wipe(ptr: *mut u8, len: usize) {
-    let words = len / std::mem::size_of::<usize>();
-    let wp = ptr as *mut usize;
-    for i in 0..words {
-        std::ptr::write_volatile(wp.add(i), 0);
-    }
-    for i in words * std::mem::size_of::<usize>()..len {
+    const WORD: usize = std::mem::size_of::<usize>();
+    let mut i = 0;
+    // A block of bytes can start anywhere, but a word must be aligned.
+    while i < len && !(ptr as usize + i).is_multiple_of(WORD) {
         std::ptr::write_volatile(ptr.add(i), 0);
+        i += 1;
+    }
+    while len - i >= WORD {
+        std::ptr::write_volatile(ptr.add(i) as *mut usize, 0);
+        i += WORD;
+    }
+    while i < len {
+        std::ptr::write_volatile(ptr.add(i), 0);
+        i += 1;
     }
     compiler_fence(Ordering::SeqCst);
 }
@@ -441,9 +448,17 @@ mod tests {
 
     #[test]
     fn wipe_zeroes() {
-        let mut v = vec![0xAAu8; 37];
-        unsafe { wipe(v.as_mut_ptr(), v.len()) };
-        assert!(v.iter().all(|b| *b == 0));
+        // Every alignment and length, and nothing outside the range.
+        for start in 0..16 {
+            for len in 0..=40 {
+                let mut v = [0xAAu8; 64];
+                unsafe { wipe(v.as_mut_ptr().add(start), len) };
+                for (i, b) in v.iter().enumerate() {
+                    let inside = (start..start + len).contains(&i);
+                    assert_eq!(*b == 0, inside, "start {start}, len {len}, byte {i}");
+                }
+            }
+        }
     }
 
     #[tokio::test]
