@@ -307,6 +307,7 @@ fn voice_thread(
 
 // ---------------------------------------------------------------- JNI ----
 
+#[cfg(unix)] // passes file descriptors
 mod jni_api {
     use super::*;
     use jni::objects::{JClass, JObject, JString};
