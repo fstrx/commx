@@ -1,7 +1,7 @@
 # commx protocol
 
-**Status:** draft 1, describing protocol version 4 (commx v0.7.0 plus
-unreleased changes) as built. Not frozen. Version 4 does not talk to
+**Status:** draft 1, describing protocol version 4 (commx v0.8.0) as
+built. Not frozen. Version 4 does not talk to
 version 3: every node in a room must be updated together.
 
 This document specifies the network protocol commx nodes speak to each other:

@@ -80,9 +80,9 @@ Also new in this round: every frame is padded to a few fixed sizes (README → N
 - **Not covered:** authentication. Ed25519 still signs everything, so a quantum computer that exists *during* a room could impersonate someone. One built later gains nothing from old signatures. ML-DSA signatures are the planned next step.
 - **Implementation:** ML-KEM-768 from Cryspen's `libcrux-ml-kem`, which is formally verified for correctness and panic freedom. The browser member runs the same handshake in WebAssembly. A peer that skips the ML-KEM payloads is refused, so there's no downgrade to X25519 only.
 
-## Protocol v4 (unreleased)
+## Protocol v4 (v0.8.0)
 
-**Breaking change: every node in a room must be updated together.** Older nodes fail the handshake.
+**Breaking change: every node in a room must run v0.8.0 or later.** Older nodes fail the handshake.
 
 - **One history for everyone.** Every message signs what its author had seen, so a host that shows people different histories is caught by the first message that crosses the split. The same check stops the host from replaying old signed messages.
 - **One set of rules for everyone.** Signatures cover the room settings, so a host can't tell one member "host-only" and another "any-member".

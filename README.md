@@ -13,6 +13,10 @@ It runs on macOS, Linux, Windows and Android. Friends without the app can join f
 
 ## Install
 
+Everyone in a room needs a compatible version: v0.8.0 and later can't talk to v0.7.0 and older. What changed is in [CHANGELOG.md](CHANGELOG.md).
+
+[Releases](https://github.com/fstrx/commx/releases) have builds for Linux and macOS (x86-64 and arm64), Windows and Android. To check that a download was built from this repository by GitHub's runners: `gh attestation verify <file> --repo fstrx/commx`. The macOS builds aren't signed with an Apple developer ID, so macOS may refuse to open them; building from source avoids that.
+
 ### macOS / Linux
 
 Building from source needs Rust and `cmake` (for the bundled Opus codec). On Linux you also need ALSA headers, e.g. `apt install cmake libasound2-dev`.
@@ -49,7 +53,8 @@ Install `commx-android.apk` from a release (Android 8.0+, arm64 or x86_64). It's
   - No backups: nothing is in cloud or adb backups.
   - The notification never shows room names or messages.
   - Invites are copied as "sensitive", so clipboard previews hide them.
-- **Not on Android yet:** Tor mode, and sending or saving files. Receiving still works.
+- **Files:** sent and saved through Android's own file picker. commx makes no unencrypted copy of its own.
+- **Not on Android yet:** Tor mode, so people in the room see your IP.
 - **Updates:** builds without a configured release key are signed with a throwaway key, and Android refuses to install an update signed with a different key. See [Develop](#develop) to set up a stable signing key.
 
 ### Web browser (join only)
