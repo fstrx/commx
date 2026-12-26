@@ -62,6 +62,19 @@ impl PendingSubmits {
         self.q.retain(|e| e.sig != sig);
     }
 
+    /// Stop waiting for one submission (the host said why it refused it).
+    /// Returns what it was, if we were waiting.
+    pub fn refused(&mut self, sig: &[u8]) -> Option<Kind> {
+        let i = self.q.iter().position(|e| e.sig == sig)?;
+        self.q.remove(i).map(|e| e.kind)
+    }
+
+    /// Stop waiting for everything of one kind, e.g. our call when someone
+    /// else's got there first.
+    pub fn forget(&mut self, kind: Kind) {
+        self.q.retain(|e| e.kind != kind);
+    }
+
     /// Removes and returns the submissions overdue at `now_ms`, oldest first.
     /// A clock that steps backwards delays warnings; it never invents them.
     pub fn overdue(&mut self, now_ms: u64) -> Vec<Kind> {
@@ -74,6 +87,16 @@ impl PendingSubmits {
             self.q.pop_front();
         }
         out
+    }
+
+    /// Still waiting for this one?
+    pub fn waiting(&self, sig: &[u8]) -> bool {
+        self.q.iter().any(|e| e.sig == sig)
+    }
+
+    /// Give up on everything, returning how many there were.
+    pub fn clear(&mut self) -> usize {
+        std::mem::take(&mut self.q).len()
     }
 
     pub fn len(&self) -> usize {
@@ -130,6 +153,17 @@ mod tests {
         p.track(b"b", Kind::Message, 0);
         p.confirm(b"b");
         assert_eq!(p.overdue(SUBMIT_TIMEOUT_MS), vec![Kind::Message]);
+    }
+
+    #[test]
+    fn refused_and_forgotten_ones_never_warn() {
+        let mut p = PendingSubmits::default();
+        p.track(b"a", Kind::Message, 0);
+        p.track(b"b", Kind::Call, 0);
+        assert_eq!(p.refused(b"a"), Some(Kind::Message));
+        assert_eq!(p.refused(b"a"), None);
+        p.forget(Kind::Call);
+        assert!(p.overdue(SUBMIT_TIMEOUT_MS).is_empty());
     }
 
     #[test]

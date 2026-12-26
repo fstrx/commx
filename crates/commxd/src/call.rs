@@ -37,15 +37,8 @@ pub struct Call {
 }
 
 impl Call {
-    fn new(id: [u8; 16], key: Locked<32>, starter: [u8; 32]) -> Self {
-        Self {
-            id,
-            key,
-            participants: vec![starter],
-            my_seq: 0,
-            replay: HashMap::new(),
-            rate: HashMap::new(),
-        }
+    fn new(id: [u8; 16], key: Locked<32>, participants: Vec<[u8; 32]>) -> Self {
+        Self { id, key, participants, my_seq: 0, replay: HashMap::new(), rate: HashMap::new() }
     }
 
     pub fn has(&self, pk: &[u8; 32]) -> bool {
@@ -101,7 +94,7 @@ impl Room {
         Ok(postcard::from_bytes(&plain)?)
     }
 
-    /// A `Body::Call` block: a new call (replacing any old one), started by its author.
+    /// A `Body::Call` block: a new call, started by its author.
     pub fn apply_call(
         &mut self,
         ev: &Events,
@@ -117,7 +110,9 @@ impl Room {
             .find(|m| m.id.sign_pk == p.author)
             .map(|m| m.name.clone())
             .ok_or_else(|| anyhow!("call from non-member"))?;
-        self.call = Some(Call::new(*call_id, Locked::from_bytes(&meta.key), p.author));
+        // Two people pressed /call at once and the host took the other one.
+        self.pending.forget(Kind::Call);
+        self.call = Some(Call::new(*call_id, Locked::from_bytes(&meta.key), vec![p.author]));
         let hint = if p.author == self.me.public().sign_pk { "you're in" } else { "/call to join" };
         self.system(ev, format!("📞 {from} started a call — {hint}"));
         self.emit_call(ev);
@@ -131,6 +126,7 @@ impl Room {
         if self.call.is_some() {
             bail!("a call is already running here");
         }
+        self.can_write()?;
         let mut call_id = [0u8; 16];
         OsRng.fill_bytes(&mut call_id);
         let meta = CallMeta { key: *Locked::<32>::random().bytes() };
@@ -140,7 +136,7 @@ impl Room {
         let (nonce, ct) =
             key.encrypt(&plain, &call_meta_aad(&self.id, self.epoch, &me_pk, &call_id))?;
         let payload =
-            Payload::new(&self.me, self.id, self.epoch, Body::Call { call_id, nonce, ct });
+            Payload::new(&self.me, &self.chain, self.epoch, Body::Call { call_id, nonce, ct });
         match &self.role {
             Role::Host { .. } => self.publish(ev, payload),
             Role::Member { .. } => {
@@ -189,8 +185,56 @@ impl Room {
     fn broadcast_presence(&self, call_id: [u8; 16], member: [u8; 32], joined: bool) {
         if let Role::Host { peers } = &self.role {
             let msg = WireMsg::CallPresence { room_id: self.id, call_id, member, joined };
+            let msg = std::sync::Arc::new(msg);
             peers.values().for_each(|p| p.send(msg.clone()));
         }
+    }
+
+    /// Host: what someone who just came in needs to join the running call.
+    pub fn call_handover(&self) -> Option<WireMsg> {
+        let call = self.call.as_ref()?;
+        let key = self.keys.get(&self.epoch)?;
+        let meta = CallMeta { key: *call.key.bytes() };
+        let plain = Zeroizing::new(postcard::to_allocvec(&meta).ok()?);
+        let me = self.me.public().sign_pk;
+        let (nonce, ct) =
+            key.encrypt(&plain, &call_meta_aad(&self.id, self.epoch, &me, &call.id)).ok()?;
+        Some(WireMsg::CallInfo {
+            call_id: call.id,
+            epoch: self.epoch,
+            nonce,
+            ct,
+            participants: call.participants.clone(),
+        })
+    }
+
+    /// Member: the host told us about a call that was running before we came.
+    pub fn on_call_info(
+        &mut self,
+        ev: &Events,
+        (call_id, epoch): ([u8; 16], u32),
+        (nonce, ct): (&[u8; 24], &[u8]),
+        participants: Vec<[u8; 32]>,
+    ) -> Result<()> {
+        if self.call.as_ref().is_some_and(|c| c.id == call_id) {
+            return Ok(());
+        }
+        let key = self.keys.get(&epoch).ok_or_else(|| anyhow!("unknown key epoch"))?;
+        let aad = call_meta_aad(&self.id, epoch, &self.host.id.sign_pk, &call_id);
+        let meta: CallMeta = postcard::from_bytes(&key.decrypt(nonce, ct, &aad)?)?;
+        let mut who: Vec<[u8; 32]> = Vec::new();
+        for pk in participants {
+            if self.name_of(&pk).is_some() && !who.contains(&pk) {
+                who.push(pk);
+            }
+        }
+        if who.is_empty() {
+            return Ok(());
+        }
+        self.call = Some(Call::new(call_id, Locked::from_bytes(&meta.key), who));
+        self.system(ev, "📞 a call is running — /call to join");
+        self.emit_call(ev);
+        Ok(())
     }
 
     /// Our own join/leave.
@@ -225,6 +269,21 @@ impl Room {
         match kind {
             // Members may only speak for themselves.
             PeerKind::Member(pk) if pk == member => {
+                if !self.allow_presence(&pk) {
+                    // Too often. Tell them how it stands, so we still agree.
+                    let joined = self.call.as_ref().is_some_and(|c| c.has(&pk));
+                    if let Role::Host { peers } = &self.role {
+                        if let Some(p) = peers.get(&pk) {
+                            p.send(WireMsg::CallPresence {
+                                room_id: self.id,
+                                call_id,
+                                member,
+                                joined,
+                            });
+                        }
+                    }
+                    return;
+                }
                 if self.set_presence(ev, member, joined) {
                     self.broadcast_presence(call_id, member, joined);
                 }
@@ -256,7 +315,14 @@ impl Room {
         call.my_seq += 1;
         let seq = call.my_seq;
         let (nonce, ct) = seal_frame(call.key.bytes(), &room_id, &call.id, &me, seq, opus)?;
-        let msg = WireMsg::Voice { room_id, call_id: call.id, from: me, seq, nonce, ct };
+        let msg = std::sync::Arc::new(WireMsg::Voice {
+            room_id,
+            call_id: call.id,
+            from: me,
+            seq,
+            nonce,
+            ct,
+        });
         match &self.role {
             Role::Host { peers } => {
                 for (pk, p) in peers {
@@ -288,7 +354,7 @@ impl Room {
             PeerKind::Host => {}
             _ => return,
         }
-        if !call.replay.entry(*from).or_default().accept(*seq) {
+        if !call.replay.entry(*from).or_default().check(*seq) {
             return;
         }
         // Drop anything that doesn't authenticate; never relay garbage.
@@ -296,6 +362,11 @@ impl Room {
         else {
             return;
         };
+        // Only now: a forged frame must not move the window.
+        if !call.replay.entry(*from).or_default().commit(*seq) {
+            return;
+        }
+        let msg = std::sync::Arc::new(msg.clone());
         if let Role::Host { peers } = &self.role {
             for (pk, p) in peers {
                 if pk != from && call.has(pk) {

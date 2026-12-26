@@ -1,6 +1,8 @@
 package io.github.fstrx.commx
 
 import android.Manifest
+import android.app.ActivityManager
+import android.app.ApplicationExitInfo
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -58,6 +60,7 @@ class CommxService : Service() {
         }
         running = true
         Commx.markStarted()
+        lastDeath()?.let { Commx.notify(it, true) }
         Commx.onVoiceChange = ::onVoiceChange
 
         // Event pump: daemon → app state.
@@ -78,8 +81,13 @@ class CommxService : Service() {
         }
         // Stay awake (and keep the notification honest) while rooms are open.
         scope.launch {
+            var warned = false
             Commx.state.map { it.rooms.size }.distinctUntilChanged().collect { n ->
                 holdAwake(n > 0)
+                if (n > 0 && !warned && !unrestricted(this@CommxService)) {
+                    warned = true
+                    Commx.notify("⚠ Android may stop commx to save battery, which ends your rooms. Tap \"Keep running\" on the home screen.", true)
+                }
                 goForeground(withMic = micInForeground, rooms = n)
             }
         }
@@ -93,6 +101,33 @@ class CommxService : Service() {
         // Not sticky: a node restarted behind the user's back would be a
         // fresh node with no rooms anyway.
         return START_NOT_STICKY
+    }
+
+    /** Why Android ended the app last time, if it did so by itself. */
+    private fun lastDeath(): String? {
+        if (Build.VERSION.SDK_INT < 30) return null
+        val am = getSystemService(ActivityManager::class.java)
+        val last = am.getHistoricalProcessExitReasons(null, 0, 1).firstOrNull() ?: return null
+        val prefs = getSharedPreferences("exits", MODE_PRIVATE)
+        if (last.timestamp <= prefs.getLong("seen", 0)) return null
+        prefs.edit().putLong("seen", last.timestamp).apply()
+        val why = when (last.reason) {
+            ApplicationExitInfo.REASON_LOW_MEMORY -> "to free memory"
+            ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> "for using too much battery"
+            ApplicationExitInfo.REASON_USER_REQUESTED, ApplicationExitInfo.REASON_USER_STOPPED -> "because it was force-stopped"
+            ApplicationExitInfo.REASON_CRASH, ApplicationExitInfo.REASON_CRASH_NATIVE, ApplicationExitInfo.REASON_ANR -> "after a crash"
+            ApplicationExitInfo.REASON_SIGNALED -> "without giving a reason"
+            else -> return null
+        }
+        return "Android stopped commx last time $why. Any rooms open then are gone."
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        @Suppress("DEPRECATION")
+        if (level == TRIM_MEMORY_RUNNING_CRITICAL && Commx.state.value.rooms.isNotEmpty()) {
+            Commx.notify("⚠ this device is almost out of memory; Android may stop commx, which ends your rooms", true)
+        }
     }
 
     override fun onDestroy() {
@@ -193,6 +228,10 @@ class CommxService : Service() {
         const val ACTION_QUIT = "io.github.fstrx.commx.QUIT"
         private const val CHANNEL = "node"
         private const val NOTIFICATION_ID = 1
+
+        /** Is commx exempt from battery saving that could stop it? */
+        fun unrestricted(ctx: Context) =
+            ctx.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(ctx.packageName)
 
         fun start(ctx: Context) = ContextCompat.startForegroundService(ctx, Intent(ctx, CommxService::class.java))
 

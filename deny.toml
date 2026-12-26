@@ -1,0 +1,16 @@
+# cargo deny check advisories sources
+[advisories]
+yanked = "deny"
+ignore = [
+    # Wrong results on the AVX-512 backend, which 4.x only uses when built with
+    # a nightly compiler. We build with stable. Fixed in 5.1, which needs new
+    # major versions of ed25519-dalek, x25519-dalek and rand.
+    "RUSTSEC-2026-0620",
+    # Unmaintained, not vulnerable. A build-time macro helper of the ML-KEM
+    # library's dependencies; there's nothing for us to switch to.
+    "RUSTSEC-2026-0173",
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

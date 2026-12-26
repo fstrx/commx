@@ -17,6 +17,7 @@ serde_json.workspace = true
 tokio.workspace = true
 hex.workspace = true
 jni = "0.21"
+qrcode = { version = "0.14", default-features = false }
 
 [target.'cfg(target_os = "android")'.dependencies]
 ndk-context = "0.1"

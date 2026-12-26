@@ -21,7 +21,7 @@ struct Args {
     #[arg(long)]
     socket: Option<String>,
     /// Address to accept peers on.
-    #[arg(long, default_value = "0.0.0.0:4700")]
+    #[arg(long, default_value = commxd::DEFAULT_LISTEN)]
     listen: String,
     /// Address put in invites, if peers reach you differently (port forward, Tailscale IP...).
     #[arg(long)]
@@ -36,6 +36,13 @@ struct Args {
     /// tor executable to launch in --tor mode.
     #[arg(long, default_value = "tor")]
     tor_bin: String,
+    /// Reach Tor through this bridge, where Tor is blocked. The line as given
+    /// by https://bridges.torproject.org; repeat for several.
+    #[arg(long, requires = "tor")]
+    tor_bridge: Vec<String>,
+    /// Plugin a bridge needs, e.g. `obfs4 exec /usr/bin/obfs4proxy`.
+    #[arg(long, requires = "tor_bridge")]
+    tor_transport: Vec<String>,
     /// Serve the browser client from this directory, so friends can join
     /// rooms from a web browser (members only).
     #[arg(long)]
@@ -49,14 +56,15 @@ struct Args {
     #[arg(long)]
     no_udp: bool,
     /// Radio link that rooms can move onto with /radio (text only), e.g.
-    /// `rnode:/dev/ttyACM0,freq=869525000,sf=9` or, to simulate one,
+    /// `rnode:/dev/ttyACM0,region=eu868` (or us915, au915, in865, or
+    /// `freq=869525000`; also sf=, bw=, cr=, txp=), or, to simulate one,
     /// `udp:127.0.0.1:4801,peer=127.0.0.1:4802,loss=0.1`.
     #[arg(long)]
     radio: Option<String>,
-    /// Share of airtime the radio may use, in percent. The EU 868 MHz rule is 1;
-    /// check your region's.
-    #[arg(long, default_value_t = 1.0, requires = "radio")]
-    radio_budget: f64,
+    /// Share of airtime the radio may use, in percent [default: the region's
+    /// limit, or 1 without a region]. Check the rules where you are.
+    #[arg(long, requires = "radio")]
+    radio_budget: Option<f64>,
     /// Kill-switch grace window for rooms on the radio, in seconds.
     #[arg(long, default_value_t = 1200, requires = "radio")]
     radio_grace: u64,
@@ -128,6 +136,8 @@ async fn main() -> Result<()> {
         keep_awake: !args.no_keep_awake,
         tor: args.tor,
         tor_bin: args.tor_bin,
+        tor_bridges: args.tor_bridge,
+        tor_transports: args.tor_transport,
         no_udp: args.no_udp,
         web_dir: args.web,
         web_tls: args.web_tls,

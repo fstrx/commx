@@ -1,0 +1,45 @@
+# cargo +nightly fuzz run <target>
+[package]
+name = "commx-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+commx-core = { path = "../crates/commx-core" }
+commx-radio = { path = "../crates/commx-radio" }
+
+# Its own workspace: it only builds with nightly and sanitizer flags.
+[workspace]
+
+[[bin]]
+name = "wire"
+path = "fuzz_targets/wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "text"
+path = "fuzz_targets/text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "photo"
+path = "fuzz_targets/photo.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "radio"
+path = "fuzz_targets/radio.rs"
+test = false
+doc = false
+bench = false

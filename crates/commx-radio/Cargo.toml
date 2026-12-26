@@ -16,5 +16,8 @@ tokio = { version = "1", features = ["net", "sync", "rt", "time", "macros"] }
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+serialport = { version = "4", default-features = false }
+
 [dev-dependencies]
 tokio.workspace = true

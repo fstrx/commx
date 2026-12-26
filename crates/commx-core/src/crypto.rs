@@ -8,6 +8,7 @@ use zeroize::Zeroizing;
 
 use crate::identity::Identity;
 use crate::secmem::Locked;
+use crate::RoomId;
 
 /// Symmetric key shared by every member of a room. Lives on a locked page and
 /// is wiped on drop, so dropping it is the core of a nuke: without it,
@@ -75,19 +76,35 @@ fn seal_key(shared: &[u8; 32], eph_pk: &[u8; 32], recipient: &[u8; 32]) -> Zeroi
     Zeroizing::new(blake3::derive_key("commx seal v1", material.as_ref()))
 }
 
-pub fn seal_to(recipient_dh_pk: &[u8; 32], plaintext: &[u8]) -> Result<Sealed> {
+/// What a sealed room key is for. Bound into the box, so one can't be passed
+/// off as another room's, another epoch's, or for another purpose.
+pub fn room_key_ctx(room_id: &RoomId, epoch: u32) -> Vec<u8> {
+    let mut v = b"room-key:".to_vec();
+    v.extend_from_slice(room_id);
+    v.extend_from_slice(&epoch.to_be_bytes());
+    v
+}
+
+fn sealed_aad(ctx: &[u8]) -> Vec<u8> {
+    let mut v = b"commx-sealed-v2:".to_vec();
+    v.extend_from_slice(ctx);
+    v
+}
+
+/// `ctx` says what the box is for; opening needs the same one.
+pub fn seal_to(recipient_dh_pk: &[u8; 32], plaintext: &[u8], ctx: &[u8]) -> Result<Sealed> {
     let eph = EphemeralSecret::random_from_rng(OsRng);
     let eph_pk = DhPublic::from(&eph).to_bytes();
     let shared = Zeroizing::new(eph.diffie_hellman(&DhPublic::from(*recipient_dh_pk)).to_bytes());
     let key = seal_key(&shared, &eph_pk, recipient_dh_pk);
-    let (nonce, ct) = aead_encrypt(&key, plaintext, b"commx-sealed")?;
+    let (nonce, ct) = aead_encrypt(&key, plaintext, &sealed_aad(ctx))?;
     Ok(Sealed { eph_pk, nonce, ct })
 }
 
-pub fn open_sealed(me: &Identity, sealed: &Sealed) -> Result<Zeroizing<Vec<u8>>> {
+pub fn open_sealed(me: &Identity, sealed: &Sealed, ctx: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     let shared = me.dh(&sealed.eph_pk);
     let key = seal_key(&shared, &sealed.eph_pk, &me.public().dh_pk);
-    aead_decrypt(&key, &sealed.nonce, &sealed.ct, b"commx-sealed")
+    aead_decrypt(&key, &sealed.nonce, &sealed.ct, &sealed_aad(ctx))
 }
 
 #[cfg(test)]
@@ -107,8 +124,11 @@ mod tests {
     fn sealed_box() {
         let alice = Identity::generate("alice");
         let mallory = Identity::generate("mallory");
-        let s = seal_to(&alice.public().dh_pk, b"room key").unwrap();
-        assert_eq!(&**open_sealed(&alice, &s).unwrap(), b"room key");
-        assert!(open_sealed(&mallory, &s).is_err());
+        let ctx = room_key_ctx(&[1; 16], 3);
+        let s = seal_to(&alice.public().dh_pk, b"room key", &ctx).unwrap();
+        assert_eq!(&**open_sealed(&alice, &s, &ctx).unwrap(), b"room key");
+        assert!(open_sealed(&mallory, &s, &ctx).is_err());
+        assert!(open_sealed(&alice, &s, &room_key_ctx(&[2; 16], 3)).is_err(), "other room");
+        assert!(open_sealed(&alice, &s, &room_key_ctx(&[1; 16], 4)).is_err(), "other epoch");
     }
 }

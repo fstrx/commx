@@ -7,7 +7,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use commx_core::chain::{
     call_meta_aad, file_meta_aad, msg_aad, Block, Body, Chain, ChatPlain, FileMeta, Payload,
 };
-use commx_core::crypto::{open_sealed, RoomKey};
+use commx_core::crypto::{open_sealed, room_key_ctx, RoomKey};
 use commx_core::pending::{self, Kind, PendingSubmits};
 use commx_core::pq::{self, KemKeyPair};
 use commx_core::voice::{open_frame, seal_frame, CallMeta};
@@ -17,10 +17,12 @@ use std::collections::VecDeque;
 use crate::media::{FileState, Outgoing, SealedChunk, VoiceOut, WebCall, WebFile, MAX_HELD_BYTES};
 use commx_core::identity::{verify, Identity};
 use commx_core::invite::{password_key, password_proof, Invite};
-use commx_core::room::{KillMode, MemberInfo, RoomConfig};
-use commx_core::text::{clean, safe_file_name, valid_name};
-use commx_core::wire::{self, channel_binding, verify_nuke, WireMsg};
-use commx_core::MAX_TEXT_LEN;
+use commx_core::ipc::ChatLine;
+use commx_core::room::{KillMode, MemberInfo, RoomConfig, MAX_GRACE_SECS, MAX_MEMBERS};
+use commx_core::text::{clean, safe_file_name, valid_alias};
+use commx_core::timeline::{valid_emoji, Change, Now, Origin, Timeline};
+use commx_core::wire::{self, channel_binding, verify_nuke, Caps, WireMsg};
+use commx_core::{photo, MAX_TEXT_LEN};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use zeroize::Zeroizing;
@@ -94,6 +96,7 @@ struct RoomState {
     voice_tx: VecDeque<WireMsg>,
     /// Own submissions waiting to come back from the host (OPEN-1).
     pending: PendingSubmits,
+    lines: Timeline,
 }
 
 /// Voice frames queued before the oldest is dropped (~100 ms).
@@ -126,8 +129,8 @@ impl Member {
     /// handshake message. Nothing is ever stored.
     pub fn new(invite_code: &str, alias: &str, password: Option<&str>) -> Result<Self> {
         let alias = alias.trim();
-        if !valid_name(alias, 32) || alias.contains(char::is_whitespace) {
-            bail!("alias must be 1-32 printable chars, no spaces");
+        if !valid_alias(alias) {
+            bail!("an alias is up to 32 bytes: letters, digits and _ - . +");
         }
         let invite = Invite::decode(invite_code)?;
         let pw_key = match (invite.password, password) {
@@ -337,6 +340,12 @@ impl Member {
                 }
             }
             Stage::Joining(mut t) => match t.open(f)? {
+                WireMsg::JoinWait => {
+                    self.event(
+                        json!({"ev": "status", "text": "waiting for the host to let you in…"}),
+                    );
+                    self.stage = Stage::Joining(t);
+                }
                 WireMsg::JoinOk {
                     cfg,
                     host,
@@ -346,6 +355,7 @@ impl Member {
                     members,
                     next_seq,
                     head,
+                    ..
                 } => {
                     // The invite pins the host's keys; the signature pins them to this channel.
                     if host.id != self.invite.host {
@@ -354,10 +364,16 @@ impl Member {
                     if !verify(&host.id.sign_pk, &channel_binding(&t.hash, "host"), &host_sig) {
                         bail!("host failed identity proof");
                     }
+                    if cfg.grace_secs > MAX_GRACE_SECS || members.len() > MAX_MEMBERS {
+                        bail!("unreasonable room settings");
+                    }
+                    let room_id = self.invite.room_id;
                     let key = RoomKey::from_bytes(
-                        &open_sealed(&self.me, &sealed_key)
+                        &open_sealed(&self.me, &sealed_key, &room_key_ctx(&room_id, epoch))
                             .map_err(|_| anyhow!("can't open room key"))?,
                     )?;
+                    // Settings are signed as sent; only the display is scrubbed.
+                    let chain = Chain::resume(room_id, host.id.sign_pk, &cfg, next_seq, head);
                     let mut cfg = cfg;
                     cfg.name = clean(&cfg.name);
                     let host = MemberInfo { name: clean(&host.name), id: host.id };
@@ -366,7 +382,7 @@ impl Member {
                         .map(|m| MemberInfo { name: clean(&m.name), id: m.id })
                         .collect();
                     let room = RoomState {
-                        chain: Chain::resume(self.invite.room_id, host.id.sign_pk, next_seq, head),
+                        chain,
                         keys: HashMap::from([(epoch, key)]),
                         epoch,
                         cfg,
@@ -378,6 +394,7 @@ impl Member {
                         call: None,
                         voice_tx: VecDeque::new(),
                         pending: PendingSubmits::default(),
+                        lines: Timeline::default(),
                     };
                     self.event(json!({
                         "ev": "joined",
@@ -385,6 +402,8 @@ impl Member {
                         "kill_mode": if room.cfg.kill_mode == KillMode::AnyMember { "any-member" } else { "host-only" },
                         "grace_secs": room.cfg.grace_secs,
                         "is_dm": room.cfg.is_dm,
+                        "announce_only": room.cfg.announce_only,
+                        "ttl_secs": room.cfg.ttl_secs,
                         "host": room.host.name,
                         "host_fp": room.host.id.fingerprint(),
                         "me": self.me.name,
@@ -420,6 +439,42 @@ impl Member {
                         {
                             self.die("host nuked the room");
                             return Ok(());
+                        }
+                    }
+                    WireMsg::Refused { author_sig, reason } => {
+                        if let Some(kind) = room.pending.refused(&author_sig) {
+                            let reason: String = clean(&reason).chars().take(100).collect();
+                            self.system(format!(
+                                "⚠ your {} wasn't accepted: {reason}",
+                                kind.as_str()
+                            ));
+                            if kind == Kind::File {
+                                // Its announcement isn't coming.
+                                room.uploads.retain(|u| room.files.contains_key(&u.file_id));
+                            }
+                        }
+                    }
+                    WireMsg::Removed { room_id, reason } if room_id == self.invite.room_id => {
+                        let reason: String = clean(&reason).chars().take(100).collect();
+                        self.die(&reason);
+                        return Ok(());
+                    }
+                    WireMsg::CallInfo { call_id, epoch, nonce, ct, participants } => {
+                        let who: Vec<[u8; 32]> = participants
+                            .into_iter()
+                            .filter(|pk| Self::name_of(&room, pk).is_some())
+                            .collect();
+                        let host = room.host.id.sign_pk;
+                        let aad = call_meta_aad(&room.chain.room_id, epoch, &host, &call_id);
+                        let meta = room
+                            .keys
+                            .get(&epoch)
+                            .and_then(|k| k.decrypt(&nonce, &ct, &aad).ok())
+                            .and_then(|p| postcard::from_bytes::<CallMeta>(&p).ok());
+                        if let (Some(meta), None, false) = (meta, &room.call, who.is_empty()) {
+                            room.call = Some(WebCall::new(call_id, meta.key, who));
+                            self.system("📞 a call is running — press Join call".into());
+                            self.emit_call(&room);
                         }
                     }
                     WireMsg::FileChunk { file_id, idx, nonce, ct, .. } => {
@@ -465,10 +520,11 @@ impl Member {
                             .as_mut()
                             .filter(|c| c.id == call_id && c.has(&from) && c.has(&me))
                         {
-                            if c.replay.entry(from).or_default().accept(seq) {
+                            if c.replay.entry(from).or_default().check(seq) {
                                 if let Ok(opus) =
                                     open_frame(&c.key, &room_id, &call_id, &from, seq, &nonce, &ct)
                                 {
+                                    c.replay.entry(from).or_default().commit(seq);
                                     let name =
                                         Self::name_of(&room, &from).unwrap_or_else(|| "?".into());
                                     self.voice_in.push(&name, seq, &opus);
@@ -492,8 +548,9 @@ impl Member {
         let member = MemberInfo { name: self.me.name.clone(), id: self.me.public() };
         let sig = self.me.sign(&channel_binding(&t.hash, "member"));
         let req = match &self.pw_key {
-            None => WireMsg::JoinReq { room_id, token, member, sig },
+            None => WireMsg::JoinReq { caps: Caps::OURS, room_id, token, member, sig },
             Some(k) => WireMsg::JoinReqPw {
+                caps: Caps::OURS,
                 room_id,
                 token,
                 member,
@@ -541,10 +598,15 @@ impl Member {
                 let plain =
                     key.decrypt(nonce, ct, &msg_aad(&room.chain.room_id, p.epoch, &p.author))?;
                 let msg: ChatPlain = postcard::from_bytes(&plain)?;
-                self.event(json!({
-                    "ev": "line", "from": from, "text": clean(&msg.text), "ts_min": p.ts_min,
-                    "mine": p.author == me_pk, "system": false,
-                }));
+                let o = Origin {
+                    author: p.author,
+                    name: from,
+                    mine: p.author == me_pk,
+                    seq: block.seq,
+                    ts_min: p.ts_min,
+                };
+                let changes = room.lines.apply(o, msg, room.cfg.ttl_secs, now());
+                self.show(changes);
             }
             Body::KeyRotate { new_epoch, sealed } => {
                 if !from_host {
@@ -554,7 +616,11 @@ impl Member {
                     .iter()
                     .find(|(pk, _)| *pk == me_pk)
                     .ok_or_else(|| anyhow!("excluded from key rotation"))?;
-                let key = RoomKey::from_bytes(&open_sealed(&self.me, s)?)?;
+                let key = RoomKey::from_bytes(&open_sealed(
+                    &self.me,
+                    s,
+                    &room_key_ctx(&room.chain.room_id, *new_epoch),
+                )?)?;
                 room.keys.insert(*new_epoch, key);
                 room.epoch = *new_epoch;
                 let e = *new_epoch;
@@ -637,7 +703,8 @@ impl Member {
                     &call_meta_aad(&room.chain.room_id, p.epoch, &p.author, call_id),
                 )?;
                 let meta: CallMeta = postcard::from_bytes(&plain)?;
-                room.call = Some(WebCall::new(*call_id, meta.key, p.author));
+                room.pending.forget(Kind::Call);
+                room.call = Some(WebCall::new(*call_id, meta.key, vec![p.author]));
                 let hint = if p.author == me_pk { "you're in" } else { "press Join call" };
                 self.system(format!("📞 {from} started a call — {hint}"));
                 self.emit_call(room);
@@ -648,21 +715,56 @@ impl Member {
 
     /// Queue a chat message. It shows up when the host's block comes back,
     /// so everyone sees the same order.
-    pub fn send_text(&mut self, text: &str) -> Result<()> {
-        let text = text.trim();
-        if text.is_empty() {
-            bail!("empty message");
+    pub fn send_text(&mut self, text: &str, reply_to: Option<u64>) -> Result<()> {
+        let text = checked(text)?;
+        self.send_chat(&ChatPlain::Text { text, reply_to, ttl_secs: None })
+    }
+
+    /// Toggle an emoji on line `id`.
+    pub fn react(&mut self, id: u64, emoji: &str) -> Result<()> {
+        if !valid_emoji(emoji) {
+            bail!("that isn't one emoji");
         }
-        if text.len() > MAX_TEXT_LEN {
-            bail!("message too long (max {MAX_TEXT_LEN} bytes)");
+        self.send_chat(&ChatPlain::React { target: id, emoji: emoji.to_string() })
+    }
+
+    /// Change one of our own lines.
+    pub fn edit(&mut self, id: u64, text: &str) -> Result<()> {
+        let text = checked(text)?;
+        self.send_chat(&ChatPlain::Edit { target: id, text })
+    }
+
+    pub fn delete(&mut self, id: u64) -> Result<()> {
+        self.send_chat(&ChatPlain::Delete { target: id })
+    }
+
+    /// Call about once a second: messages with a timer run out.
+    pub fn tick(&mut self) {
+        let Stage::Room(_, room) = &mut self.stage else { return };
+        let gone = room.lines.expire(now().mono_ms);
+        self.show(gone);
+    }
+
+    fn show(&mut self, changes: Vec<Change>) {
+        for c in changes {
+            self.event(match c {
+                Change::New(l) => line_event("line", &l),
+                Change::Edited(l) => line_event("line_changed", &l),
+                Change::Gone(id) => json!({"ev": "line_gone", "id": id}),
+            });
         }
+    }
+
+    fn send_chat(&mut self, msg: &ChatPlain) -> Result<()> {
         let Stage::Room(t, room) = &mut self.stage else { bail!("not in a room") };
+        if room.cfg.announce_only {
+            bail!("only the host can write in this room");
+        }
         let key = room.keys.get(&room.epoch).ok_or_else(|| anyhow!("no room key"))?;
-        let plain = Zeroizing::new(postcard::to_allocvec(&ChatPlain { text: text.to_string() })?);
+        let plain = Zeroizing::new(postcard::to_allocvec(msg)?);
         let me_pk = self.me.public().sign_pk;
         let (nonce, ct) = key.encrypt(&plain, &msg_aad(&room.chain.room_id, room.epoch, &me_pk))?;
-        let payload =
-            Payload::new(&self.me, room.chain.room_id, room.epoch, Body::Msg { nonce, ct });
+        let payload = Payload::new(&self.me, &room.chain, room.epoch, Body::Msg { nonce, ct });
         room.pending.track(&payload.author_sig, Kind::Message, commx_core::now_ms());
         let bytes = t.seal(&WireMsg::Submit(payload))?;
         self.out.extend(bytes);
@@ -670,7 +772,24 @@ impl Member {
     }
 
     /// Share a file with the room. Its chunks go out through `take`.
+    /// Photos lose their hidden metadata first.
     pub fn send_file(&mut self, name: &str, data: Vec<u8>) -> Result<()> {
+        let before = data.len();
+        let data = match photo::strip(&data) {
+            Some(mut clean) => std::mem::take(&mut *clean),
+            None => data,
+        };
+        if data.len() < before {
+            self.system(format!(
+                "removed hidden photo data (place, camera, time) from '{}'",
+                safe_file_name(name)
+            ));
+        } else if photo::may_keep_metadata(name) {
+            self.system(format!(
+                "⚠ '{}' may say where and when it was made; commx can't remove that",
+                safe_file_name(name)
+            ));
+        }
         let Stage::Room(t, room) = &mut self.stage else { bail!("not in a room") };
         let mut file_id = [0u8; 16];
         OsRng.fill_bytes(&mut file_id);
@@ -682,12 +801,8 @@ impl Member {
         let plain = Zeroizing::new(postcard::to_allocvec(&meta)?);
         let (nonce, ct) = rkey
             .encrypt(&plain, &file_meta_aad(&room.chain.room_id, room.epoch, &me_pk, &file_id))?;
-        let payload = Payload::new(
-            &self.me,
-            room.chain.room_id,
-            room.epoch,
-            Body::File { file_id, nonce, ct },
-        );
+        let payload =
+            Payload::new(&self.me, &room.chain, room.epoch, Body::File { file_id, nonce, ct });
         room.pending.track(&payload.author_sig, Kind::File, commx_core::now_ms());
         self.out.extend(t.seal(&WireMsg::Submit(payload))?);
         room.uploads.push_back(up);
@@ -711,6 +826,9 @@ impl Member {
         if room.call.is_some() {
             bail!("a call is already running here");
         }
+        if room.cfg.announce_only {
+            bail!("only the host can start calls in this room");
+        }
         let mut call_id = [0u8; 16];
         OsRng.fill_bytes(&mut call_id);
         let mut meta = CallMeta { key: [0; 32] };
@@ -720,12 +838,8 @@ impl Member {
         let plain = Zeroizing::new(postcard::to_allocvec(&meta)?);
         let (nonce, ct) =
             key.encrypt(&plain, &call_meta_aad(&room.chain.room_id, room.epoch, &me_pk, &call_id))?;
-        let payload = Payload::new(
-            &self.me,
-            room.chain.room_id,
-            room.epoch,
-            Body::Call { call_id, nonce, ct },
-        );
+        let payload =
+            Payload::new(&self.me, &room.chain, room.epoch, Body::Call { call_id, nonce, ct });
         room.pending.track(&payload.author_sig, Kind::Call, commx_core::now_ms());
         self.out.extend(t.seal(&WireMsg::Submit(payload))?);
         Ok(())
@@ -788,7 +902,28 @@ impl Member {
 }
 
 fn system_line(text: String) -> Event {
-    json!({"ev": "line", "from": "*", "text": text, "ts_min": commx_core::now_minute(), "mine": false, "system": true})
+    line_event("line", &ChatLine::system(text))
+}
+
+fn line_event(ev: &str, l: &ChatLine) -> Event {
+    let mut v = serde_json::to_value(l).unwrap_or_default();
+    v["ev"] = ev.into();
+    v
+}
+
+fn now() -> Now {
+    Now { mono_ms: commx_core::now_ms(), minute: commx_core::now_minute() }
+}
+
+fn checked(text: &str) -> Result<String> {
+    let text = text.trim();
+    if text.is_empty() {
+        bail!("empty message");
+    }
+    if text.len() > MAX_TEXT_LEN {
+        bail!("message too long (max {MAX_TEXT_LEN} bytes)");
+    }
+    Ok(text.to_string())
 }
 
 fn call_event(me: &[u8; 32], room: &RoomState) -> Event {

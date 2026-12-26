@@ -4,146 +4,13 @@
 //! End-to-end: real commxd processes on localhost, driven over their control
 //! sockets. "Killing a node" is a real SIGKILL / SIGSTOP.
 
-use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
+mod common;
+use common::*;
+
+use serde_json::json;
+use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
-
-struct Node {
-    child: Child,
-    dir: PathBuf,
-    w: UnixStream,
-    rx: mpsc::Receiver<Value>,
-}
-
-impl Node {
-    fn spawn(tag: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("cx-{}-{tag}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        Self::spawn_in(dir)
-    }
-
-    fn spawn_in(dir: PathBuf) -> Self {
-        Self::spawn_with(dir, &[])
-    }
-
-    fn spawn_with(dir: PathBuf, extra: &[&str]) -> Self {
-        Self::spawn_at(dir, "127.0.0.1:0", extra)
-    }
-
-    fn spawn_at(dir: PathBuf, listen: &str, extra: &[&str]) -> Self {
-        let child = Command::new(env!("CARGO_BIN_EXE_commxd"))
-            .args(["--data-dir", dir.to_str().unwrap(), "--listen", listen, "--no-keep-awake"])
-            .args(extra)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let sock = dir.join("commxd.sock");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let stream = loop {
-            if let Ok(s) = UnixStream::connect(&sock) {
-                break s;
-            }
-            assert!(Instant::now() < deadline, "daemon didn't start");
-            std::thread::sleep(Duration::from_millis(50));
-        };
-        let (tx, rx) = mpsc::channel();
-        let r = stream.try_clone().unwrap();
-        std::thread::spawn(move || {
-            for line in BufReader::new(r).lines() {
-                let Ok(line) = line else { break };
-                if tx.send(serde_json::from_str(&line).unwrap()).is_err() {
-                    break;
-                }
-            }
-        });
-        Node { child, dir, w: stream, rx }
-    }
-
-    fn req(&mut self, v: Value) {
-        let mut s = v.to_string();
-        s.push('\n');
-        self.w.write_all(s.as_bytes()).unwrap();
-    }
-
-    fn expect(&self, what: &str, secs: u64, pred: impl Fn(&Value) -> bool) -> Value {
-        let deadline = Instant::now() + Duration::from_secs(secs);
-        loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            match self.rx.recv_timeout(left) {
-                Ok(v) if pred(&v) => return v,
-                Ok(v) if v["ev"] == "error" => panic!("{what}: daemon error {v}"),
-                Ok(_) => {}
-                Err(_) => panic!("timed out waiting for {what}"),
-            }
-        }
-    }
-
-    fn alias(&mut self, name: &str) {
-        self.req(json!({"op": "alias_new", "name": name, "ephemeral": true, "passphrase": null}));
-        self.expect("alias", 5, |v| v["ev"] == "ok");
-    }
-
-    fn room(&mut self, name: &str, mode: &str, grace: u64, dm: bool) -> (String, String) {
-        self.req(json!({"op": "room_new", "name": name, "kill_mode": mode, "grace_secs": grace, "dm": dm}));
-        let v = self.expect("invite", 5, |v| v["ev"] == "invite_code");
-        (v["room_id"].as_str().unwrap().into(), v["code"].as_str().unwrap().into())
-    }
-
-    fn invite(&mut self, room: &str) -> String {
-        self.req(json!({"op": "invite", "room_id": room}));
-        self.expect("invite", 5, |v| v["ev"] == "invite_code")["code"].as_str().unwrap().into()
-    }
-
-    fn join(&mut self, code: &str) {
-        self.req(json!({"op": "join", "code": code}));
-        self.expect("join", 10, |v| {
-            v["ev"] == "ok" && v["msg"].as_str().unwrap().starts_with("joined")
-        });
-    }
-
-    fn send(&mut self, room: &str, text: &str) {
-        self.req(json!({"op": "send", "room_id": room, "text": text}));
-    }
-
-    fn expect_msg(&self, from: &str, text: &str) {
-        self.expect(&format!("message '{text}' from {from}"), 5, |v| {
-            v["ev"] == "line" && v["line"]["from"] == from && v["line"]["text"] == text
-        });
-    }
-
-    fn expect_system(&self, contains: &str) {
-        self.expect(&format!("system line '{contains}'"), 10, |v| {
-            v["ev"] == "line"
-                && v["line"]["system"] == true
-                && v["line"]["text"].as_str().unwrap().contains(contains)
-        });
-    }
-
-    fn expect_nuked(&self, room: &str, secs: u64) -> String {
-        let v = self.expect(&format!("nuke of {room}"), secs, |v| {
-            v["ev"] == "nuked" && v["room_id"] == room
-        });
-        v["reason"].as_str().unwrap().to_string()
-    }
-
-    fn kill(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-impl Drop for Node {
-    fn drop(&mut self) {
-        unsafe { libc::kill(self.child.id() as i32, libc::SIGCONT) };
-        self.kill();
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
 
 #[test]
 fn host_only_room_survives_member_drop_and_dies_with_host() {
@@ -453,41 +320,6 @@ fn call_routes_voice_only_to_participants() {
     c.expect_system("call ended");
 }
 
-fn wait_link(n: &mut Node, room: &str, want: &str) {
-    let started = Instant::now();
-    loop {
-        n.req(json!({"op": "status"}));
-        let v = n.expect("status", 5, |v| v["ev"] == "status");
-        let link = v["rooms"].as_array().unwrap().iter().find(|r| r["room_id"] == room).unwrap()
-            ["link"]
-            .clone();
-        if link == want {
-            return;
-        }
-        assert!(started.elapsed() < Duration::from_secs(10), "link stuck at {link}, wanted {want}");
-        std::thread::sleep(Duration::from_millis(300));
-    }
-}
-
-fn voice_both_ways(a: &mut Node, b: &mut Node, room: &str) {
-    a.req(json!({"op": "call", "room_id": room}));
-    b.expect_system("alice started a call");
-    b.req(json!({"op": "call", "room_id": room}));
-    a.expect_system("bob joined the call");
-    for i in 0..20u8 {
-        a.req(json!({"op": "voice_out", "room_id": room, "opus": hex::encode([i; 60])}));
-        b.req(json!({"op": "voice_out", "room_id": room, "opus": hex::encode([i ^ 0xff; 60])}));
-        // Real clients emit one frame per 20 ms; the media lane drops bursts by design.
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    for i in 0..20u8 {
-        b.expect("voice a→b", 5, |v| v["ev"] == "voice_in" && v["opus"] == hex::encode([i; 60]));
-        a.expect("voice b→a", 5, |v| {
-            v["ev"] == "voice_in" && v["opus"] == hex::encode([i ^ 0xff; 60])
-        });
-    }
-}
-
 #[test]
 fn voice_uses_udp_fast_path_when_available() {
     let (mut a, mut b) = (Node::spawn("u-a"), Node::spawn("u-b"));
@@ -537,16 +369,6 @@ fn voice_falls_back_to_tcp_without_udp() {
 
 // ---- Fault containment: no single peer, room, transfer, or UI operation may
 // terminate the daemon. Faults are injected via a debug-only IPC request.
-
-fn fault(n: &mut Node, scope: &str, room: Option<&str>) {
-    n.req(json!({"op": "debug_fault", "scope": scope, "room_id": room}));
-}
-
-fn assert_alive(n: &mut Node) {
-    n.req(json!({"op": "status"}));
-    n.expect("daemon still alive", 5, |v| v["ev"] == "status");
-    assert!(n.child.try_wait().unwrap().is_none(), "daemon process exited");
-}
 
 #[test]
 fn panicking_ui_request_is_an_error_not_a_crash() {
@@ -702,29 +524,7 @@ fn malicious_file_name_cannot_escape_the_save_directory() {
     );
 }
 
-fn pw_invite(n: &mut Node, room: &str, password: &str) -> String {
-    n.req(json!({"op": "invite_password", "room_id": room, "password": password}));
-    let v = n.expect("password invite", 10, |v| v["ev"] == "invite_code");
-    assert_eq!(v["reusable"], true);
-    v["code"].as_str().unwrap().into()
-}
-
 /// Join request that must fail; returns the error text.
-fn join_err(n: &mut Node, code: &str, password: Option<&str>) -> String {
-    n.req(json!({"op": "join", "code": code, "password": password}));
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        match n.rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(v) if v["ev"] == "error" => return v["msg"].as_str().unwrap().to_string(),
-            Ok(v) if v["ev"] == "ok" && v["msg"].as_str().unwrap().starts_with("joined") => {
-                panic!("join should fail")
-            }
-            Ok(_) => {}
-            Err(_) => panic!("timed out waiting for join error"),
-        }
-    }
-}
-
 #[test]
 fn password_invite_is_reusable_and_needs_the_password() {
     let (mut a, mut b, mut c) = (Node::spawn("pw-a"), Node::spawn("pw-b"), Node::spawn("pw-c"));
@@ -929,6 +729,8 @@ fn member_learns_when_host_drops_its_message() {
     a.expect_msg("bob", "delivered");
 
     fault(&mut a, "drop", Some(&room));
+    // Or the message may get there first.
+    a.expect("fault armed", 5, |v| v["ev"] == "ok" && v["msg"] == "fault armed");
     b.send(&room, "swallowed");
     b.expect("drop warning", 20, |v| {
         v["ev"] == "line"

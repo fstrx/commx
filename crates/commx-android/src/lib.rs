@@ -18,6 +18,8 @@ static ALLOC: commx_core::secmem::ZeroizingAlloc = commx_core::secmem::Zeroizing
 use anyhow::{anyhow, Result};
 use commx_core::secmem::ZLines;
 use commx_voice::{DeviceChoice, VoiceEngine};
+use serde_json::json;
+use std::fs::File;
 use std::path::PathBuf;
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
@@ -85,15 +87,10 @@ impl Bridge {
         let cfg = commxd::Config {
             data_dir: opts.data_dir,
             listen: opts.listen,
-            advertise: None,
-            // Android: the app holds a wake lock; no caffeinate/systemd here.
+            // The app holds a wake lock; no caffeinate/systemd here.
             keep_awake: false,
-            tor: false,
-            tor_bin: String::new(),
             no_udp: opts.no_udp,
-            web_dir: None,
-            web_tls: false,
-            radio: None,
+            ..Default::default()
         };
         let node = rt.spawn(async move {
             let _keep = clients_tx;
@@ -224,8 +221,22 @@ impl Bridge {
         lock(&self.audio).clone()
     }
 
+    /// Share an open file with a room.
+    pub fn send_file(&self, room_id: &str, file: File, name: &str) -> Result<()> {
+        let path = commxd::hand_over(file, name);
+        self.send(&json!({"op": "send_file", "room_id": room_id, "path": path}).to_string())
+    }
+
+    /// Write a decrypted copy of file `no` into an open file.
+    pub fn save_file(&self, room_id: &str, no: u32, file: File, name: &str) -> Result<()> {
+        let dest = commxd::hand_over(file, name);
+        let req = json!({"op": "save_file", "room_id": room_id, "no": no, "dest": dest});
+        self.send(&req.to_string())
+    }
+
     /// Stop the node: every room is nuked (and peers told) before returning.
-    pub fn stop(self) {
+    /// Works while other threads still wait in `next_event`.
+    pub fn stop(&self) {
         self.voice_stop();
         if let Some(tx) = lock(&self.stop).take() {
             let _ = tx.send(());
@@ -235,8 +246,16 @@ impl Bridge {
                 .rt
                 .block_on(async { tokio::time::timeout(Duration::from_secs(3), node).await });
         }
-        self.rt.shutdown_timeout(Duration::from_secs(1));
     }
+}
+
+/// `text` as a QR code: rows of `0` and `1` separated by newlines.
+pub fn qr(text: &str) -> Option<String> {
+    let code = qrcode::QrCode::with_error_correction_level(text, qrcode::EcLevel::L).ok()?;
+    let row = |r: &[qrcode::Color]| -> String {
+        r.iter().map(|c| c.select('1', '0')).collect::<String>()
+    };
+    Some(code.to_colors().chunks(code.width()).map(row).collect::<Vec<_>>().join("\n"))
 }
 
 fn voice_thread(
@@ -288,10 +307,11 @@ fn voice_thread(
 
 // ---------------------------------------------------------------- JNI ----
 
+#[cfg(unix)] // passes file descriptors
 mod jni_api {
     use super::*;
     use jni::objects::{JClass, JObject, JString};
-    use jni::sys::{jboolean, jlong, jstring, JNI_TRUE};
+    use jni::sys::{jboolean, jint, jlong, jstring, JNI_TRUE};
     use jni::JNIEnv;
     use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::sync::OnceLock;
@@ -464,12 +484,70 @@ mod jni_api {
         _class: JClass<'l>,
     ) {
         guard(|| {
-            if let Some(b) = lock(&BRIDGE).take() {
-                if let Ok(b) = Arc::try_unwrap(b) {
-                    b.stop();
-                }
+            // Not while holding the lock: other calls would wait behind it.
+            let b = lock(&BRIDGE).take();
+            if let Some(b) = b {
+                b.stop();
             }
         });
+    }
+
+    /// The file behind a descriptor that the app detached and gave to us.
+    fn owned(fd: jint) -> Option<File> {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        // SAFETY: Kotlin passes detachFd()'s result, which nobody else closes.
+        (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) }.into())
+    }
+
+    fn file_result(r: Option<Option<Result<()>>>) -> Option<String> {
+        match r {
+            Some(Some(Ok(()))) => None,
+            Some(Some(Err(e))) => Some(format!("{e:#}")),
+            _ => Some("not running".into()),
+        }
+    }
+
+    /// Takes over `fd`. Returns null on success, else an error message.
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_fstrx_commx_NativeBridge_sendFile<'l>(
+        mut env: JNIEnv<'l>,
+        _class: JClass<'l>,
+        room_id: JString<'l>,
+        fd: jint,
+        name: JString<'l>,
+    ) -> jstring {
+        let file = owned(fd);
+        let (room_id, name) = (jstr(&mut env, &room_id), jstr(&mut env, &name));
+        let err = file_result(guard(|| Some(bridge()?.send_file(&room_id, file?, &name))));
+        out(&mut env, err)
+    }
+
+    /// Takes over `fd`. Returns null on success, else an error message.
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_fstrx_commx_NativeBridge_saveFile<'l>(
+        mut env: JNIEnv<'l>,
+        _class: JClass<'l>,
+        room_id: JString<'l>,
+        no: jint,
+        fd: jint,
+        name: JString<'l>,
+    ) -> jstring {
+        let file = owned(fd);
+        let (room_id, name) = (jstr(&mut env, &room_id), jstr(&mut env, &name));
+        let err =
+            file_result(guard(|| Some(bridge()?.save_file(&room_id, no as u32, file?, &name))));
+        out(&mut env, err)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_io_github_fstrx_commx_NativeBridge_qr<'l>(
+        mut env: JNIEnv<'l>,
+        _class: JClass<'l>,
+        text: JString<'l>,
+    ) -> jstring {
+        let text = jstr(&mut env, &text);
+        let rows = guard(|| qr(&text)).flatten();
+        out(&mut env, rows)
     }
 }
 
@@ -516,5 +594,70 @@ mod tests {
         assert!(!b.audio_state().active);
         b.stop();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two nodes share a file through descriptors, and quitting one tells the
+    /// other even though its event thread still holds the bridge.
+    #[test]
+    fn files_by_descriptor_and_quit_while_in_use() {
+        let dir = std::env::temp_dir().join(format!("cx-android2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let node = |name: &str| {
+            let b = Bridge::start(StartOptions {
+                data_dir: dir.join(name),
+                listen: "127.0.0.1:0".into(),
+                no_udp: true,
+            })
+            .unwrap();
+            let req = json!({"op": "alias_new", "name": name, "ephemeral": true});
+            b.send(&req.to_string()).unwrap();
+            wait(&b, "alias", |v| v["ev"] == "status" && v["alias"] == name);
+            Arc::new(b)
+        };
+        let (a, b) = (node("ana"), node("bo"));
+        a.send(r#"{"op":"room_new","name":"r","kill_mode":"HostOnly","grace_secs":60,"dm":false}"#)
+            .unwrap();
+        let inv = wait(&a, "invite", |v| v["ev"] == "invite_code");
+        let code = inv["code"].as_str().unwrap();
+        b.send(&json!({"op": "join", "code": code}).to_string()).unwrap();
+        let room = wait(&b, "room", |v| v["ev"] == "room")["room"]["room_id"].clone();
+        let room = room.as_str().unwrap();
+
+        let (src, dst) = (dir.join("src"), dir.join("dst"));
+        std::fs::write(&src, b"hello file").unwrap();
+        a.send_file(room, File::open(&src).unwrap(), "notes.txt").unwrap();
+        let ready = |v: &serde_json::Value| v["ev"] == "files" && v["list"][0]["state"] == "ready";
+        for _ in 0..50 {
+            b.send(&json!({"op": "files", "room_id": room}).to_string()).unwrap();
+            let v = wait(&b, "files", |v| v["ev"] == "files");
+            if ready(&v) {
+                assert_eq!(v["list"][0]["name"], "notes.txt");
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        b.save_file(room, 1, File::create(&dst).unwrap(), "notes.txt").unwrap();
+        wait(&b, "saved", |v| {
+            v["ev"] == "ok" && v["msg"].as_str().unwrap().starts_with("saved #1")
+        });
+        assert_eq!(std::fs::read(&dst).unwrap(), b"hello file");
+
+        let pump = {
+            let a = a.clone();
+            std::thread::spawn(move || while a.next_event(Duration::from_secs(5)).is_some() {})
+        };
+        a.stop();
+        let gone = wait(&b, "nuke", |v| v["ev"] == "nuked");
+        assert!(!gone["reason"].as_str().unwrap().contains("lost"), "{gone}");
+        b.stop();
+        pump.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qr_rows_are_square() {
+        let rows = qr("commx:cx1:abc").unwrap();
+        let n = rows.lines().count();
+        assert!(n >= 21 && rows.lines().all(|l| l.len() == n));
     }
 }

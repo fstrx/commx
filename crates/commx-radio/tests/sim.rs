@@ -6,6 +6,7 @@ use std::sync::Arc;
 use commx_core::identity::Identity;
 use commx_core::room::KillMode;
 use commx_core::secmem::Locked;
+use commx_radio::packet::{unix_hour, EpochChain, Header, Kind};
 use commx_radio::{Event, LoRa, Member, Radio, Setup, MAX_TEXT};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -20,6 +21,7 @@ struct Node {
     unconfirmed: usize,
     gone: Vec<String>,
     nuked: Option<String>,
+    warned: Vec<String>,
     sent: Vec<(u64, f64)>,
 }
 
@@ -126,6 +128,7 @@ impl Air {
                 unconfirmed: 0,
                 gone: vec![],
                 nuked: None,
+                warned: vec![],
                 sent: vec![],
             })
             .collect();
@@ -184,6 +187,7 @@ impl Air {
                     Event::Unconfirmed { .. } => n.unconfirmed += 1,
                     Event::MemberGone { name, .. } => n.gone.push(name),
                     Event::Rekeyed { .. } => {}
+                    Event::Warning(w) => n.warned.push(w),
                     Event::Nuked { reason } => n.nuked = Some(reason),
                 }
             }
@@ -524,4 +528,149 @@ fn recorded_traffic_is_readable_within_the_hour() {
     air.nodes[2].r.on_packet(&secret, air.now);
     air.step(500);
     assert!(air.texts(2).iter().any(|t| t.contains("void")));
+}
+
+/// A room of `n`, plus what an insider needs to forge packets in it.
+fn with_insider(o: &Opts) -> (Air, EpochChain) {
+    let ids: Vec<Arc<Identity>> =
+        names(o.n).into_iter().map(|n| Arc::new(Identity::generate(n))).collect();
+    let s = setups(o, &ids);
+    let chain = EpochChain::from_room_key(s[0].epoch, s[0].start_hour, s[0].room_key.bytes());
+    (Air::from_setups(o, s), chain)
+}
+
+fn hdr(kind: Kind, sender: u8, seen_seq: u16) -> Header {
+    Header { kind, sender, ctr: 900_000, epoch: 3, seen_seq, seen_head: [0; 4] }
+}
+
+#[test]
+fn forged_packets_are_noise() {
+    for n in [3, 4] {
+        let o = Opts { n, grace: 8 * MIN, ..Opts::default() };
+        let (mut air, mut keys) = with_insider(&o);
+        air.run(MIN);
+        if n == 4 {
+            // cy is removed, and still has the previous key.
+            air.nodes[3].alive = false;
+            air.run(10 * MIN);
+            assert_eq!(air.nodes[0].r.epoch(), 4);
+        }
+        keys.advance_to(unix_hour(air.now));
+        let kinds = [Kind::Msg, Kind::Order, Kind::Remove, Kind::Rekey, Kind::Nuke, Kind::Repair];
+        for (i, kind) in kinds.into_iter().enumerate() {
+            for sender in [0, 1, 2] {
+                for body in [&[][..], &[0; 100], &[1; 100], &[255; 150]] {
+                    let h = Header { ctr: 900_000 + i as u32, ..hdr(kind, sender, 0) };
+                    let pkt = keys.current().seal(&h, body);
+                    let t = air.now;
+                    for node in &mut air.nodes[..3] {
+                        node.r.on_packet(&pkt, t);
+                    }
+                }
+            }
+        }
+        air.say(1, "still here");
+        air.run(3 * MIN);
+        air.assert_alive();
+        for i in 0..3 {
+            assert!(air.texts(i).contains(&"ana: still here".to_string()), "n={n} node {i}");
+            assert_eq!(air.nodes[i].warned.len(), 1, "said once: {:?}", air.nodes[i].warned);
+        }
+    }
+}
+
+#[test]
+fn a_false_position_costs_a_few_repairs_not_the_room() {
+    let (mut air, mut keys) = with_insider(&Opts::default());
+    air.run(MIN);
+    let before = air.log.len();
+    let mut quiet = Air::new(Opts::default());
+    quiet.run(MIN);
+    let quiet_before = quiet.log.len();
+    for _ in 0..100 {
+        keys.advance_to(unix_hour(air.now));
+        let pkt = keys.current().seal(&hdr(Kind::Beat, 1, 30_000), &[0; 8]);
+        let t = air.now;
+        air.nodes[2].r.on_packet(&pkt, t);
+        air.run(MIN);
+        quiet.run(MIN);
+    }
+    air.assert_alive();
+    let (sent, usual) = (air.log.len() - before, quiet.log.len() - quiet_before);
+    assert!(sent <= usual + 80, "{sent} packets, {usual} without the forgery");
+}
+
+#[test]
+fn a_message_sealed_again_is_still_the_same_message() {
+    // An insider re-seals ana's message under the next hour's key and gets it
+    // to bo first. That used to give it another name, and end the room.
+    let (mut air, mut keys) = with_insider(&Opts::default());
+    air.hears[1][2] = false;
+    air.say(1, "hello");
+    air.step(500);
+    let pkt = air.log.iter().find(|(i, _)| *i == 1).unwrap().1.clone();
+    keys.advance_to(unix_hour(air.now));
+    let (h, body) = keys.find(&pkt[..4]).unwrap().open(&pkt).unwrap();
+    let mut later = EpochChain::start(3, keys.chain_key().0, keys.chain_key().1);
+    later.advance_to(keys.hour() + 1);
+    let again = later.current().seal(&h, &body);
+    assert_ne!(again, pkt);
+    let t = air.now;
+    air.nodes[2].r.on_packet(&again, t);
+    air.run(3 * MIN);
+    air.assert_alive();
+    for i in 0..3 {
+        assert_eq!(air.texts(i), ["ana: hello"]);
+        assert_eq!(air.nodes[i].unconfirmed, 0);
+    }
+}
+
+#[test]
+fn long_texts_fit_when_they_compress() {
+    let mut air = Air::new(Opts::default());
+    let text = "we are going to wait at the water until you come back, then head home. ".repeat(3);
+    let text = text.trim();
+    assert!(text.len() > MAX_TEXT);
+    air.say(1, text);
+    air.run(2 * MIN);
+    assert_eq!(air.texts(2), vec![format!("ana: {text}")]);
+}
+
+/// Whatever people do in whatever weather, everyone who stays ends up with the
+/// same room and the same messages, and nobody accuses anybody.
+#[test]
+fn random_rooms_converge() {
+    for seed in 0..12 {
+        let mut rng = StdRng::seed_from_u64(1000 + seed);
+        let n = rng.gen_range(3..6);
+        let loss = rng.gen_range(0.0..0.2);
+        let o = Opts { n, loss, seed, grace: 20 * MIN, budget: 0.1, ..Opts::default() };
+        let mut air = Air::new(o);
+        let leaver = rng.gen_bool(0.5).then_some(n - 1);
+        for i in 0..rng.gen_range(5..15) {
+            if i == 3 {
+                if let Some(l) = leaver {
+                    air.nodes[l].alive = false;
+                }
+            }
+            let who = rng.gen_range(0..n);
+            if Some(who) != leaver {
+                air.say(who, &format!("note {i}"));
+            }
+            air.run(rng.gen_range(MIN / 2..4 * MIN));
+        }
+        air.run(60 * MIN);
+        let stay: Vec<usize> = (0..n).filter(|i| Some(*i) != leaver).collect();
+        let sorted = |i: usize| {
+            let mut t = air.texts(i);
+            t.sort();
+            t
+        };
+        for &i in &stay {
+            assert_eq!(air.nodes[i].nuked, None, "seed {seed}, node {i}");
+            assert_eq!(sorted(i), sorted(0), "seed {seed}, node {i}");
+            assert!(air.nodes[i].warned.is_empty(), "seed {seed}: {:?}", air.nodes[i].warned);
+            assert_eq!(air.nodes[i].r.epoch(), air.nodes[0].r.epoch());
+        }
+    }
 }

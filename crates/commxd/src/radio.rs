@@ -9,8 +9,9 @@
 use anyhow::{anyhow, bail, Result};
 use commx_core::identity::verify;
 use commx_core::ipc::{ChatLine, IpcEvent};
+use commx_core::room::MAX_RADIO_GRACE_SECS;
 use commx_core::secmem::Locked;
-use commx_core::text::clean;
+use commx_core::text::clean_text;
 use commx_core::wire::{radio_go_bytes, WireMsg};
 use commx_core::{room_id_hex, RoomId};
 use commx_radio::link::{self, LinkSpec};
@@ -26,8 +27,9 @@ use crate::supervise::contain;
 pub struct RadioOpts {
     /// Link spec, e.g. `rnode:/dev/ttyACM0,freq=869525000` or `udp:...`.
     pub link: String,
-    /// Share of airtime this node may use, in percent (EU 868 MHz: 1).
-    pub budget_pct: f64,
+    /// Share of airtime this node may use, in percent. `None`: the region's
+    /// limit, or 1 without a region.
+    pub budget_pct: Option<f64>,
     /// Kill-switch grace window once a room is on radio.
     pub grace_secs: u64,
 }
@@ -53,7 +55,8 @@ pub fn unix_ms() -> u64 {
 /// Open the link and start listening. Returns a label for the startup log.
 pub async fn start(shared: Shared, opts: &RadioOpts) -> Result<String> {
     let spec = LinkSpec::parse(&opts.link)?;
-    if !(opts.budget_pct > 0.0 && opts.budget_pct <= 100.0) {
+    let budget_pct = opts.budget_pct.unwrap_or_else(|| spec.default_budget_pct());
+    if !(budget_pct > 0.0 && budget_pct <= 100.0) {
         bail!("--radio-budget must be in (0, 100] percent");
     }
     let mut l = link::open(&spec).await?;
@@ -61,12 +64,21 @@ pub async fn start(shared: Shared, opts: &RadioOpts) -> Result<String> {
     lock(&shared).radio = Some(RadioHw {
         tx: l.tx,
         lora,
-        budget: opts.budget_pct / 100.0,
+        budget: budget_pct / 100.0,
         grace_secs: opts.grace_secs.max(MIN_RADIO_GRACE),
     });
     tokio::spawn(async move {
-        while let Some(pkt) = l.rx.recv().await {
-            lock(&shared).on_radio_packet(&pkt);
+        loop {
+            tokio::select! {
+                pkt = l.rx.recv() => match pkt {
+                    Some(pkt) => lock(&shared).on_radio_packet(&pkt),
+                    None => break,
+                },
+                Some(news) = l.notices.recv() => {
+                    eprintln!("commxd: {news}");
+                    lock(&shared).radio_notice(&news);
+                }
+            }
         }
         eprintln!("commxd: radio link closed");
     });
@@ -76,12 +88,7 @@ pub async fn start(shared: Shared, opts: &RadioOpts) -> Result<String> {
         }
         LinkSpec::Udp { bind, .. } => format!("simulated radio on udp {bind}"),
     };
-    Ok(format!(
-        "{what}, SF{} {} kHz, airtime budget {}%",
-        lora.sf,
-        lora.bw_hz / 1000,
-        opts.budget_pct
-    ))
+    Ok(format!("{what}, SF{} {} kHz, airtime budget {}%", lora.sf, lora.bw_hz / 1000, budget_pct))
 }
 
 impl Daemon {
@@ -91,7 +98,7 @@ impl Daemon {
             .radio
             .as_ref()
             .ok_or_else(|| anyhow!("this node has no radio (start commxd with --radio)"))?;
-        let grace = hw.grace_secs;
+        let grace = hw.grace_secs.min(MAX_RADIO_GRACE_SECS);
         if self.rooms.values().any(|r| r.radio.is_some()) {
             bail!("a room is already on the radio (one at a time)");
         }
@@ -99,33 +106,40 @@ impl Daemon {
         if !room.is_host() {
             bail!("only the host can move the room to radio");
         }
-        if room.members.len() > 255 {
-            bail!("radio rooms hold at most 255 members");
-        }
         let head = room.chain.head;
         let hour = unix_hour(unix_ms());
         let sig = room.me.sign(&radio_go_bytes(room_id, &head, grace, hour));
+        if !room.away.is_empty() {
+            bail!("someone is reconnecting; wait until they're back or gone");
+        }
         // A fresh key per member, sent only down that member's channel: the
         // radio's pairwise keys then inherit the channel's post-quantum
         // protection instead of resting on static X25519.
         let mut pair_keys = Vec::new();
+        let mut go = Vec::new();
         if let Role::Host { peers } = &room.role {
             for (i, m) in room.members.iter().enumerate().skip(1) {
                 let key = Locked::<32>::random();
                 if let Some(p) = peers.get(&m.id.sign_pk) {
-                    p.send(WireMsg::RadioGo {
+                    let msg = WireMsg::RadioGo {
                         room_id: *room_id,
                         head,
                         grace_secs: grace,
                         hour,
                         pair_key: *key.bytes(),
                         sig: sig.clone(),
-                    });
+                    };
+                    go.push((p.sender(), msg));
                 }
                 pair_keys.push((i as u8, key));
             }
         }
-        self.enter_radio(room_id, grace, hour, pair_keys)
+        // Move ourselves first: if that fails, everyone stays on IP.
+        self.enter_radio(room_id, grace, hour, pair_keys)?;
+        for (tx, msg) in go {
+            let _ = tx.try_send(msg.into());
+        }
+        Ok(())
     }
 
     /// Member: the host says the room continues on radio.
@@ -146,7 +160,9 @@ impl Daemon {
             return;
         }
         let ours = unix_hour(unix_ms());
-        let problem = if head != room.chain.head {
+        let problem = if grace > MAX_RADIO_GRACE_SECS {
+            Some("the host wants a grace window too long to be a kill switch".to_string())
+        } else if head != room.chain.head {
             Some("the host's chain doesn't match ours at the radio handover".to_string())
         } else if self.radio.is_none() {
             Some(
@@ -215,6 +231,9 @@ impl Daemon {
         // would undo that forward secrecy, so it goes now.
         room.keys.clear();
         room.pw_invite = None;
+        room.backlog.clear();
+        // The host's chain ends here, so these can't come back any more.
+        let unsent = room.pending.clear();
         // Radio carries text only: calls and files end here.
         let had_call = room.call.take().is_some();
         room.files.clear();
@@ -225,13 +244,26 @@ impl Daemon {
         room.radio = Some(radio);
         room.system(
             &ev,
-            format!("📻 room moved to radio · text only, up to {MAX_TEXT} bytes a message · grace {grace}s"),
+            format!("📻 room moved to radio · text only, up to {MAX_TEXT} bytes a message (more if it compresses) · grace {grace}s"),
         );
+        if unsent > 0 {
+            let line = format!(
+                "⚠ {unsent} of your last messages didn't make it before the move; send them again"
+            );
+            room.system(&ev, line);
+        }
         if had_call {
             ev.send(IpcEvent::Call { room_id: room_id_hex(room_id), call: None });
         }
         ev.send(IpcEvent::Room { room: room.summary() });
         Ok(())
+    }
+
+    fn radio_notice(&mut self, news: &str) {
+        let ev = self.events.clone();
+        for room in self.rooms.values_mut().filter(|r| r.radio.is_some()) {
+            room.system(&ev, format!("📻 {news}"));
+        }
     }
 
     fn radio_rooms(&self) -> Vec<RoomId> {
@@ -289,13 +321,8 @@ impl Daemon {
         for e in events {
             match e {
                 Event::Msg { from, mine, text } => {
-                    let line = ChatLine {
-                        from,
-                        text: clean(&text),
-                        ts_min: commx_core::now_minute(),
-                        mine,
-                        system: false,
-                    };
+                    let mut line = ChatLine::new(from, clean_text(&text));
+                    line.mine = mine;
                     room.push(&ev, line);
                 }
                 Event::Unconfirmed { from, mine } => {
@@ -315,6 +342,7 @@ impl Daemon {
                 Event::Rekeyed { epoch } => {
                     room.system(&ev, format!("room key rotated (epoch {epoch})"))
                 }
+                Event::Warning(text) => room.system(&ev, format!("⚠ {text}")),
                 Event::Nuked { reason } => dead = Some(reason),
             }
         }

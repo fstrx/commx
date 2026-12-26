@@ -10,10 +10,13 @@ pub mod keystore;
 #[cfg(feature = "native")]
 pub mod local_ipc;
 pub mod pending;
+pub mod photo;
 pub mod pq;
 pub mod room;
+pub mod safety;
 pub mod secmem;
 pub mod text;
+pub mod timeline;
 pub mod voice;
 pub mod wire;
 

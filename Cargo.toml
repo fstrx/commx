@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+exclude = ["fuzz"]
 members = ["crates/commx-core", "crates/commx-voice", "crates/commx-radio", "crates/commxd", "crates/commx", "crates/commx-android", "crates/commx-web"]
 
 [workspace.package]
@@ -16,7 +17,7 @@ anyhow = "1"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-postcard = { version = "1", features = ["alloc"] }
+postcard = { version = "1", default-features = false, features = ["alloc"] }
 rand = "0.8"
 ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
 x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
@@ -26,12 +27,12 @@ argon2 = "0.5"
 zeroize = { version = "1", features = ["derive"] }
 data-encoding = "2"
 hex = "0.4"
-snow = "=0.9.6"
+snow = "=0.9.7"
 tokio = { version = "1", features = ["full"] }
 clap = { version = "4", features = ["derive"] }
 directories = "5"
 libc = "0.2"
-ratatui = "0.29"
+ratatui = "0.30.2"
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_Power", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_System_Diagnostics_Debug", "Win32_System_Pipes"] }
 
 [profile.release]
@@ -39,6 +40,8 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_
 # panics so one bad peer/room/request can never take the daemon down.
 panic = "unwind"
 strip = true
+# A number that wraps is a bug; better a contained panic than a wrong answer.
+overflow-checks = true
 lto = true
 
 # Crypto (argon2, chacha, dalek) is painfully slow unoptimized; keep deps fast in dev/test.

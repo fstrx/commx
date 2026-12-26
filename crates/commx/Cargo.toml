@@ -15,3 +15,5 @@ ratatui.workspace = true
 directories.workspace = true
 libc.workspace = true
 hex.workspace = true
+zeroize.workspace = true
+qrcode = { version = "0.14", default-features = false }

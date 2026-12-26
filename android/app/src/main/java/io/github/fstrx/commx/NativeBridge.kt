@@ -29,6 +29,15 @@ object NativeBridge {
     /** `{"active":bool,"level":float,"speaking":[names]}` */
     @JvmStatic external fun audioState(): String?
 
+    /** Share an open file. Takes over [fd] (use `detachFd()`). */
+    @JvmStatic external fun sendFile(roomId: String, fd: Int, name: String): String?
+
+    /** Write a decrypted copy of file [no] to an open file. Takes over [fd]. */
+    @JvmStatic external fun saveFile(roomId: String, no: Int, fd: Int, name: String): String?
+
+    /** [text] as a QR code: rows of 0 and 1, or null if it's too long. */
+    @JvmStatic external fun qr(text: String): String?
+
     /** Nukes every room (peers are told) and stops the node. */
     @JvmStatic external fun stop()
 }

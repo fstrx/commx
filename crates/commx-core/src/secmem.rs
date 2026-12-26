@@ -17,7 +17,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::VecDeque;
 use std::ptr::NonNull;
-use std::sync::atomic::{compiler_fence, Ordering};
+use std::sync::atomic::{compiler_fence, AtomicBool, Ordering};
 
 use rand::{rngs::OsRng, RngCore};
 use serde::{de::DeserializeOwned, Serialize};
@@ -30,13 +30,20 @@ use crate::crypto::{aead_decrypt, aead_encrypt};
 /// # Safety
 /// `ptr..ptr+len` must be valid for writes.
 unsafe fn wipe(ptr: *mut u8, len: usize) {
-    let words = len / std::mem::size_of::<usize>();
-    let wp = ptr as *mut usize;
-    for i in 0..words {
-        std::ptr::write_volatile(wp.add(i), 0);
-    }
-    for i in words * std::mem::size_of::<usize>()..len {
+    const WORD: usize = std::mem::size_of::<usize>();
+    let mut i = 0;
+    // A block of bytes can start anywhere, but a word must be aligned.
+    while i < len && !(ptr as usize + i).is_multiple_of(WORD) {
         std::ptr::write_volatile(ptr.add(i), 0);
+        i += 1;
+    }
+    while len - i >= WORD {
+        std::ptr::write_volatile(ptr.add(i) as *mut usize, 0);
+        i += WORD;
+    }
+    while i < len {
+        std::ptr::write_volatile(ptr.add(i), 0);
+        i += 1;
     }
     compiler_fence(Ordering::SeqCst);
 }
@@ -80,25 +87,41 @@ fn page_size() -> usize {
     }
 }
 
+/// Set once some key couldn't be pinned in RAM.
+static LOCK_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Has any key page failed to lock so far? It works anyway, but the OS may
+/// write that key to swap, so the user should hear about it.
+pub fn memory_lock_failed() -> bool {
+    LOCK_FAILED.load(Ordering::Relaxed)
+}
+
 /// Pin pages in RAM and keep them out of core dumps. Best effort: failure
-/// (e.g. RLIMIT_MEMLOCK) leaves the data wiped-on-drop but swappable.
-#[cfg_attr(not(any(unix, windows)), allow(unused_variables))]
+/// (e.g. RLIMIT_MEMLOCK) leaves the data wiped-on-drop but swappable, and is
+/// remembered for [`memory_lock_failed`].
+#[cfg_attr(any(miri, not(any(unix, windows))), allow(unused_variables))]
 fn lock_pages(ptr: *mut u8, len: usize) {
-    #[cfg(unix)]
+    // Miri has no mlock.
+    #[cfg(all(unix, not(miri)))]
     unsafe {
-        libc::mlock(ptr as *const libc::c_void, len);
+        if libc::mlock(ptr as *const libc::c_void, len) != 0 {
+            LOCK_FAILED.store(true, Ordering::Relaxed);
+        }
         #[cfg(target_os = "linux")]
         libc::madvise(ptr as *mut libc::c_void, len, libc::MADV_DONTDUMP);
     }
     #[cfg(windows)]
     unsafe {
-        windows_sys::Win32::System::Memory::VirtualLock(ptr as *const core::ffi::c_void, len);
+        use windows_sys::Win32::System::Memory::VirtualLock;
+        if VirtualLock(ptr as *const core::ffi::c_void, len) == 0 {
+            LOCK_FAILED.store(true, Ordering::Relaxed);
+        }
     }
 }
 
-#[cfg_attr(not(any(unix, windows)), allow(unused_variables))]
+#[cfg_attr(any(miri, not(any(unix, windows))), allow(unused_variables))]
 fn unlock_pages(ptr: *mut u8, len: usize) {
-    #[cfg(unix)]
+    #[cfg(all(unix, not(miri)))]
     unsafe {
         libc::munlock(ptr as *const libc::c_void, len);
     }
@@ -167,24 +190,84 @@ impl<const N: usize> Drop for Locked<N> {
 
 /// Append-only history kept encrypted in RAM. A memory scan finds only
 /// ciphertext; dropping it (a nuke) wipes the key and makes the rest noise.
+///
+/// Items may carry an id, to edit or remove them later, and may be `minor`
+/// (notices such as "bob joined"): when the log is full, minor items beyond a
+/// fifth of it go first, so notices can't push out what people said.
 pub struct SealedLog {
     key: Locked<32>,
-    items: VecDeque<([u8; 24], Vec<u8>)>,
+    items: VecDeque<Item>,
+    minors: usize,
     cap: usize,
+}
+
+struct Item {
+    /// 0: none.
+    id: u64,
+    minor: bool,
+    nonce: [u8; 24],
+    ct: Vec<u8>,
 }
 
 impl SealedLog {
     pub fn new(cap: usize) -> Self {
-        Self { key: Locked::random(), items: VecDeque::new(), cap }
+        Self { key: Locked::random(), items: VecDeque::new(), minors: 0, cap }
+    }
+
+    fn seal<T: Serialize>(&self, item: &T) -> ([u8; 24], Vec<u8>) {
+        let plain = Zeroizing::new(postcard::to_allocvec(item).expect("serialize log item"));
+        aead_encrypt(self.key.bytes(), &plain, b"commx-log").expect("seal log item")
+    }
+
+    fn open<T: DeserializeOwned>(&self, i: &Item) -> Option<T> {
+        let plain = aead_decrypt(self.key.bytes(), &i.nonce, &i.ct, b"commx-log").ok()?;
+        postcard::from_bytes(&plain).ok()
     }
 
     pub fn push<T: Serialize>(&mut self, item: &T) {
-        let plain = Zeroizing::new(postcard::to_allocvec(item).expect("serialize log item"));
-        let sealed = aead_encrypt(self.key.bytes(), &plain, b"commx-log").expect("seal log item");
-        self.items.push_back(sealed);
+        self.push_as(0, false, item);
+    }
+
+    pub fn push_as<T: Serialize>(&mut self, id: u64, minor: bool, item: &T) {
+        let (nonce, ct) = self.seal(item);
+        self.items.push_back(Item { id, minor, nonce, ct });
+        self.minors += minor as usize;
         while self.items.len() > self.cap {
-            self.items.pop_front();
+            let at = if self.minors > self.cap / 5 {
+                self.items.iter().position(|i| i.minor).unwrap_or(0)
+            } else {
+                0
+            };
+            if self.items.remove(at).is_some_and(|i| i.minor) {
+                self.minors -= 1;
+            }
         }
+    }
+
+    fn position(&self, id: u64) -> Option<usize> {
+        if id == 0 {
+            return None;
+        }
+        self.items.iter().rposition(|i| i.id == id)
+    }
+
+    pub fn get<T: DeserializeOwned>(&self, id: u64) -> Option<T> {
+        self.open(&self.items[self.position(id)?])
+    }
+
+    /// Replace the item with this id. False if it's gone.
+    pub fn replace<T: Serialize>(&mut self, id: u64, item: &T) -> bool {
+        let Some(at) = self.position(id) else { return false };
+        let (nonce, ct) = self.seal(item);
+        self.items[at].nonce = nonce;
+        self.items[at].ct = ct;
+        true
+    }
+
+    pub fn remove(&mut self, id: u64) -> bool {
+        let Some(i) = self.position(id).and_then(|at| self.items.remove(at)) else { return false };
+        self.minors -= i.minor as usize;
+        true
     }
 
     pub fn len(&self) -> usize {
@@ -200,13 +283,7 @@ impl SealedLog {
     pub fn tail<T: DeserializeOwned>(&self, max: usize, skip_from_end: usize) -> Vec<T> {
         let end = self.items.len().saturating_sub(skip_from_end);
         let start = end.saturating_sub(max);
-        self.items
-            .range(start..end)
-            .filter_map(|(n, ct)| {
-                let plain = aead_decrypt(self.key.bytes(), n, ct, b"commx-log").ok()?;
-                postcard::from_bytes(&plain).ok()
-            })
-            .collect()
+        self.items.range(start..end).filter_map(|i| self.open(i)).collect()
     }
 
     pub fn all<T: DeserializeOwned>(&self) -> Vec<T> {
@@ -219,18 +296,22 @@ impl SealedLog {
 pub struct ZLines<R> {
     inner: R,
     buf: Zeroizing<Vec<u8>>,
+    /// Bytes at the front already known to hold no newline.
+    scanned: usize,
     max: usize,
 }
 
 impl<R: tokio::io::AsyncRead + Unpin> ZLines<R> {
     pub fn new(inner: R, max: usize) -> Self {
-        Self { inner, buf: Zeroizing::new(Vec::new()), max }
+        Self { inner, buf: Zeroizing::new(Vec::new()), scanned: 0, max }
     }
 
     pub async fn next_line(&mut self) -> std::io::Result<Option<Zeroizing<Vec<u8>>>> {
         use tokio::io::AsyncReadExt;
         loop {
-            if let Some(i) = self.buf.iter().position(|b| *b == b'\n') {
+            if let Some(i) = self.buf[self.scanned..].iter().position(|b| *b == b'\n') {
+                let i = i + self.scanned;
+                self.scanned = 0;
                 let line = Zeroizing::new(self.buf[..i].to_vec());
                 let len = self.buf.len();
                 self.buf.copy_within(i + 1.., 0);
@@ -239,6 +320,7 @@ impl<R: tokio::io::AsyncRead + Unpin> ZLines<R> {
                 self.buf.truncate(rest);
                 return Ok(Some(line));
             }
+            self.scanned = self.buf.len();
             if self.buf.len() > self.max {
                 return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "line too long"));
             }
@@ -324,16 +406,59 @@ mod tests {
         assert_eq!(all, vec!["secret message 2", "secret message 3", "secret message 4"]);
         let tail: Vec<String> = log.tail(1, 1);
         assert_eq!(tail, vec!["secret message 3"]);
-        for (_, ct) in &log.items {
-            assert!(!ct.windows(6).any(|w| w == b"secret"));
+        for i in &log.items {
+            assert!(!i.ct.windows(6).any(|w| w == b"secret"));
         }
     }
 
     #[test]
+    fn notices_cannot_push_out_messages() {
+        let mut log = SealedLog::new(50);
+        for i in 1..=30u64 {
+            log.push_as(i, false, &format!("said {i}"));
+        }
+        for i in 0..1000 {
+            log.push_as(0, true, &format!("notice {i}"));
+        }
+        let all: Vec<String> = log.all();
+        assert_eq!(all.len(), 50);
+        assert_eq!(all.iter().filter(|l| l.starts_with("said")).count(), 30);
+        assert_eq!(all.last().unwrap(), "notice 999");
+        // Messages still push out messages.
+        for i in 31..=200u64 {
+            log.push_as(i, false, &format!("said {i}"));
+        }
+        assert_eq!(log.len(), 50);
+        assert!(log.get::<String>(1).is_none());
+        assert!(log.minors <= 10);
+    }
+
+    #[test]
+    fn items_can_be_replaced_and_removed_by_id() {
+        let mut log = SealedLog::new(10);
+        log.push_as(7, false, &"first".to_string());
+        log.push_as(0, true, &"notice".to_string());
+        assert!(log.replace(7, &"edited".to_string()));
+        assert_eq!(log.get::<String>(7).unwrap(), "edited");
+        assert!(log.remove(7));
+        assert!(!log.remove(7) && !log.replace(7, &"x".to_string()));
+        assert!(log.get::<String>(0).is_none(), "0 means no id");
+        assert_eq!(log.all::<String>(), vec!["notice"]);
+    }
+
+    #[test]
     fn wipe_zeroes() {
-        let mut v = vec![0xAAu8; 37];
-        unsafe { wipe(v.as_mut_ptr(), v.len()) };
-        assert!(v.iter().all(|b| *b == 0));
+        // Every alignment and length, and nothing outside the range.
+        for start in 0..16 {
+            for len in 0..=40 {
+                let mut v = [0xAAu8; 64];
+                unsafe { wipe(v.as_mut_ptr().add(start), len) };
+                for (i, b) in v.iter().enumerate() {
+                    let inside = (start..start + len).contains(&i);
+                    assert_eq!(*b == 0, inside, "start {start}, len {len}, byte {i}");
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -344,7 +469,9 @@ mod tests {
         assert_eq!(&**z.next_line().await.unwrap().unwrap(), b"two");
         assert!(z.next_line().await.unwrap().is_none());
     }
+
     #[cfg(unix)]
+    #[cfg_attr(miri, ignore = "real process limits")]
     #[test]
     fn harden_disables_core_dumps() {
         let failed = harden_process();

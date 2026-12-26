@@ -10,10 +10,20 @@ const MAX_FILE = 256 * 1024 * 1024;
 // voice is held back (the member drops stale frames) above MEDIA_LIMIT.
 const BULK_FILL = 256 * 1024;
 const MEDIA_LIMIT = 512 * 1024;
+const WS_SLICE = 64 * 1024; // largest single WebSocket message
+const MAX_LINES = 500; // like every other client
+const QUICK = ["👍", "❤️", "😂", "😮", "😢", "🎉"];
 
 // The invite rides in the URL fragment (never sent to any server). Read it,
 // then erase it from the address bar and history.
-const invite = decodeURIComponent(location.hash.slice(1)).trim();
+const invite = (() => {
+  const raw = location.hash.slice(1);
+  try {
+    return decodeURIComponent(raw).trim();
+  } catch (_) {
+    return raw.trim(); // a stray % (invites have none)
+  }
+})();
 history.replaceState(null, '', location.pathname);
 
 let member = null;
@@ -23,6 +33,9 @@ let call = null; // { participants, joined } from the member, or null
 let audio = null; // live audio pipeline while we're in a call
 let audioStarting = false; // startAudio() in flight: never run two pipelines
 let bulkTimer = null;
+let replyTo = 0; // id of the line being answered
+let editing = 0; // id of our own line being changed
+const shown = new Map(); // line id -> { li, line }
 
 function setStatus(text, bad = false) {
   $('status').textContent = text;
@@ -49,7 +62,84 @@ function note(text) {
   addLine({ system: true, text, ts_min: Date.now() / 60000 });
 }
 
+function action(label, title, fn) {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = 'act';
+  b.textContent = label;
+  b.title = title;
+  b.setAttribute('aria-label', title);
+  b.addEventListener('click', () => {
+    try {
+      fn();
+    } catch (err) {
+      note(String(err.message || err));
+    }
+    pump();
+  });
+  return b;
+}
+
+function setDraft(kind, e) {
+  replyTo = kind === 'reply' ? e.id : 0;
+  editing = kind === 'edit' ? e.id : 0;
+  const bar = $('draft-bar');
+  bar.hidden = !kind;
+  $('draft-what').textContent = !kind
+    ? ''
+    : kind === 'edit' ? 'editing your message' : `replying to ${e.from}: ${e.text.slice(0, 60)}`;
+  if (kind === 'edit') $('msg').value = e.text;
+  $('msg').focus();
+}
+
+function actions(e) {
+  const box = document.createElement('span');
+  box.className = 'acts';
+  box.append(action('↩', 'Reply', () => setDraft('reply', e)));
+  for (const q of QUICK) box.append(action(q, `React with ${q}`, () => member && member.react(e.id, q)));
+  if (e.mine) {
+    box.append(action('✎', 'Edit', () => setDraft('edit', e)));
+    box.append(action('✕', 'Delete for everyone here', () => member && member.delete_line(e.id)));
+  }
+  return box;
+}
+
 function addLine(e) {
+  const box = $('lines');
+  const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+  const li = renderLine(e);
+  box.append(li);
+  if (e.id) shown.set(e.id, { li, line: e });
+  while (box.children.length > MAX_LINES) {
+    const old = box.firstElementChild;
+    for (const [id, s] of shown) {
+      if (s.li === old) {
+        shown.delete(id);
+        break;
+      }
+    }
+    old.remove();
+  }
+  if (atBottom) box.scrollTop = box.scrollHeight;
+}
+
+function changeLine(e) {
+  const s = shown.get(e.id);
+  if (!s) return;
+  const li = renderLine(e);
+  s.li.replaceWith(li);
+  shown.set(e.id, { li, line: e });
+}
+
+function removeLine(id) {
+  const s = shown.get(id);
+  if (!s) return;
+  s.li.remove();
+  shown.delete(id);
+  if (id === replyTo || id === editing) setDraft('');
+}
+
+function renderLine(e) {
   const li = document.createElement('li');
   const ts = document.createElement('span');
   ts.className = 'ts';
@@ -65,14 +155,32 @@ function addLine(e) {
     who.className = 'who' + (e.mine ? ' mine' : '');
     if (!e.mine) who.style.setProperty('color', colorFor(e.from));
     who.textContent = e.from;
+    if (e.reply) {
+      const q = document.createElement('div');
+      q.className = 'quote';
+      q.textContent = '┃ ' + e.reply;
+      li.prepend(q);
+    }
     const t = document.createElement('span');
+    t.className = 'text';
     t.textContent = e.text;
     li.append(who, t);
+    const extra = [e.edited ? '(edited)' : '', e.ttl_secs ? '⏱' : ''].filter(Boolean).join(' ');
+    if (extra) {
+      const x = document.createElement('span');
+      x.className = 'dim small-text';
+      x.textContent = ' ' + extra;
+      li.append(x);
+    }
+    if (e.reactions && e.reactions.length) {
+      const r = document.createElement('div');
+      r.className = 'reactions';
+      r.textContent = e.reactions.join('  ');
+      li.append(r);
+    }
+    if (e.id) li.append(actions(e));
   }
-  const box = $('lines');
-  const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
-  box.append(li);
-  if (atBottom) box.scrollTop = box.scrollHeight;
+  return li;
 }
 
 function renderFiles(list) {
@@ -127,6 +235,9 @@ function renderCall() {
 function wipe() {
   // Drop everything this page showed about the room.
   $('lines').replaceChildren();
+  shown.clear();
+  setDraft('');
+  $('msg').value = '';
   $('files').replaceChildren();
   $('members').textContent = '';
   $('room-name').textContent = '';
@@ -179,6 +290,12 @@ function handle(e) {
       $('room-name').textContent = (e.is_dm ? '@' : '#') + e.name;
       $('room-meta').textContent =
         `host ${e.host} [${e.host_fp}] · kill switch: ${e.kill_mode}, ${e.grace_secs}s · you are ${e.me} [${e.fp}]`;
+      if (e.ttl_secs) note(`messages here disappear after ${e.ttl_secs}s`);
+      if (e.announce_only) {
+        note('only the host can write in this room');
+        $('send-form').hidden = true;
+        $('call-btn').hidden = true;
+      }
       renderCall();
       $('msg').focus();
       break;
@@ -187,6 +304,12 @@ function handle(e) {
       break;
     case 'line':
       addLine(e);
+      break;
+    case 'line_changed':
+      changeLine(e);
+      break;
+    case 'line_gone':
+      removeLine(e.id);
       break;
     case 'files':
       renderFiles(e.list);
@@ -217,7 +340,7 @@ function pump() {
     const buffered = ws.bufferedAmount;
     const budget = buffered < BULK_FILL ? BULK_FILL - buffered : 0;
     const out = member.outgoing(buffered < MEDIA_LIMIT, budget);
-    if (out.length) ws.send(out);
+    for (let i = 0; i < out.length; i += WS_SLICE) ws.send(out.subarray(i, i + WS_SLICE));
   }
   const m = member;
   for (const e of JSON.parse(m.events())) handle(e);
@@ -268,6 +391,7 @@ async function startAudio() {
     error: (err) => note('microphone encoder failed: ' + err.message),
   });
   a.encoder.configure(encoderConfig());
+  a.reorder = new Map(); // name -> { next, held: Map(seq -> opus) }
   // Continuous: muted still sends (silent) frames, so nobody learns when you talk.
   a.capture.port.onmessage = (ev) => {
     if (audio !== a || a.encoder.state !== 'configured') return;
@@ -323,11 +447,41 @@ function playFrames(buf) {
     const len = view.getUint16(i + 8, true);
     const opus = buf.slice(i + 10, i + 10 + len);
     i += 10 + len;
-    if (!len) continue;
-    try {
-      decoderFor(name).decode(new EncodedAudioChunk({ type: 'key', timestamp: seq * 20000, data: opus }));
-    } catch (_) {}
+    inOrder(name, seq, opus);
   }
+}
+
+// Voice can arrive out of order. Hold up to three frames for a missing one,
+// then play a short fade instead of it (the player does that on 'lost').
+const HOLD = 3;
+function inOrder(name, seq, opus) {
+  let r = audio.reorder.get(name);
+  // New speaker, or far from where we were (they left and came back).
+  if (!r || Math.abs(seq - r.next) > 50) {
+    r = { next: seq, held: new Map() };
+    audio.reorder.set(name, r);
+  }
+  if (seq < r.next) return; // too late
+  r.held.set(seq, opus);
+  while (r.held.size) {
+    const f = r.held.get(r.next);
+    if (f) {
+      r.held.delete(r.next);
+      play(name, r.next, f);
+    } else if (r.held.size > HOLD) {
+      audio.player.port.postMessage({ name, lost: true });
+    } else {
+      break;
+    }
+    r.next++;
+  }
+}
+
+function play(name, seq, opus) {
+  if (!opus.length) return;
+  try {
+    decoderFor(name).decode(new EncodedAudioChunk({ type: 'key', timestamp: seq * 20000, data: opus }));
+  } catch (_) {}
 }
 
 function stopAudio() {
@@ -417,13 +571,34 @@ async function main() {
     const text = $('msg').value;
     if (!text.trim() || !member) return;
     try {
-      member.send_text(text);
+      if (editing) member.edit(editing, text);
+      else member.send_text(text, replyTo);
       $('msg').value = '';
+      setDraft('');
     } catch (err) {
       note(String(err.message || err));
     }
     pump();
   });
+  // Enter sends, Shift+Enter starts a new line, Escape drops a reply or edit.
+  $('msg').addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) {
+      ev.preventDefault();
+      $('send-form').requestSubmit();
+    } else if (ev.key === 'Escape' && (replyTo || editing)) {
+      if (editing) $('msg').value = '';
+      setDraft('');
+    }
+  });
+  $('draft-cancel').addEventListener('click', () => {
+    if (editing) $('msg').value = '';
+    setDraft('');
+  });
+  setInterval(() => {
+    if (!member) return;
+    member.tick();
+    pump();
+  }, 1000);
   $('file-btn').addEventListener('click', () => $('file-input').click());
   $('file-input').addEventListener('change', async () => {
     const f = $('file-input').files[0];

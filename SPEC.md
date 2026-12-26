@@ -1,6 +1,8 @@
 # commx protocol
 
-**Status:** draft 0, describing commx v0.4.0 as built. Not frozen.
+**Status:** draft 1, describing protocol version 4 (commx v0.7.0 plus
+unreleased changes) as built. Not frozen. Version 4 does not talk to
+version 3: every node in a room must be updated together.
 
 This document specifies the network protocol commx nodes speak to each other:
 transport, joining, the room chain, keys, liveness and the kill switch, files
@@ -26,8 +28,8 @@ depends on are connected, and it is destroyed, not archived, when they leave.
 2. **Transcript integrity without consensus.** One node (the host) sequences
    the room. Every entry is signed by its author and by the host and linked by
    hash, so the host can relay and order but not forge, edit, reorder or
-   silently drop entries out of a member's view (see OPEN-1 and OPEN-2 for
-   what it *can* still do).
+   silently drop entries out of a member's view (see OPEN-1 for what it *can*
+   still do).
 3. **Nothing to recover.** Keys, chain and plaintext live only in memory. When
    a room ends, every node drops its keys; there is no history to subpoena,
    sync or restore.
@@ -43,9 +45,9 @@ whatever it was shown.
 
 - **Alias.** A named identity: an Ed25519 signing key and an X25519 key
   agreement key, generated independently. Two aliases share no key material.
-- **Node.** A running daemon. Each run generates a fresh Noise static key (the
+- **Node.** A running daemon. Every connection uses a fresh Noise static key (the
   *node key*), never stored, so the transport layer can't link a node's
-  aliases or sessions.
+  aliases, rooms or sessions.
 - **Room.** A random 16-byte `room_id`, a config, a member list, a room key,
   and a chain. Exactly one member is the **host**: the room's creator, who
   accepts connections, sequences the chain and relays traffic. Every other
@@ -83,6 +85,7 @@ in field declaration order:
 - `u8`: one raw byte. `u16`, `u32`, `u64`: unsigned LEB128 varint.
 - `bool`: one byte, `0` or `1`.
 - `[u8; N]`: N raw bytes, no length.
+- `Option<T>`: one byte `0`, or `1` followed by the value.
 - `Vec<T>`, `String`, `&str`: varint length, then the elements (UTF-8 for
   strings).
 - Tuples and structs: fields concatenated, no tags.
@@ -121,29 +124,46 @@ must match a key someone else already has).
 whitespace or control characters and have no leading or trailing spaces. A
 room name MUST be 1–48 bytes under the same rules, except that it may contain
 spaces. A host MUST refuse a joiner whose name equals an existing member's,
-case-insensitively. Receivers MUST neutralize control and formatting characters (including
+case-insensitively. An alias also MUST NOT mix scripts (Latin with Cyrillic, say) or contain
+invisible characters, and a host MUST refuse one that looks like an existing
+member's (Unicode TR39 skeleton). Receivers MUST neutralize control and formatting characters (including
 bidi overrides) in every displayed string a peer supplied.
+
+**Safety number.** Two members can compare one number instead of two
+fingerprints. It is the same for both:
+
+```
+m       = the two (sign_pk || dh_pk), smaller first, concatenated
+h       = BLAKE3_derive_key("commx safety number v1", m)
+display = for i in 0..6: decimal(BE40(h[5i .. 5i+5]) mod 100000), five digits
+```
 
 ## 6. Invites
 
 ```
-Invite { addr: String, host: PublicIdentity, room_id: [u8; 16], token: [u8; 16] }
+Invite { addr: String, host: PublicIdentity, room_id: [u8; 16], token: [u8; 16], onion_key: Option<[u8; 32]> }
 code = prefix || base32_lower(postcard(Invite))
 ```
 
 - `addr` is `host:port`: a direct address, or `<onion>.onion:4700` for Tor.
 - `host` pins the host's alias keys. A joiner MUST abort if the host proves
   any other identity.
+- `onion_key` (Tor only) is the X25519 private key for the onion service's
+  client authorization. Without it, a leaked onion address can't even be
+  connected to. All of a room's invites carry the same one.
 - The body is decoded case-insensitively. Whitespace around the code is
   ignored.
 
 | prefix | kind | rules |
 |---|---|---|
-| `cx1:` | single-use | The host accepts `token` once, within 10 minutes of issuing it. |
+| `cx1:` | single-use | The host accepts `token` as often as it chose when issuing it (once by default), until it expires (10 minutes by default). |
 | `cx2:` | password | Reusable until the room ends or the host revokes or replaces it. Useless without the password (§9.2). The body has the same format as `cx1:`. |
 
 A host keeps at most one `cx2:` invite per room. Issuing a new one revokes
 the old one. DMs MUST NOT have a `cx2:` invite.
+
+**App link.** `commx:<code>` opens the code in an installed app, and is what
+QR codes hold. An app MUST ask before joining.
 
 **Web link.** A host serving the browser client (§7.3) MAY also publish
 `http(s)://<addr>/#<code>`. The code rides in the URL fragment, which browsers
@@ -161,7 +181,7 @@ frame = BE32(len) || bytes      ; len ≤ 65535
 ```
 
 The dialer is the Noise initiator. The handshake is `XX` with prologue
-`"commx-noise-v3"`, using each side's node key as static key, plus an
+`"commx-noise-v4"`, using each side's node key as static key, plus an
 ML-KEM-768 (FIPS 203) exchange carried in the payloads, which makes the
 channel **hybrid post-quantum**:
 
@@ -226,7 +246,7 @@ from **channel binding**: aliases sign the handshake hash `h`.
 
 ```
 channel_binding(h, role) = "commx-chan-v1:" || role || ":" || h
-role ∈ { "member", "host", "invite-password" }
+role ∈ { "member", "host", "invite-password", "resume" }
 ```
 
 A signature or proof over `channel_binding(h, …)` is valid only on the
@@ -239,7 +259,11 @@ Tor). A dialer gives up if the first reply hasn't arrived within 10 s.
 ### 7.2 Tor
 
 In Tor mode, a host publishes one fresh v3 onion service per room (virtual
-port 4700) and removes it when the room ends. A node in Tor mode MUST refuse
+port 4700) and removes it when the room ends. The service requires client
+authorization (`onion_key`, §6) and turns on Tor's proof-of-work defence
+where the tor binary supports it.
+A room MUST answer only on its own address: asking for it on another room's
+onion gets the same reply as a made-up invite, or the two could be linked. A node in Tor mode MUST refuse
 to dial non-onion addresses, MUST NOT resolve onion names through the system
 resolver, and MUST NOT open the UDP path (§13.4).
 
@@ -269,8 +293,8 @@ fingerprint is shown next to the invite, to be compared out of band.
 
 | # | variant | direction | fields |
 |---|---|---|---|
-| 0 | `JoinReq` | M→H | `room_id`, `token: [16]`, `member: MemberInfo`, `sig` |
-| 1 | `JoinOk` | H→M | `cfg: RoomConfig`, `host: MemberInfo`, `host_sig`, `epoch: u32`, `sealed_key: Sealed`, `members: Vec<MemberInfo>`, `next_seq: u64`, `head: [32]` |
+| 0 | `JoinReq` | M→H | `caps: Caps`, `room_id`, `token: [16]`, `member: MemberInfo`, `sig` |
+| 1 | `JoinOk` | H→M | `caps: Caps`, `cfg: RoomConfig`, `host: MemberInfo`, `host_sig`, `epoch: u32`, `sealed_key: Sealed`, `members: Vec<MemberInfo>`, `next_seq: u64`, `head: [32]` |
 | 2 | `JoinDenied` | H→M | `reason: String` |
 | 3 | `Submit` | M→H | `Payload` (§10.1) |
 | 4 | `Block` | H→M | `Block` (§10.1) |
@@ -282,8 +306,14 @@ fingerprint is shown next to the invite, to be compared out of band.
 | 10 | `Leave` | M→H | `room_id` |
 | 11 | `JoinHello` | M→H | `room_id`, `token: [16]` |
 | 12 | `HostProof` | H→M | `host: MemberInfo`, `sig` |
-| 13 | `JoinReqPw` | M→H | `room_id`, `token: [16]`, `member: MemberInfo`, `sig`, `proof: [32]` |
+| 13 | `JoinReqPw` | M→H | `caps: Caps`, `room_id`, `token: [16]`, `member: MemberInfo`, `sig`, `proof: [32]` |
 | 14 | `RadioGo` | H→M | `room_id`, `head: [32]`, `grace_secs: u64`, `hour: u32`, `pair_key: [32]`, `sig` (§18.2) |
+| 15 | `Refused` | H→M | `author_sig`, `reason: String` (§10.3) |
+| 16 | `Removed` | H→M | `room_id`, `reason: String` (§9.4) |
+| 17 | `CallInfo` | H→M | `call_id: [16]`, `epoch: u32`, `nonce: [24]`, `ct`, `participants: Vec<[32]>` (§13.2) |
+| 18 | `JoinWait` | H→M | (none) (§9.3) |
+| 19 | `Resume` | M→H | `room_id`, `member: [32]`, `next_seq: u64`, `sig` (§12.4) |
+| 20 | `ResumeOk` | H→M | `host_sig` (§12.4) |
 
 Signatures (`sig`, `host_sig`) are `Vec<u8>` holding 64 bytes. A node MUST
 ignore messages that make no sense for the peer's role (for example a
@@ -293,7 +323,9 @@ A connection carries one room. To be in several rooms, a node opens one
 connection per room.
 
 ```
-RoomConfig { name: String, kill_mode: KillMode, grace_secs: u64, is_dm: bool }
+RoomConfig { name: String, kill_mode: KillMode, grace_secs: u64, is_dm: bool,
+             announce_only: bool, ttl_secs: Option<u32>, max_age_secs: Option<u64>, resume: bool }
+Caps       { proto: u16, features: u64 }        ; proto = 4, no feature bits defined yet
 KillMode   = HostOnly (0) | AnyMember (1)
 Sealed     { eph_pk: [32], nonce: [24], ct: Vec<u8> }
 ```
@@ -305,8 +337,9 @@ Sealed     { eph_pk: [32], nonce: [24], ct: Vec<u8> }
 ```
 M: dial addr, Noise XX → h
 M → H  JoinReq { room_id, token, member, sig = Sign_M(channel_binding(h, "member")) }
-H:     check token (unused, unexpired, this room); consume it
+H:     check token (uses left, unexpired, this room); room not locked; member not banned
 H:     verify sig with member.id.sign_pk; check name rules; DM not full; not already a member
+H:     take one use off the token
 H:     sequence Block(Body::Join { member })   (seen by existing members)
 H → M  JoinOk { cfg, host, host_sig = Sign_H(channel_binding(h, "host")),
                 epoch, sealed_key = seal_to(member.dh_pk, room_key[epoch]),
@@ -315,17 +348,20 @@ M:     require host.id == invite.host and host_sig valid; else abort
 M:     open sealed_key; resume chain at (next_seq, head)
 ```
 
-The host consumes the token before the other checks, so a failed attempt
-burns it. On any failure the host sends `JoinDenied { reason }` and closes.
+A failed attempt doesn't use up the token: only someone who has it gets that
+far, and otherwise a typo in a name would cost the invite. On any failure the host sends `JoinDenied { reason }` and closes.
 Joiners MUST sanitize `reason` before showing it.
 
 The joiner never sees the room's earlier blocks, and `next_seq` already
 accounts for its own `Join` block.
 
-> **OPEN-3.** `cfg`, `members` and `head` in `JoinOk` are trusted because the
-> channel is bound to the host. They are not committed to anything other
-> members can check, so a hostile host can tell different members different
-> kill modes, grace periods or member lists. See §16.
+`cfg` is committed to by everything signed afterwards (`room_ctx`, §10.1).
+Members MUST refuse a `grace_secs` over one hour: past that, the kill switch
+isn't one.
+
+> **OPEN-3.** `members` and `head` in `JoinOk` are trusted because the channel
+> is bound to the host. A wrong `head` shows as soon as anyone else speaks; a
+> wrong member list doesn't.
 
 ### 9.2 Password invite (`cx2:`)
 
@@ -364,24 +400,49 @@ H:     then as §9.1 from "verify sig"
 > Anyone holding the code but not the password can keep the invite paused
 > forever. The remedy is a new `cx2:` invite (new token).
 
+### 9.3 Approval
+
+A host MAY let people in by hand. After every check of §9.1 or §9.2 has
+passed, it sends `JoinWait` and asks its user, showing the joiner's name and
+fingerprint. The checks run again when the answer comes. No answer within
+5 minutes is a no.
+
+### 9.4 Removal
+
+A host MAY remove a member at any time: it sends them `Removed { reason }`,
+closes the connection, and appends `Leave` and `KeyRotate` as if they had
+dropped (§12.2), in `AnyMember` rooms too. It MAY remember the key and
+refuse it for the rest of the room. An alias costs nothing, so a ban only
+means something together with approval, or once no invite is open.
+
 ## 10. The room chain
 
 ### 10.1 Payloads and blocks
 
 ```
-Payload { room_id: [16], author: [32] (sign_pk), epoch: u32, ts_min: u64, body: Body, author_sig: Vec<u8> }
+Payload { room_id: [16], author: [32] (sign_pk), epoch: u32, ts_min: u64,
+          seen_seq: u64, seen_head: [32], body: Body, author_sig: Vec<u8> }
 Block   { seq: u64, prev_hash: [32], payload: Payload, host_sig: Vec<u8> }
 
-author_sig = Sign_author(postcard(("commx-payload-v1", room_id, author, epoch, ts_min, body)))
-host_sig   = Sign_host(postcard(("commx-block-v1", seq, prev_hash, payload)))   ; payload incl. author_sig
+room_ctx   = BLAKE3_derive_key("commx room settings v1", postcard(RoomConfig))
+author_sig = Sign_author(postcard(("commx-payload-v2", room_ctx, room_id, author, epoch, ts_min,
+                                   seen_seq, seen_head, body)))
+host_sig   = Sign_host(postcard(("commx-block-v2", seq, prev_hash, payload)))   ; payload incl. author_sig
 block_hash = BLAKE3(postcard(Block))
 ```
 
 `ts_min` is Unix time in whole minutes, coarsened to leak less timing. It is
-chosen by the author and is not checked.
+chosen by the author. Receivers SHOULD show their own time instead when it is
+more than 10 minutes off, and say so once per member.
+
+`room_ctx` isn't sent. Everyone computes it from the settings they were given,
+so if a host tells members different kill modes, none of their signatures
+verify for each other.
+
+`(seen_seq, seen_head)` is the author's `(next_seq, head)` when writing.
 
 The chain starts with `seq = 0` and `prev_hash = 0^32`. There is no genesis
-block (OPEN-3). Each block's `prev_hash` is the previous block's
+block; `room_ctx` does that job. Each block's `prev_hash` is the previous block's
 `block_hash`.
 
 **Member verification.** A member holds only `(next_seq, head)`. For each
@@ -391,16 +452,23 @@ block (OPEN-3). Each block's `prev_hash` is the previous block's
 2. `seq == next_seq` (no gaps, replays or reorders),
 3. `prev_hash == head`,
 4. `host_sig` verifies under the host's `sign_pk` from the invite,
-5. `author_sig` verifies under `payload.author`,
+5. `author_sig` verifies under `payload.author`, with the member's own
+   `room_ctx`,
+6. `seen_seq` is at most its own `next_seq` and at most 1024 behind it, and
+   `seen_head` is the head the member itself had at `seen_seq` (if it was
+   there; someone who joined later can't compare),
+7. `author_sig` hasn't been in the chain before (within that window),
 
 then set `head = block_hash`, `next_seq += 1`, and interpret the body
 (§10.2). A failure at any step, or while interpreting the body, means the
 host is misbehaving: the member MUST nuke the room (§12.3). Blocks are not
 retained after they've been applied.
 
-> **OPEN-2.** Verification is per member. Nothing stops a host from showing
-> different members different blocks at the same `seq` (equivocation). Each
-> view is internally consistent, and members never compare heads.
+Checks 6 and 7 are what stop **equivocation** and **replay**. A host can show
+two members different blocks at the same `seq`, but the first message written
+on one side of the split fails check 6 on the other. Members keep the last
+1024 heads for this, and no blocks. The host runs the same checks before
+sequencing a submission.
 
 ### 10.2 Bodies
 
@@ -421,18 +489,36 @@ host-only body from anyone else, is an integrity failure.
 **Message content.**
 
 ```
-plaintext = postcard(ChatPlain { text: String })   ; text ≤ 8 KiB
+plaintext = postcard(ChatPlain)
+ChatPlain = Text { text: String, reply_to: Option<u64>, ttl_secs: Option<u32> }   (0)
+          | React { target: u64, emoji: String }                                  (1)
+          | Edit { target: u64, text: String }                                    (2)
+          | Delete { target: u64 }                                                (3)
 aad       = room_id || BE32(epoch) || author
 ct        = XChaCha20-Poly1305(room_key[epoch], nonce, plaintext, aad)
 ```
+
+`text` is at most 8 KiB and `emoji` at most 32 bytes. `reply_to` and `target`
+are the `seq` of an earlier `Msg` block. `React` toggles: the same emoji again
+takes it back. Receivers MUST ignore an `Edit` or `Delete` by anyone but the
+author of the target, and any action on a line they don't have.
+
+A message is forgotten `ttl_secs` after it arrives (the shorter of its own and
+the room's). Like nuking, deleting and expiring are requests: an honest client
+follows them, and a modified one keeps what it was shown.
+
+In a room with `announce_only`, the host refuses every submission. It ends a
+room with `max_age_secs` that long after creating it.
 
 ### 10.3 Host acceptance
 
 A member sends `Submit(payload)`. The host MUST sequence it only if
 `room_id` matches, `author` is the alias authenticated on that connection,
 `author_sig` is valid, the body is `Msg`, `File` or `Call`, and it decrypts
-under the stated epoch (and, for `File`, `file_id` is new). Otherwise the
-host drops it silently. Checking decryption keeps one broken member from
+under the stated epoch (and, for `File`, `file_id` is new). The sealed part
+MUST be no larger than an honest client makes it (text 8 KiB + 64 bytes,
+`FileMeta` 2048, `CallMeta` 128), and a `Call` MUST NOT replace a running
+one. Otherwise the host answers `Refused { author_sig, reason }`. Checking decryption keeps one broken member from
 tripping every other member's integrity check.
 
 The host rate-limits submissions per member (token bucket: 5/s, burst 20).
@@ -448,8 +534,9 @@ applied as normal. Members track signatures only, never content, and at most
 64 at a time. Browsers check on each host `Heartbeat` (at most 5 s apart)
 rather than on a timer, since background tabs throttle timers.
 
-This makes drops visible to the author, not impossible, and other members
-can't tell (OPEN-1). The host's rate limit drops too and reads the same.
+A `Refused` ends the wait: the author is shown the reason. This makes drops
+visible to the author, not impossible, and other members can't tell
+(OPEN-1).
 
 ## 11. Room keys
 
@@ -461,21 +548,24 @@ The room key is 32 random bytes, numbered by `epoch` (starting at 0).
 e        = fresh X25519 key pair
 shared   = X25519(e.sk, recipient_dh_pk)
 k        = BLAKE3_derive_key("commx seal v1", shared || e.pk || recipient_dh_pk)
-Sealed   = { eph_pk: e.pk, nonce, ct = XChaCha20-Poly1305(k, nonce, plaintext, aad = "commx-sealed") }
+Sealed   = { eph_pk: e.pk, nonce, ct = XChaCha20-Poly1305(k, nonce, plaintext, aad = "commx-sealed-v2:" || ctx) }
 ```
+
+`ctx` says what the box is for. For a room key it is
+`"room-key:" || room_id || BE32(epoch)`, so a box can't be passed off as
+another room's or another epoch's.
 
 **Rotation.** When the host removes a member in a `HostOnly` room, it
 appends `Leave { sign_pk }`, then `KeyRotate { new_epoch = epoch + 1,
 sealed }`, with the new key sealed to every remaining member except itself.
 A member MUST find its own entry or treat the block as an integrity failure.
+The host also rotates, with no `Leave`, once a key is an hour old or has
+sealed 1000 messages.
 Nodes keep the current epoch's key and the one before it (for messages in
 flight) and wipe older ones.
 
-> **OPEN-5.** Keys change only on removal. Within an epoch there is no
-> forward secrecy: one key decrypts every message since the last removal.
->
-> **OPEN-6.** The sealed box's AAD is a constant. It isn't bound to the room,
-> epoch or purpose.
+> **OPEN-5.** Within an epoch there is no forward secrecy: one key decrypts
+> every message since the last rotation.
 
 ## 12. Liveness and the kill switch
 
@@ -487,7 +577,8 @@ proof of life. A peer is **down** when nothing has arrived from it for more
 than `grace_secs` (default 15, minimum 2), when its connection closes, or
 when its outgoing queue overflows (it can't keep up).
 
-A node that detects a gap in its own wall clock (system sleep) longer than
+A node that finds it was asleep (measured with a clock that keeps running in
+sleep and that nobody can set, not the wall clock) for longer than
 `grace_secs` MUST treat all its rooms as already dead and nuke them locally.
 Its peers will have done the same.
 
@@ -513,6 +604,24 @@ room, and only with a valid signature. To nuke, a node wipes every key (room,
 file, call), chain state, plaintext and invite for the room, deletes its
 temporary file blobs, and closes the room's connections. A room id is never
 reused, so a nuke signature can't be replayed against anything else.
+
+### 12.4 Coming back
+
+With `resume` set, a closed connection isn't a drop yet. The member has the
+grace window to open a new one:
+
+```
+M: dial addr, Noise XX → h
+M → H  Resume { room_id, member = sign_pk, next_seq, sig = Sign_M(channel_binding(h, "resume") || room_id || BE64(next_seq)) }
+H → M  ResumeOk { host_sig = Sign_H(channel_binding(h, "host")) }
+H → M  the blocks from next_seq on, then CallInfo if a call is running
+```
+
+The member MUST check `host_sig`, and the blocks go through §10.1 as always,
+so nothing can be slipped in. The host keeps its last 256 blocks for this; a
+member who missed more is told so and is out. Anyone not back in time has
+dropped. The setting is off by default, and the room says when it's on:
+within the window a broken connection and a killed node look the same.
 
 ## 13. Files and calls
 
@@ -559,18 +668,18 @@ Call.ct   = XChaCha20-Poly1305(room_key[epoch], nonce, postcard(CallMeta),
                                aad = room_id || BE32(epoch) || author || "call" || call_id)
 ```
 
-A sequenced `Call` block replaces any running call. Its author is the first
-participant.
+The author of a `Call` block is the first participant. There is one call at a
+time.
+
+**Joining the room mid-call.** The host seals the running call's `CallMeta` to
+new members in `CallInfo`, under the current room key, with itself as the
+author in the AAD, and lists the participants.
 
 **Roster.** A member sends `CallPresence { call_id, member = its own
 sign_pk, joined }`. The host accepts presence only about the sender itself,
 updates the roster, and rebroadcasts the change. Members take roster updates
 only from the host. The host removes participants whose connection drops.
 The call ends when its roster is empty.
-
-> **OPEN-7.** Someone who joins the room while a call is running never learns
-> its key (it's in a block from before they joined). They can't take part
-> until a new call starts.
 
 ### 13.3 Voice frames
 
@@ -616,7 +725,8 @@ UdpMsg    = Ping (0) | Pong (1) | Voice(WireMsg::Voice) (2)        ; datagram �
 
 - **Ratchet.** A sender moves to `K[n+1]` after 512 datagrams or 30 s and
   erases `K[n]`. A receiver keeps its current and previous key, follows a
-  sender forward by at most 64 steps, and commits the new keys only after a
+  sender forward by at most 4096 steps (more than 4 at most once a second,
+  since anyone can ask for that work), and commits the new keys only after a
   datagram under them authenticates. A key taken from a running node opens at
   most about a minute of recorded datagrams.
 - **Version 1** keyed this layer from `h`, which an eavesdropper on the TCP
@@ -636,11 +746,16 @@ UdpMsg    = Ping (0) | Pong (1) | Voice(WireMsg::Voice) (2)        ; datagram �
 | frame | 65535 bytes (plaintext 65519) |
 | chat text | 8 KiB |
 | file | 256 MiB, 32 KiB chunks |
-| `cx1:` invite lifetime | 10 min, single use |
+| `cx1:` invite | 10 min and one use by default; 10 s – 7 days, 1 – 255 uses |
+| members in a room | 255, host included |
 | password failures | 5 per 10 min, then the invite pauses |
 | submissions per member | 5/s, burst 20 |
+| call joins and leaves per member | 1/s, burst 10 |
+| unauthenticated connections | 64, at most 8 from one IP address |
+| waiting for approval | 16 people, 5 min |
+| files held per room | 2 GiB, 1 GiB from one member |
 | voice frames per sender | 60/s |
-| grace window | ≥ 2 s, default 15 s |
+| grace window | 2 s – 1 h, default 15 s (radio: up to 24 h) |
 | alias / room name | 32 / 48 bytes |
 
 ## 15. Security properties
@@ -665,14 +780,15 @@ the following:
   or aborts.
 - **Member authentication**: the host knows which alias is on each
   connection, and every entry is signed by its author.
-- **No forgery or tampering by the host**: it can't fabricate, alter, reorder
-  or splice entries in a member's view without that member detecting it and
-  nuking.
+- **No forgery or tampering by the host**: it can't fabricate, alter, reorder,
+  replay or splice entries in a member's view without that member detecting it
+  and nuking. It can't keep two versions of the room, or two versions of its
+  settings, past the first message that crosses them.
 - **Removal**: after `Leave` + `KeyRotate`, a removed member can't decrypt
   new entries.
 - **Password secrecy** for `cx2:` invites against everyone but the host.
 - **Unlinkability**: separate aliases share no keys, and node keys change
-  every run. Tor mode adds network-level unlinkability.
+  with every connection. Tor mode adds network-level unlinkability.
 - **No persistent state**: nothing about a room is ever written to storage,
   except temporary encrypted file blobs whose keys are in memory only.
 
@@ -684,7 +800,7 @@ What the protocol does **not** provide:
   exact sizes, but who talks to whom (outside Tor), when and how much still
   show.
 - **Censorship resistance against the host.** It can drop submissions
-  (OPEN-1; the author is warned, §10.3) and equivocate (OPEN-2).
+  (OPEN-1; the author is warned, §10.3).
 - **Deletion by a modified client.** The kill switch is cooperative.
 - **Availability.** The kill switch is a denial of service by design: in
   `AnyMember`, anyone can end the room by disconnecting.
@@ -696,27 +812,27 @@ decisions.
 
 | id | issue | proposed fix |
 |---|---|---|
-| OPEN-1 | **Drops.** A host can discard valid submissions. | *Partly addressed:* authors watch for their own payload (by `author_sig`) to come back in a block and warn after 10 s (§10.3). Still open: other members can't tell, and the author can't prove the drop to them. A host-signed receipt per `Submit` would give the author that proof. |
-| OPEN-2 | **Equivocation.** The host can send different blocks at the same `seq` to different members. | Add `seen: (seq, head)` to `Payload`, covered by `author_sig`. Every member checks other members' `seen` against its own history of heads (kept as a short window of hashes), and nukes on a mismatch. The host can then only hide a fork from members who never speak. |
-| OPEN-3 | **Room config and snapshot not committed.** `cfg`, `members`, `next_seq` and `head` in `JoinOk` are taken on the host's word. The kill mode, the core of the thesis, is not signed into anything other members can compare. | Add a genesis block (`Body::Genesis { cfg }`, seq 0) and send the joiner a host-signed `(room_id, cfg_hash, next_seq, head, members)` snapshot. Members can then compare `cfg_hash` (and with OPEN-2, heads). |
+| OPEN-1 | **Drops.** A host can discard valid submissions. | *Partly addressed.* An honest host says why it refuses one (`Refused`), authors warn after 10 s of silence (§10.3), and everything a member says later carries what they had seen. Still open: the author can't *prove* a drop to the others. |
+| OPEN-2 | **Equivocation.** The host could show different members different blocks. | *Addressed in v4.* Every payload signs its author's `(seen_seq, seen_head)`, and every member compares it with its own chain (§10.1). A host can only keep up a split as long as nobody's message crosses it. |
+| OPEN-3 | **Room config and snapshot not committed.** | *Addressed in v4* for the config: every signature covers `room_ctx` (§10.1), so members who were told different settings can't verify each other. The member list in `JoinOk` is still the host's word. |
 | OPEN-4 | **Voice frames aren't sender-authenticated.** | Per-sender keys: each participant derives `BLAKE3_derive_key("commx voice sender v1", call_key || sign_pk)`. That stops honest participants being confused but not a hostile one, who still holds every key. Full fix: per-frame signatures (doubles bandwidth) or a per-sender key announced in a signed chain entry, plus a MAC chain. |
-| OPEN-5 | **No forward secrecy within an epoch.** | A hash ratchet: `room_key[e, n+1] = BLAKE3_derive_key("commx ratchet v1", room_key[e, n])`, stepped every N blocks or M minutes, with the step index in `Payload`. Longer term, MLS (RFC 9420) for group keys, which also gives post-compromise security. |
-| OPEN-6 | **Sealed boxes aren't bound to context.** | AAD = `"commx-sealed-v2" || room_id || BE32(epoch) || purpose`. |
-| OPEN-7 | **Late joiners miss running calls.** | When a member joins mid-call, the host (or the call's starter) seals `CallMeta` to the joiner in a `CallSync` message. |
-| OPEN-8 | **Coarse versioning.** The Noise prologue (`"commx-noise-v2"`) makes mismatched channel versions fail the handshake cleanly, but there's no feature negotiation within a version. | A `Hello { version, features }` as the first transport message. Invite prefixes already carry a format version. |
-| OPEN-9 | **Rust-shaped encoding.** | Byte-level layouts in this document plus test vectors (§17). Consider a tagged, length-delimited format if a second implementation finds postcard painful. |
+| OPEN-5 | **No forward secrecy within an epoch.** | *Reduced in v4:* the host rotates the key after an hour or 1000 messages (§11), so an epoch is short. A per-message ratchet or MLS (RFC 9420) would go further. |
+| OPEN-6 | **Sealed boxes weren't bound to context.** | *Addressed in v4* (§11). |
+| OPEN-7 | **Late joiners missed running calls.** | *Addressed in v4* with `CallInfo` (§13.2). |
+| OPEN-8 | **Versioning.** | *Addressed in v4:* `Caps` (§8) lets both ends know what the other can do, for additions that older peers can live without. Changes to the handshake or chain still need a new Noise prologue, which fails cleanly. |
+| OPEN-9 | **Rust-shaped encoding.** | *Partly addressed:* test vectors (§17), whose signed bytes are built by hand from this document. Byte-level layouts for every message are still missing. |
 | OPEN-10 | **No formal analysis.** | Model the join (§9.1 and §9.2) and chain rules in Tamarin or ProVerif: host authentication, proof secrecy against a MITM, injective agreement on blocks. |
-| OPEN-11 | **Host-chosen timestamps.** `ts_min` is author-chosen and unchecked. | Members flag entries more than a few minutes off their own clock. |
+| OPEN-11 | **Author-chosen timestamps.** | *Addressed:* a message more than 10 minutes off the receiver's clock is shown with its arrival time, and the member is flagged once. |
 | OPEN-12 | **Uploads stall** when the host refuses an announcement. | *Addressed* with OPEN-1: an announcement that never comes back raises the drop warning (§10.3). |
 
 ## 17. Road to 1.0
 
 1. Resolve or explicitly accept each open issue. Bump the major version for
    any change to the wire.
-2. Test vectors generated from `commx-core`: fixed keys, nonces and inputs,
-   with expected bytes for invites, channel bindings, payload and block
-   signing bytes, block hashes, sealed boxes, password proofs, voice frames
-   and UDP datagrams.
+2. Test vectors. `crates/commx-core/tests/vectors.txt` has fixed keys and
+   inputs with the expected bytes for fingerprints, invites, channel bindings,
+   password proofs, `room_ctx`, payload and block signatures and block
+   hashes. Still to add: sealed boxes, voice frames, UDP datagrams, radio.
 3. A second implementation in another language (TypeScript or Go) that joins
    a commx room and chats, built only from this document. The browser client
    doesn't count: it reuses the Rust core.
@@ -863,10 +979,19 @@ public key can't test packets against it. Each type signs its own context:
 example, `MSG` signs `"commx-radio-msg-v1" || room_id || header || text`.
 
 **Text.** With a 230-byte radio MTU, a `MSG` carries up to 134 bytes of
-UTF-8 text (230 − 32 − 64). Longer messages are refused; there's no
-fragmentation. Senders pad text with zero bytes to a multiple of 16 (at most
+*compressed* text (230 − 32 − 64). Longer messages are refused; there's no
+fragmentation. Senders pad it with zero bytes to a multiple of 16 (at most
 134), so packet sizes reveal less about content; receivers strip trailing
 zeros.
+
+**Compression.** Text goes out as plain UTF-8, or, when that's shorter, as
+`0xFF` followed by codes. Codes 1–253 each stand for a piece of common English
+(the table in `crates/commx-radio/src/compress.rs`, whose order is part of the
+protocol); 254 is followed by one literal byte, and 255 by a length byte and
+that many. `0xFF` never starts UTF-8 text, and a sender never produces a zero
+byte, which padding needs. English shrinks by 40% or more; text in other
+scripts goes out as it is. A receiver shows "(unreadable message)" for codes
+that don't decode.
 
 **Sizes.** An `ORDER` entry is 13 bytes, so one `ORDER` sequences up to 10
 messages (32 + 4 + 130 + 64 = 230). A `REPAIR` asks for up to 37 packets.
@@ -880,8 +1005,10 @@ and `aad = room_id || BE32(new_epoch) || BE32(hour) || index`. A resend in a
 later hour carries a later chain key under a new nonce; the nonce repeats
 only for the same key, to the same member, in the same hour.
 
-`hash` in an `ORDER` entry is `BLAKE3(packet)[0..8]` of the referenced packet
-as received. `MAC`s are `BLAKE3_keyed(pair_key, header || body-without-mac)[0..8]`.
+`hash` in an `ORDER` entry is `BLAKE3(signed)[0..8]`, where `signed` is what
+the message's author signed (context, room id, header and text). It isn't the
+hash of the packet: anyone with the room key can seal the same message again
+under another hour's key, and it has to keep its name. `MAC`s are `BLAKE3_keyed(pair_key, header || body-without-mac)[0..8]`.
 
 ### 18.5 Ordering and the chain
 
@@ -902,9 +1029,8 @@ as received. `MAC`s are `BLAKE3_keyed(pair_key, header || body-without-mac)[0..8
   or a listed message the member never heard is a gap. The member asks for it
   with `REPAIR` and does not nuke.
 - **Contradictions are.** A member MUST nuke the room when:
-  - a signature fails on a packet that decrypted;
-  - an `ORDER` lists a hash that differs from the packet it holds for that
-    `(sender, ctr)`;
+  - an `ORDER` lists a hash for one of its *own* messages that isn't what it
+    signed;
   - another member's `seen_seq` / `seen_head` contradicts its own chain at
     that sequence number, or names a position that isn't an `ORDER`
     boundary in its chain. That catches equivocation, as soon as the
@@ -912,15 +1038,29 @@ as received. `MAC`s are `BLAKE3_keyed(pair_key, header || body-without-mac)[0..8
     own are remembered and checked once it gets there;
   - an `ORDER` covering positions it already has doesn't reproduce the same
     heads (the host signed two orders for the same place);
-  - (host) a member reports a chain position the host never made.
+  - (host, in `AnyMember` rooms) a member reports a chain position the host
+    never made. In `HostOnly` rooms the host removes that member instead: it
+    knows its own chain, so it knows who lies.
 
   Only packets whose sender is authenticated count here: signed packets for
   everyone, and `BEAT` / `REPAIR` for the host, which can check their MACs.
-  Any room member can still nuke the room this way, as on IP.
+- **Forgeries are noise.** Everyone in the room can seal a packet in anyone's
+  name. One whose signature or MAC fails, or a host-only type from a member,
+  proves nothing about the member it names, so a node MUST drop it, MAY warn
+  its user, and MUST NOT nuke. (Nuking would let any member, or someone just
+  removed who still has the last key, end the room.)
+- **Two messages under one number.** If the host's `ORDER` names a different
+  message than the one heard from another member, that member signed two. The
+  host's choice counts; the node asks for it and flags the member.
+- **The previous epoch.** After a re-key, members accept only signed types
+  under the old key. The host also takes MAC-ed ones, to notice members who
+  missed the `REKEY`.
 - **Repair.**
   - A member that is missing listed messages, holds `ORDER`s ahead of a gap,
-    or hears any packet whose `seen_seq` is ahead of its own sends a `REPAIR`
-    at most once per `min(30 s, grace / 4)`. The `REPAIR` lists the missing
+    or hears a packet whose `seen_seq` is ahead of its own sends a `REPAIR`
+    at most once per `min(30 s, grace / 4)`. A position the host didn't sign
+    is a hint: it is worth 3 `REPAIR`s and never starts the 60-minute clock
+    below. The `REPAIR` lists the missing
     packets, and its own header's `seen_seq` asks for the `ORDER`s after it.
   - Any node holding a requested packet MAY rebroadcast it byte for byte,
     since packets authenticate themselves. It also rebroadcasts the next 3
@@ -976,6 +1116,10 @@ be the node with the best antenna and the most generous budget. Nodes keep
 a sliding one-hour window of airtime used and never exceed their budget
 (`--radio-budget`, percent).
 
+**Sharing the air.** After hearing any packet, a node waits a random time of
+up to two small packets before it transmits, so that several nodes with
+something to say don't all start when the air goes quiet.
+
 ### 18.7 Radio adapters
 
 The profile only needs "broadcast a packet of up to MTU bytes" and "receive
@@ -983,7 +1127,7 @@ packets". Planned adapters:
 
 | adapter | hops | status | notes |
 |---|---|---|---|
-| RNode / KISS over USB serial (`rnode:`) | 1 | implemented, not yet tested on hardware | Raw LoRa: full control of the packet and airtime. The host sets frequency, bandwidth, SF, CR and TX power over KISS, then sends `CMD_DATA` frames. Unix only for now. |
+| RNode / KISS over USB serial (`rnode:`) | 1 | implemented, not yet tested on hardware | Raw LoRa: full control of the packet and airtime. The node sets frequency, bandwidth, SF, CR and TX power over KISS, and compares what the device reports back with what it asked for. It then sends `CMD_DATA` frames no faster than the air can carry them, and reopens the port after an unplug. Tested against a simulated device only. On Windows (`rnode:COM3`) it is only known to compile. `region=` sets a frequency, bandwidth, power limit and duty cycle for eu868, us915, au915 or in865. |
 | UDP to fixed peers with simulated loss (`udp:`) | — | implemented | Drives the whole profile on one machine. |
 | Meshtastic over serial (private app port 256) | multi-hop | planned | The mesh rebroadcasts for range. Meshtastic adds its own header with node ids, which leaks who transmits; its own channel encryption is extra, not relied on. |
 
@@ -994,8 +1138,6 @@ packets". Planned adapters:
 - **Bridging:** a room where some members are on IP and others on radio. It
   needs authors to sign both formats, or a host-signed relay with weaker
   guarantees.
-- **Compression:** a short-text compressor such as smaz or Unishox, which
-  typically saves 30–50% on short English text.
 - **Finer forward secrecy:** the hourly ratchet (§18.3) could step faster,
   at the cost of tolerating less clock skew.
 - **Sending times.** Packets go out when people type, so timing still says

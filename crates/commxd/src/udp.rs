@@ -5,13 +5,18 @@
 //! gets a UDP path keyed from its channel secret (`Conn::secret`: both ends
 //! know it, nobody else does), so no extra handshake is needed:
 //!
-//! `datagram = path_id(8) | key_idx(BE32) | nonce(24) | XChaCha20-Poly1305(K[key_idx], postcard(UdpMsg), aad = path_id | key_idx)`
+//! `datagram = path_id(8) | key_idx(BE32) | nonce(24) | XChaCha20-Poly1305(K[key_idx], postcard(seq, UdpMsg), aad = path_id | key_idx)`
+//!
+//! `seq` counts up per direction. Each one is accepted once, and only the
+//! newest may change where we think the other end is, so a recorded ping sent
+//! again from elsewhere can't pull the voice stream there.
 //!
 //! Each direction has its own key chain, `K[i+1] = KDF(K[i])`. The sender
 //! steps forward every 512 datagrams or 30 s and forgets the old key; the
 //! receiver keeps the current and previous key and follows the sender
-//! forward (at most 64 steps at once, committed only once a datagram under
-//! the new key authenticates). A key taken from a running node opens at most
+//! forward, committing only once a datagram under the new key authenticates. A
+//! few steps are always allowed; a long way (the path was blocked for up to a
+//! day) only once a second, because forged datagrams make us do that work. A key taken from a running node opens at most
 //! the last minute or so of recorded datagrams.
 //!
 //! The member pings the host every second; the host learns the member's
@@ -25,6 +30,7 @@
 
 use commx_core::crypto::{aead_decrypt, aead_encrypt};
 use commx_core::secmem::Locked;
+use commx_core::voice::ReplayWindow;
 use commx_core::wire::WireMsg;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
@@ -48,8 +54,11 @@ const OUT_QUEUE: usize = 256;
 const ROTATE_AFTER: u32 = 512;
 /// ...or this long, whichever comes first.
 const ROTATE_EVERY: Duration = Duration::from_secs(30);
-/// Furthest a receiver follows the sender's key chain in one go.
-const MAX_SKIP: u32 = 64;
+/// Steps a receiver follows the sender's key chain for any datagram...
+const FREE_SKIP: u32 = 4;
+/// ...and at most, once every `LONG_SKIP_EVERY` (a day and a half of keys).
+const MAX_SKIP: u32 = 4096;
+const LONG_SKIP_EVERY: Duration = Duration::from_secs(1);
 
 pub type Outbox = mpsc::Sender<(SocketAddr, Vec<u8>)>;
 
@@ -69,6 +78,7 @@ struct SendChain {
     key: Locked<32>,
     used: u32,
     since: Instant,
+    seq: u64,
 }
 
 impl SendChain {
@@ -89,6 +99,9 @@ struct RecvChain {
     idx: u32,
     key: Locked<32>,
     prev: Option<Locked<32>>,
+    seen: ReplayWindow,
+    newest: u64,
+    long_skip: Option<Instant>,
 }
 
 pub struct UdpPath {
@@ -121,8 +134,21 @@ impl UdpPath {
         let (send, recv) = if initiator { (i2r, r2i) } else { (r2i, i2r) };
         Self {
             id: id_full[..8].try_into().unwrap(),
-            send: Mutex::new(SendChain { idx: 0, key: send, used: 0, since: Instant::now() }),
-            recv: RecvChain { idx: 0, key: recv, prev: None },
+            send: Mutex::new(SendChain {
+                idx: 0,
+                key: send,
+                used: 0,
+                since: Instant::now(),
+                seq: 0,
+            }),
+            recv: RecvChain {
+                idx: 0,
+                key: recv,
+                prev: None,
+                seen: ReplayWindow::default(),
+                newest: 0,
+                long_skip: None,
+            },
             remote,
             last_rx: None,
             last_ping: None,
@@ -142,8 +168,9 @@ impl UdpPath {
     }
 
     fn seal(&self, msg: &UdpMsg) -> Option<Vec<u8>> {
-        let plain = Zeroizing::new(postcard::to_allocvec(msg).ok()?);
         let mut chain = self.send.lock().unwrap_or_else(|e| e.into_inner());
+        chain.seq += 1;
+        let plain = Zeroizing::new(postcard::to_allocvec(&(chain.seq, msg)).ok()?);
         let (idx, key) = chain.next();
         let (nonce, ct) = aead_encrypt(key, &plain, &self.aad(idx)).ok()?;
         let mut d = Vec::with_capacity(HEADER + ct.len());
@@ -181,17 +208,24 @@ impl UdpPath {
         }
     }
 
-    fn open(&mut self, datagram: &[u8]) -> Option<UdpMsg> {
+    /// The message, and whether it's the newest so far.
+    fn open(&mut self, datagram: &[u8]) -> Option<(UdpMsg, bool)> {
         let idx = u32::from_be_bytes(datagram.get(8..12)?.try_into().ok()?);
         let nonce: [u8; 24] = datagram.get(12..HEADER)?.try_into().ok()?;
         let ct = &datagram[HEADER..];
         let aad = self.aad(idx);
-        let r = &self.recv;
+        let r = &mut self.recv;
         let plain = if idx == r.idx {
             aead_decrypt(r.key.bytes(), &nonce, ct, &aad).ok()?
         } else if idx.wrapping_add(1) == r.idx {
             aead_decrypt(r.prev.as_ref()?.bytes(), &nonce, ct, &aad).ok()?
         } else if idx > r.idx && idx - r.idx <= MAX_SKIP {
+            if idx - r.idx > FREE_SKIP {
+                if r.long_skip.is_some_and(|t| t.elapsed() < LONG_SKIP_EVERY) {
+                    return None;
+                }
+                r.long_skip = Some(Instant::now());
+            }
             // The sender moved on. Follow it, but only keep the new keys
             // if this datagram really is under them.
             let mut prev = Locked::from_bytes(r.key.bytes());
@@ -201,12 +235,18 @@ impl UdpPath {
                 k = step(prev.bytes());
             }
             let plain = aead_decrypt(k.bytes(), &nonce, ct, &aad).ok()?;
-            self.recv = RecvChain { idx, key: k, prev: Some(prev) };
+            (r.idx, r.key, r.prev) = (idx, k, Some(prev));
             plain
         } else {
             return None;
         };
-        postcard::from_bytes(&plain).ok()
+        let (seq, msg): (u64, UdpMsg) = postcard::from_bytes(&plain).ok()?;
+        if !r.seen.commit(seq) {
+            return None;
+        }
+        let newest = seq > r.newest;
+        r.newest = r.newest.max(seq);
+        Some((msg, newest))
     }
 }
 
@@ -222,7 +262,12 @@ pub fn start(shared: Shared, socket: UdpSocket) -> Outbox {
         let (rx, sock) = (rx.clone(), tx_sock.clone());
         async move {
             let mut rx = rx.lock().await;
-            while let Some((to, d)) = rx.recv().await {
+            let v6 = sock.local_addr().is_ok_and(|a| a.is_ipv6());
+            while let Some((mut to, d)) = rx.recv().await {
+                // An IPv6 socket reaches IPv4 peers under their mapped address.
+                if let (true, std::net::IpAddr::V4(ip)) = (v6, to.ip()) {
+                    to.set_ip(ip.to_ipv6_mapped().into());
+                }
                 let _ = sock.send_to(&d, to).await;
             }
         }
@@ -284,13 +329,15 @@ fn handle_datagram(
         return;
     };
     // Unauthenticated datagrams are dropped without any reply.
-    let Some(msg) = path.open(d) else { return };
+    let Some((msg, newest)) = path.open(d) else { return };
     path.last_rx = Some(Instant::now());
     match msg {
         UdpMsg::Ping => {
             // Host side: this is how we learn (and track NAT changes of) the member's address.
-            path.remote = Some(from);
-            path.send_to(from, &UdpMsg::Pong);
+            if newest {
+                path.remote = Some(from);
+                path.send_to(from, &UdpMsg::Pong);
+            }
         }
         UdpMsg::Pong => {}
         UdpMsg::Voice(v) => {
@@ -323,7 +370,11 @@ mod tests {
         let mut bad = d.clone();
         *bad.last_mut().unwrap() ^= 1;
         assert!(b.open(&bad).is_none(), "tampered");
-        assert!(matches!(b.open(&d), Some(UdpMsg::Ping)));
+        assert!(matches!(b.open(&d), Some((UdpMsg::Ping, true))));
+        assert!(b.open(&d).is_none(), "replayed");
+        let (old, new) = (a.seal(&UdpMsg::Ping).unwrap(), a.seal(&UdpMsg::Ping).unwrap());
+        assert!(matches!(b.open(&new), Some((_, true))));
+        assert!(matches!(b.open(&old), Some((_, false))), "late: fine, but moves nothing");
         // Each direction has its own keys: a datagram doesn't open on its sender's side.
         let mut a = a;
         assert!(a.open(&d).is_none());
@@ -341,12 +392,21 @@ mod tests {
         }
         let later = a.seal(&UdpMsg::Ping).unwrap();
         assert_eq!(u32::from_be_bytes(later[8..12].try_into().unwrap()), 3);
-        assert!(matches!(b.open(&later), Some(UdpMsg::Ping)), "receiver follows forward");
+        assert!(matches!(b.open(&later), Some((UdpMsg::Ping, _))), "receiver follows forward");
         assert!(b.open(&first).is_none(), "and can't go back");
         // A forged index far ahead doesn't move the receiver.
         let mut forged = later.clone();
         forged[8..12].copy_from_slice(&40u32.to_be_bytes());
         assert!(b.open(&forged).is_none());
         assert_eq!(b.recv.idx, 3);
+        // After a long block the receiver still catches up, but forged long
+        // jumps cost us at most one attempt a second.
+        for _ in 0..200 * ROTATE_AFTER {
+            a.send.lock().unwrap().next();
+        }
+        let after = a.seal(&UdpMsg::Ping).unwrap();
+        assert!(b.open(&after).is_none(), "the forged one used up this second");
+        b.recv.long_skip = None;
+        assert!(matches!(b.open(&after), Some((UdpMsg::Ping, true))));
     }
 }

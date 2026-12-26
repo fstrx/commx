@@ -8,11 +8,13 @@
 //! pull packets to send. [`link`] has the adapters that move them.
 
 pub mod airtime;
+pub mod compress;
 pub mod kiss;
 pub mod link;
 pub mod packet;
+mod rnode;
 mod room;
 
 pub use airtime::LoRa;
 pub use packet::{MAX_TEXT, MTU};
-pub use room::{Event, Member, Radio, Setup, ORDER_MAX};
+pub use room::{fits, Event, Member, Radio, Setup, ORDER_MAX};

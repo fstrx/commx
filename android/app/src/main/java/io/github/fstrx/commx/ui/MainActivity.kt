@@ -5,14 +5,21 @@ import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PersistableBundle
+import android.provider.OpenableColumns
+import android.provider.Settings
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import io.github.fstrx.commx.Commx
 import io.github.fstrx.commx.CommxService
+import io.github.fstrx.commx.NativeBridge
+import io.github.fstrx.commx.inviteIn
 
 class MainActivity : ComponentActivity() {
     private var onMicResult: ((Boolean) -> Unit)? = null
@@ -22,8 +29,49 @@ class MainActivity : ComponentActivity() {
     }
     private val notifPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
+    private var room: String? = null
+    private var fileNo = 0
+    private var fileName = ""
+    private val pickFile = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val to = room
+        if (uri != null && to != null) withFile(uri, "r") { fd -> NativeBridge.sendFile(to, fd, nameOf(uri)) }
+    }
+    private val pickDest = registerForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+        val from = room
+        if (uri != null && from != null) withFile(uri, "wt") { fd -> NativeBridge.saveFile(from, fileNo, fd, fileName) }
+    }
+
+    /** Hand the core an open file; the contents never pass through a copy on disk. */
+    private fun withFile(uri: Uri, mode: String, use: (Int) -> String?) {
+        val err = try {
+            contentResolver.openFileDescriptor(uri, mode)?.let { use(it.detachFd()) } ?: return
+        } catch (e: Exception) {
+            "can't open that file"
+        }
+        Commx.notify(err, true)
+    }
+
+    private fun nameOf(uri: Uri): String =
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+            if (it.moveToFirst()) it.getString(0) else null
+        } ?: "file"
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        openInvite(intent)
+    }
+
+    /** A `commx:` link, often from the camera app reading a QR code. */
+    private fun openInvite(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_VIEW) return
+        intent.dataString?.let(::inviteIn)?.let { Commx.openInvite(it) }
+        // Not again when the screen is rebuilt.
+        intent.data = null
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        openInvite(intent)
         // No screenshots, no screen recording, no thumbnail in Recents.
         window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
         if (Build.VERSION.SDK_INT >= 33) notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -36,6 +84,19 @@ class MainActivity : ComponentActivity() {
                 },
                 copySecret = ::copySecret,
                 pasteText = ::pasteText,
+                pickFile = { roomId ->
+                    room = roomId
+                    pickFile.launch(arrayOf("*/*"))
+                },
+                saveFile = { roomId, f ->
+                    room = roomId
+                    fileNo = f.no
+                    fileName = f.name
+                    pickDest.launch(f.name)
+                },
+                keepRunning = {
+                    startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                },
                 quit = {
                     CommxService.quit(this)
                     finishAndRemoveTask()
