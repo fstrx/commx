@@ -62,7 +62,11 @@ impl Tls {
     /// Fresh key and certificate for this run. Never written anywhere.
     #[cfg(feature = "web-tls")]
     pub fn generate(host: &str) -> Result<Self> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        // rustls prefers aws-lc for its post-quantum key exchange. This TLS only
+        // satisfies browsers; what protects a room is our own channel inside
+        // it, which has ML-KEM.
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
         let name =
             host.rsplit_once(':').map_or(host, |(h, _)| h).trim_matches(['[', ']']).to_string();
         let mut names = vec!["localhost".to_string(), "127.0.0.1".to_string()];
@@ -73,7 +77,9 @@ impl Tls {
             .map_err(|e| anyhow::anyhow!("tls cert: {e}"))?;
         let der = ck.cert.der().clone();
         let key = rustls::pki_types::PrivateKeyDer::Pkcs8(ck.signing_key.serialize_der().into());
-        let config = rustls::ServerConfig::builder()
+        let config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| anyhow::anyhow!("tls config: {e}"))?
             .with_no_client_auth()
             .with_single_cert(vec![der.clone()], key)
             .map_err(|e| anyhow::anyhow!("tls config: {e}"))?;
