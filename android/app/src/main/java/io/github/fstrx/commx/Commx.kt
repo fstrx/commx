@@ -24,9 +24,28 @@ data class RoomUi(
     val hostFp: String,
     val members: List<String>,
     val link: String,
+    val locked: Boolean,
+    val announceOnly: Boolean,
+    val ttlSecs: Long?,
 )
 
-data class Line(val from: String, val text: String, val tsMin: Long, val mine: Boolean, val system: Boolean, val local: Boolean = false)
+data class Line(
+    val from: String,
+    val text: String,
+    val tsMin: Long,
+    val mine: Boolean,
+    val system: Boolean,
+    val local: Boolean = false,
+    /** Number to reply to, react to, edit or delete; 0: none. */
+    val id: Long = 0,
+    val reply: String? = null,
+    val edited: Boolean = false,
+    val reactions: List<String> = emptyList(),
+    val ttlSecs: Long? = null,
+)
+
+/** Someone waiting to be let into a room we host. */
+data class JoinAsk(val roomId: String, val name: String, val fingerprint: String)
 
 data class CallUi(val participants: List<String>, val joined: Boolean)
 
@@ -52,6 +71,9 @@ data class AppState(
     val notice: Notice? = null,
     /** Latest invite per room (shown in a dialog, copied on request). */
     val invites: Map<String, String> = emptyMap(),
+    /** An invite the app was opened with, to be confirmed. */
+    val opened: String? = null,
+    val asks: List<JoinAsk> = emptyList(),
     val muted: Boolean = false,
     val talking: Boolean = false,
     val ptt: Boolean = false,
@@ -124,6 +146,10 @@ object Commx {
         it.copy(lines = it.lines + (roomId to ((it.lines[roomId] ?: emptyList()) + l).takeLast(MAX_LINES)))
     }
 
+    private fun editLines(roomId: String, f: (List<Line>) -> List<Line>) = _state.update { s ->
+        s.lines[roomId]?.let { s.copy(lines = s.lines + (roomId to f(it))) } ?: s
+    }
+
     private fun parseRoom(o: JSONObject) = RoomUi(
         id = o.getString("room_id"),
         name = o.optString("name"),
@@ -135,7 +161,12 @@ object Commx {
         hostFp = o.optString("host_fp"),
         members = o.optJSONArray("members").strings(),
         link = o.optString("link"),
+        locked = o.optBoolean("locked"),
+        announceOnly = o.optBoolean("announce_only"),
+        ttlSecs = o.secs("ttl_secs"),
     )
+
+    private fun JSONObject.secs(k: String): Long? = if (isNull(k)) null else optLong(k)
 
     private fun parseLine(o: JSONObject) = Line(
         from = o.optString("from"),
@@ -143,7 +174,20 @@ object Commx {
         tsMin = o.optLong("ts_min"),
         mine = o.optBoolean("mine"),
         system = o.optBoolean("system"),
+        id = o.optLong("id"),
+        reply = if (o.isNull("reply")) null else o.optString("reply"),
+        edited = o.optBoolean("edited"),
+        reactions = o.optJSONArray("reactions").strings(),
+        ttlSecs = o.secs("ttl_secs"),
     )
+
+    /** An invite from a link or the camera app. Never joins by itself. */
+    fun openInvite(code: String?) = _state.update { it.copy(opened = code) }
+
+    fun answer(ask: JoinAsk, allow: Boolean) {
+        request("approve", "room_id" to ask.roomId, "name" to ask.name, "allow" to allow)
+        _state.update { it.copy(asks = it.asks - ask) }
+    }
 
     private fun JSONArray?.strings(): List<String> =
         if (this == null) emptyList() else (0 until length()).map { getString(it) }
@@ -227,10 +271,60 @@ object Commx {
                 val id = ev.getString("room_id")
                 val arr = ev.optJSONArray("lines")
                 val hist = (0 until (arr?.length() ?: 0)).map { parseLine(arr!!.getJSONObject(it)) }
+                // It comes in pages; the first one replaces what we had.
+                val first = ev.optInt("offset") == 0
                 _state.update { s ->
-                    val local = (s.lines[id] ?: emptyList()).filter { it.local }
-                    s.copy(lines = s.lines + (id to (hist + local).takeLast(MAX_LINES)))
+                    val (local, had) = (s.lines[id] ?: emptyList()).partition { it.local }
+                    s.copy(lines = s.lines + (id to ((if (first) hist else had + hist) + local).takeLast(MAX_LINES)))
                 }
+            }
+            "line_changed" -> {
+                val line = parseLine(ev.getJSONObject("line"))
+                editLines(ev.getString("room_id")) { l -> l.map { if (it.id == line.id && it.id != 0L) line else it } }
+            }
+            "line_gone" -> {
+                val gone = ev.optLong("id")
+                editLines(ev.getString("room_id")) { l -> l.filterNot { it.id == gone && gone != 0L } }
+            }
+            "resync" -> {
+                request("status")
+                _state.value.rooms.forEach { request("history", "room_id" to it.id) }
+            }
+            "join_request" -> {
+                val ask = JoinAsk(ev.getString("room_id"), ev.optString("name"), ev.optString("fingerprint"))
+                _state.update { if (ask in it.asks) it else it.copy(asks = (it.asks + ask).takeLast(20)) }
+            }
+            "who" -> {
+                val a = ev.optJSONArray("list")
+                for (i in 0 until (a?.length() ?: 0)) {
+                    val o = a!!.getJSONObject(i)
+                    localLine(ev.getString("room_id"), buildList {
+                        add("${o.optString("name")} [${o.optString("fingerprint")}]")
+                        if (o.optBoolean("host")) add("host")
+                        if (o.optBoolean("me")) add("you")
+                        if (o.optBoolean("verified")) add("✓ verified")
+                        o.optString("state").takeIf { it.isNotEmpty() }?.let(::add)
+                        o.secs("last_heard_secs")?.let { add("heard ${it}s ago") }
+                        o.secs("seen")?.let { add("had seen up to #$it") }
+                    }.joinToString(" · "))
+                }
+            }
+            "verify" -> {
+                val (id, name) = ev.getString("room_id") to ev.optString("name")
+                localLine(id, "safety number with $name: ${ev.optString("number")}")
+                localLine(
+                    id,
+                    if (ev.optBoolean("verified")) "✓ you marked $name as verified in this room"
+                    else "compare it with $name in person or on a call; if it matches: /verify $name ok",
+                )
+            }
+            "doctor" -> {
+                val a = ev.optJSONArray("checks")
+                for (i in 0 until (a?.length() ?: 0)) {
+                    val c = a!!.getJSONArray(i)
+                    notify("${if (c.getBoolean(0)) "✓" else "✗"} ${c.getString(1)}", !c.getBoolean(0))
+                }
+                select(null)
             }
             "files" -> {
                 val id = ev.getString("room_id")
@@ -259,6 +353,7 @@ object Commx {
                         calls = s.calls - id,
                         files = s.files - id,
                         invites = s.invites - id,
+                        asks = s.asks.filter { it.roomId != id },
                         unread = s.unread - id,
                         selected = if (s.selected == id) null else s.selected,
                     )
