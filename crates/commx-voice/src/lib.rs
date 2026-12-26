@@ -6,4 +6,4 @@ pub mod codec;
 pub mod dsp;
 mod engine;
 
-pub use engine::{list_devices, DeviceChoice, VoiceEngine};
+pub use engine::{list_devices, Broken, Cue, DeviceChoice, Quality, VoiceEngine};

@@ -75,13 +75,32 @@ impl Decoder {
 
     /// Decode one frame; `None` runs packet-loss concealment.
     pub fn decode(&mut self, packet: Option<&[u8]>) -> [i16; FRAME_SAMPLES] {
+        self.run(packet, false)
+    }
+
+    /// Rebuild a lost frame from the low-rate copy its successor carries
+    /// (conceals it if `next` has none).
+    pub fn recover(&mut self, next: &[u8]) -> [i16; FRAME_SAMPLES] {
+        self.run(Some(next), true)
+    }
+
+    fn run(&mut self, packet: Option<&[u8]>, fec: bool) -> [i16; FRAME_SAMPLES] {
         let mut pcm = [0i16; FRAME_SAMPLES];
         let (ptr, len) = match packet {
-            Some(p) => (p.as_ptr(), p.len() as i32),
-            None => (std::ptr::null(), 0),
+            Some(p) if !p.is_empty() => (p.as_ptr(), p.len() as i32),
+            _ => (std::ptr::null(), 0),
         };
+        // SAFETY: the decoder is live, `ptr` is null or valid for `len` bytes,
+        // and `pcm` has room for the FRAME_SAMPLES samples we ask for.
         let n = unsafe {
-            ffi::opus_decode(self.0, ptr, len, pcm.as_mut_ptr(), FRAME_SAMPLES as c_int, 0)
+            ffi::opus_decode(
+                self.0,
+                ptr,
+                len,
+                pcm.as_mut_ptr(),
+                FRAME_SAMPLES as c_int,
+                fec as c_int,
+            )
         };
         if n < 0 {
             pcm = [0; FRAME_SAMPLES];
@@ -139,5 +158,36 @@ mod tests {
         assert!(rms > 2000.0, "decoded signal too weak: rms {rms}");
         // Concealment produces a frame instead of failing.
         assert_eq!(dec.decode(None).len(), FRAME_SAMPLES);
+    }
+
+    #[test]
+    fn a_lost_frame_is_rebuilt_from_the_next_one() {
+        // Speech-like: loudness changes per frame, which plain concealment
+        // can't guess. Compare each way of filling a gap with the real thing.
+        let frame = |i: usize| -> [i16; FRAME_SAMPLES] {
+            let loud = [0.1, 1.0, 0.3, 0.9, 0.05][i % 5];
+            tone(i, 180.0 + 40.0 * (i % 7) as f32).map(|s| (s as f32 * loud) as i16)
+        };
+        let mut enc = Encoder::new().unwrap();
+        let pkts: Vec<_> = (0..60).map(|i| enc.encode(&frame(i)).unwrap()).collect();
+        let energy = |f: &[i16]| f.iter().map(|s| (*s as f64).powi(2)).sum::<f64>().sqrt();
+        let error = |fec: bool| {
+            let (mut full, mut lossy) = (Decoder::new().unwrap(), Decoder::new().unwrap());
+            let mut err = 0.0;
+            for i in 0..59 {
+                let want = energy(&full.decode(Some(&pkts[i])));
+                let got = match (i % 10 == 6, fec) {
+                    (false, _) => lossy.decode(Some(&pkts[i])),
+                    (true, true) => lossy.recover(&pkts[i + 1]),
+                    (true, false) => lossy.decode(None),
+                };
+                if i % 10 == 6 {
+                    err += (want - energy(&got)).abs();
+                }
+            }
+            err
+        };
+        let (with, without) = (error(true), error(false));
+        assert!(with < without * 0.8, "with FEC {with:.0}, without {without:.0}");
     }
 }
