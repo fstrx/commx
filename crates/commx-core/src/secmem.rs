@@ -92,9 +92,10 @@ pub fn memory_lock_failed() -> bool {
 /// Pin pages in RAM and keep them out of core dumps. Best effort: failure
 /// (e.g. RLIMIT_MEMLOCK) leaves the data wiped-on-drop but swappable, and is
 /// remembered for [`memory_lock_failed`].
-#[cfg_attr(not(any(unix, windows)), allow(unused_variables))]
+#[cfg_attr(any(miri, not(any(unix, windows))), allow(unused_variables))]
 fn lock_pages(ptr: *mut u8, len: usize) {
-    #[cfg(unix)]
+    // Miri has no mlock.
+    #[cfg(all(unix, not(miri)))]
     unsafe {
         if libc::mlock(ptr as *const libc::c_void, len) != 0 {
             LOCK_FAILED.store(true, Ordering::Relaxed);
@@ -111,9 +112,9 @@ fn lock_pages(ptr: *mut u8, len: usize) {
     }
 }
 
-#[cfg_attr(not(any(unix, windows)), allow(unused_variables))]
+#[cfg_attr(any(miri, not(any(unix, windows))), allow(unused_variables))]
 fn unlock_pages(ptr: *mut u8, len: usize) {
-    #[cfg(unix)]
+    #[cfg(all(unix, not(miri)))]
     unsafe {
         libc::munlock(ptr as *const libc::c_void, len);
     }
@@ -453,7 +454,9 @@ mod tests {
         assert_eq!(&**z.next_line().await.unwrap().unwrap(), b"two");
         assert!(z.next_line().await.unwrap().is_none());
     }
+
     #[cfg(unix)]
+    #[cfg_attr(miri, ignore = "real process limits")]
     #[test]
     fn harden_disables_core_dumps() {
         let failed = harden_process();

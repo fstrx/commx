@@ -12,7 +12,9 @@ pub fn safety_number(a: &PublicIdentity, b: &PublicIdentity) -> String {
         material.extend_from_slice(&id.dh_pk);
     }
     let h = blake3::derive_key("commx safety number v1", &material);
-    h.chunks_exact(5)
+    h.as_chunks::<5>()
+        .0
+        .iter()
         .take(6)
         .map(|c| {
             let n = c.iter().fold(0u64, |n, b| n << 8 | u64::from(*b));
