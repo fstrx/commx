@@ -37,7 +37,8 @@ class Player extends AudioWorkletProcessor {
     super();
     this.streams = new Map(); // name -> { q: Float32Array[], off, queued, primed }
     this.port.onmessage = (ev) => {
-      const { name, pcm, drop } = ev.data;
+      const { name, lost, drop } = ev.data;
+      let { pcm } = ev.data;
       if (drop) {
         this.streams.delete(name);
         return;
@@ -47,6 +48,13 @@ class Player extends AudioWorkletProcessor {
         s = { q: [], off: 0, queued: 0, primed: false };
         this.streams.set(name, s);
       }
+      if (lost) {
+        // Repeat the last frame, fading out: less jarring than a hole, and
+        // silent soon if more are missing.
+        pcm = new Float32Array(FRAME);
+        if (s.last) for (let i = 0; i < FRAME; i++) pcm[i] = s.last[i] * 0.6 * (1 - i / FRAME);
+      }
+      s.last = pcm.slice(0, FRAME);
       s.q.push(pcm);
       s.queued += pcm.length;
       if (s.queued > MAX_BUFFERED) {

@@ -221,14 +221,8 @@ pub struct WebCall {
 }
 
 impl WebCall {
-    pub fn new(id: [u8; 16], key: [u8; 32], starter: [u8; 32]) -> Self {
-        Self {
-            id,
-            key: Zeroizing::new(key),
-            participants: vec![starter],
-            my_seq: 0,
-            replay: HashMap::new(),
-        }
+    pub fn new(id: [u8; 16], key: [u8; 32], participants: Vec<[u8; 32]>) -> Self {
+        Self { id, key: Zeroizing::new(key), participants, my_seq: 0, replay: HashMap::new() }
     }
 
     pub fn has(&self, pk: &[u8; 32]) -> bool {

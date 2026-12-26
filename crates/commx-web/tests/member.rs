@@ -27,14 +27,8 @@ impl Host {
         let cfg = commxd::Config {
             data_dir: dir,
             listen: "127.0.0.1:0".into(),
-            advertise: None,
-            keep_awake: false,
-            tor: false,
-            tor_bin: String::new(),
             no_udp: true,
-            web_dir: None,
-            web_tls: false,
-            radio: None,
+            ..Default::default()
         };
         tokio::spawn(async move {
             let _keep = clients_tx;
@@ -153,7 +147,7 @@ async fn web_member_joins_and_chats_both_ways() {
     })
     .await;
 
-    m.send_text("hi from the browser").unwrap();
+    m.send_text("hi from the browser", None).unwrap();
     pump(&mut m, &mut sock, "own message echoed", |e| e["ev"] == "line" && e["mine"] == true).await;
     host.expect("browser message", |v| {
         v["ev"] == "line" && v["line"]["text"] == "hi from the browser"
@@ -190,13 +184,13 @@ async fn web_member_learns_when_host_drops_its_message() {
     let mut sock = TcpStream::connect(&addr).await.unwrap();
     pump(&mut m, &mut sock, "joined", |e| e["ev"] == "joined").await;
 
-    m.send_text("delivered").unwrap();
+    m.send_text("delivered", None).unwrap();
     pump(&mut m, &mut sock, "own message echoed", |e| e["ev"] == "line" && e["mine"] == true).await;
 
     host.req(json!({"op": "debug_fault", "scope": "drop", "room_id": room}));
     // Let the fault land before submitting.
     tokio::time::sleep(Duration::from_millis(300)).await;
-    m.send_text("swallowed").unwrap();
+    m.send_text("swallowed", None).unwrap();
     let warn = pump_for(&mut m, &mut sock, 25, "drop warning", |e| {
         e["ev"] == "line"
             && e["system"] == true
@@ -217,13 +211,14 @@ async fn web_member_honours_host_nuke() {
     let e = pump(&mut m, &mut sock, "nuked", |e| e["ev"] == "nuked").await;
     assert_eq!(e["reason"], "host nuked the room");
     assert!(m.is_dead());
-    assert!(m.send_text("too late").is_err());
+    assert!(m.send_text("too late", None).is_err());
 }
 
 #[test]
 fn garbage_from_the_network_ends_the_room_without_panicking() {
     let code = {
         let inv = commx_core::invite::Invite {
+            onion_key: None,
             addr: "127.0.0.1:1".into(),
             host: commx_core::identity::Identity::generate("h").public(),
             room_id: [1; 16],
@@ -418,4 +413,43 @@ async fn web_member_starts_a_call_and_talks_both_ways() {
         v["ev"] == "line" && v["line"]["text"].as_str().unwrap().contains("webby left the call")
     })
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn web_member_replies_reacts_and_sees_edits() {
+    let (host, mut m, mut sock, room) = joined_member("acts").await;
+    host.req(json!({"op": "send", "room_id": room, "text": "lunch?"}));
+    let v = pump(&mut m, &mut sock, "line", |e| e["ev"] == "line" && e["text"] == "lunch?").await;
+    let id = v["id"].as_u64().unwrap();
+    m.send_text("yes", Some(id)).unwrap();
+    pump(&mut m, &mut sock, "reply", |e| e["ev"] == "line" && e["reply"] == "alice: lunch?").await;
+    m.react(id, "👍").unwrap();
+    let v = pump(&mut m, &mut sock, "reaction", |e| e["ev"] == "line_changed").await;
+    assert_eq!(v["reactions"], json!(["👍"]));
+    host.req(json!({"op": "edit", "room_id": room, "id": id, "text": "dinner?"}));
+    pump(&mut m, &mut sock, "edit", |e| e["ev"] == "line_changed" && e["text"] == "dinner?").await;
+    host.req(json!({"op": "delete", "room_id": room, "id": id}));
+    pump(&mut m, &mut sock, "delete", |e| e["ev"] == "line_gone" && e["id"] == id).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn web_member_joins_a_running_call_and_can_be_kicked() {
+    let (mut host, code, room) = host_with_room("callkick", 15).await;
+    host.req(json!({"op": "call", "room_id": room}));
+    let addr = commx_core::invite::Invite::decode(&code).unwrap().addr;
+    let mut m = Member::new(&code, "webby", None).unwrap();
+    let mut sock = TcpStream::connect(&addr).await.unwrap();
+    pump(&mut m, &mut sock, "call", |e| e["ev"] == "call" && e["call"]["joined"] == false).await;
+    m.set_in_call(true).unwrap();
+    m.send_voice(&[7; 40]).unwrap();
+    let hears = |v: &Value| v["ev"] == "voice_in" && v["from"] == "webby";
+    let heard = async {
+        let out = m.take_outgoing();
+        sock.write_all(&out).await.unwrap();
+        host.expect("voice", hears).await;
+    };
+    heard.await;
+    host.req(json!({"op": "kick", "room_id": room, "name": "webby"}));
+    let v = pump(&mut m, &mut sock, "kicked", |e| e["ev"] == "nuked").await;
+    assert_eq!(v["reason"], "removed by the host");
 }

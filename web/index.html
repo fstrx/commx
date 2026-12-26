@@ -16,7 +16,7 @@
     <p id="no-invite" class="warn" hidden>No invite in this link. Ask your friend for a fresh commx link.</p>
     <form id="join-form">
       <label for="alias">Pick an alias</label>
-      <input id="alias" autocomplete="off" maxlength="32" spellcheck="false" placeholder="no spaces">
+      <input id="alias" autocomplete="off" maxlength="32" spellcheck="false" placeholder="letters, digits, _ - . +">
       <label for="password" id="password-label" hidden>Invite password</label>
       <input id="password" type="password" autocomplete="off" maxlength="256" hidden>
       <button id="join-btn" type="submit">Join room</button>
@@ -40,10 +40,11 @@
     <p id="call-info" class="call"></p>
     <ul id="files" hidden></ul>
     <ol id="lines"></ol>
+    <p id="draft-bar" class="dim" hidden><span id="draft-what"></span> <button id="draft-cancel" class="act" type="button" aria-label="Cancel">✕</button></p>
     <form id="send-form">
       <button id="file-btn" type="button" title="Share a file (max 256 MiB)">📎</button>
       <input id="file-input" type="file" hidden>
-      <input id="msg" autocomplete="off" maxlength="8000" spellcheck="false" placeholder="message">
+      <textarea id="msg" rows="1" autocomplete="off" maxlength="8000" spellcheck="false" placeholder="message (Shift+Enter: new line)" aria-label="Message"></textarea>
       <button type="submit">Send</button>
     </form>
   </section>

@@ -100,8 +100,27 @@ mod js {
             serde_json::to_string(&self.inner.take_events()).unwrap_or_else(|_| "[]".into())
         }
 
-        pub fn send_text(&mut self, text: &str) -> Result<(), JsError> {
-            self.inner.send_text(text).map_err(|e| JsError::new(&format!("{e:#}")))
+        /// `reply_to`: id of the line this answers, 0 for none.
+        pub fn send_text(&mut self, text: &str, reply_to: f64) -> Result<(), JsError> {
+            let to = (reply_to > 0.0).then_some(reply_to as u64);
+            self.inner.send_text(text, to).map_err(|e| JsError::new(&format!("{e:#}")))
+        }
+
+        pub fn react(&mut self, id: f64, emoji: &str) -> Result<(), JsError> {
+            self.inner.react(id as u64, emoji).map_err(|e| JsError::new(&format!("{e:#}")))
+        }
+
+        pub fn edit(&mut self, id: f64, text: &str) -> Result<(), JsError> {
+            self.inner.edit(id as u64, text).map_err(|e| JsError::new(&format!("{e:#}")))
+        }
+
+        pub fn delete_line(&mut self, id: f64) -> Result<(), JsError> {
+            self.inner.delete(id as u64).map_err(|e| JsError::new(&format!("{e:#}")))
+        }
+
+        /// Call about once a second.
+        pub fn tick(&mut self) {
+            self.inner.tick();
         }
 
         pub fn leave(&mut self) {
