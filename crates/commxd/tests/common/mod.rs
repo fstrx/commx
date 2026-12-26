@@ -2,6 +2,8 @@
 #![allow(dead_code)]
 
 use serde_json::{json, Value};
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -14,6 +16,8 @@ pub struct Node {
     pub dir: PathBuf,
     w: UnixStream,
     pub rx: mpsc::Receiver<Value>,
+    /// Lines that came before the reply to a join, still to be looked at.
+    early: RefCell<VecDeque<Value>>,
 }
 
 impl Node {
@@ -32,7 +36,12 @@ impl Node {
     }
 
     pub fn spawn_at(dir: PathBuf, listen: &str, extra: &[&str]) -> Self {
-        let child = Command::new(env!("CARGO_BIN_EXE_commxd"))
+        Self::try_spawn_at(dir, listen, extra).expect("daemon exited at start")
+    }
+
+    /// `None` if the daemon gives up, e.g. because the port is taken.
+    pub fn try_spawn_at(dir: PathBuf, listen: &str, extra: &[&str]) -> Option<Self> {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_commxd"))
             .args(["--data-dir", dir.to_str().unwrap(), "--listen", listen, "--no-keep-awake"])
             .args(extra)
             .stdout(Stdio::null())
@@ -44,6 +53,9 @@ impl Node {
         let stream = loop {
             if let Ok(s) = UnixStream::connect(&sock) {
                 break s;
+            }
+            if child.try_wait().unwrap().is_some() {
+                return None;
             }
             assert!(Instant::now() < deadline, "daemon didn't start");
             std::thread::sleep(Duration::from_millis(50));
@@ -58,7 +70,7 @@ impl Node {
                 }
             }
         });
-        Node { child, dir, w: stream, rx }
+        Some(Node { child, dir, w: stream, rx, early: RefCell::default() })
     }
 
     pub fn req(&mut self, v: Value) {
@@ -71,7 +83,8 @@ impl Node {
         let deadline = Instant::now() + Duration::from_secs(secs);
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
-            match self.rx.recv_timeout(left) {
+            let early = self.early.borrow_mut().pop_front();
+            match early.map_or_else(|| self.rx.recv_timeout(left), Ok) {
                 Ok(v) if pred(&v) => return v,
                 Ok(v) if v["ev"] == "error" => panic!("{what}: daemon error {v}"),
                 Ok(_) => {}
@@ -98,9 +111,17 @@ impl Node {
 
     pub fn join(&mut self, code: &str) {
         self.req(json!({"op": "join", "code": code}));
+        // What the host sends right after letting us in can overtake the
+        // reply. Keep what the room says; status snapshots go stale.
+        let before = RefCell::new(VecDeque::new());
         self.expect("join", 10, |v| {
-            v["ev"] == "ok" && v["msg"].as_str().unwrap().starts_with("joined")
+            let done = v["ev"] == "ok" && v["msg"].as_str().unwrap().starts_with("joined");
+            if v["ev"] == "line" {
+                before.borrow_mut().push_back(v.clone());
+            }
+            done
         });
+        self.early.borrow_mut().append(&mut before.borrow_mut());
     }
 
     pub fn send(&mut self, room: &str, text: &str) {

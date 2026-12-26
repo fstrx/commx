@@ -296,11 +296,16 @@ fn wired(tag: &str, opts: Value) -> (Cable, Node, Node, String) {
     let cable = Cable::new();
     let dir = std::env::temp_dir().join(format!("cx-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    // The real port is only known once it listens; pick one.
-    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let at = format!("127.0.0.1:{port}");
-    *cable.to.lock().unwrap() = at.clone();
-    let mut a = Node::spawn_at(dir, &at, &["--no-udp", "--advertise", &cable.addr]);
+    // The real port is only known once it listens, so pick one. Another test
+    // may take it before the daemon does: try again then.
+    let mut a = (0..10)
+        .find_map(|_| {
+            let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+            let at = format!("127.0.0.1:{port}");
+            *cable.to.lock().unwrap() = at.clone();
+            Node::try_spawn_at(dir.clone(), &at, &["--no-udp", "--advertise", &cable.addr])
+        })
+        .expect("no free port");
     a.alias("alice");
     let mut b = Node::spawn(&format!("{tag}-b"));
     b.alias("bob");
