@@ -91,6 +91,47 @@ pub fn load_all(dir: &Path, passphrase: &str) -> Vec<Identity> {
         .collect()
 }
 
+/// The files in `dir` that hold this alias under this passphrase.
+fn files_of(dir: &Path, id: &Identity, passphrase: &str) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "cx"))
+        .filter(|p| {
+            std::fs::read(p)
+                .ok()
+                .and_then(|b| open_identity(&b, passphrase).ok())
+                .is_some_and(|i| i.public() == id.public())
+        })
+        .collect()
+}
+
+/// Delete an alias file. The passphrase finds it: names say nothing.
+pub fn delete(dir: &Path, id: &Identity, passphrase: &str) -> Result<()> {
+    let files = files_of(dir, id, passphrase);
+    if files.is_empty() {
+        bail!("no saved file opens with that passphrase");
+    }
+    for f in files {
+        std::fs::remove_file(f)?;
+    }
+    Ok(())
+}
+
+/// Write the alias under a new passphrase, then remove the old file.
+pub fn change_passphrase(dir: &Path, id: &Identity, old: &str, new: &str) -> Result<()> {
+    let files = files_of(dir, id, old);
+    if files.is_empty() {
+        bail!("no saved file opens with the old passphrase");
+    }
+    save(dir, id, new)?;
+    for f in files {
+        std::fs::remove_file(f)?;
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
@@ -108,6 +149,23 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn passphrases_change_and_files_go() {
+        let dir = std::env::temp_dir().join(format!("cx-keystore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (a, b) = (Identity::generate("a"), Identity::generate("b"));
+        save(&dir, &a, "first pass").unwrap();
+        save(&dir, &b, "first pass").unwrap();
+        assert!(change_passphrase(&dir, &a, "wrong", "second pass").is_err());
+        change_passphrase(&dir, &a, "first pass", "second pass").unwrap();
+        assert_eq!(load_all(&dir, "first pass").len(), 1, "b is untouched");
+        assert_eq!(load_all(&dir, "second pass")[0].public(), a.public());
+        assert!(delete(&dir, &a, "first pass").is_err());
+        delete(&dir, &a, "second pass").unwrap();
+        assert!(load_all(&dir, "second pass").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn seal_open_and_wrong_passphrase() {
