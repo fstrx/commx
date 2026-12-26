@@ -729,6 +729,8 @@ fn member_learns_when_host_drops_its_message() {
     a.expect_msg("bob", "delivered");
 
     fault(&mut a, "drop", Some(&room));
+    // Or the message may get there first.
+    a.expect("fault armed", 5, |v| v["ev"] == "ok" && v["msg"] == "fault armed");
     b.send(&room, "swallowed");
     b.expect("drop warning", 20, |v| {
         v["ev"] == "line"
