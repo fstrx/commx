@@ -1,6 +1,10 @@
 # Security
 
-commx is unaudited by third parties. This file records the internal review and the limits we know about.
+commx is unaudited by third parties. This file records the internal review and the limits we know about. For a short version without the jargon, read [docs/what-commx-protects.md](docs/what-commx-protects.md).
+
+## Reporting a vulnerability
+
+Please don't open a public issue. Use **Report a vulnerability** on the repository's [Security tab](https://github.com/fstrx/commx/security/advisories/new), which only the maintainer can read. Say which version, what an attacker needs, and what they gain; a failing test is the best report there is. There's no bounty.
 
 ## Threat model
 
@@ -8,8 +12,8 @@ commx is unaudited by third parties. This file records the internal review and t
 - **Network observers.** They can't see content, and frames are padded to a few sizes so message lengths don't show. With Tor they can't see who talks to whom. Timing and volume still show.
 - **Someone who records traffic and later seizes a running node.** Channel keys re-key every 64 frames and UDP and radio keys ratchet forward, so recorded traffic older than a few minutes (an hour or so on radio) stays sealed. Messages still on the node's screen are, of course, exposed.
 - **Non-member peers.** They can't join without an invite and can't read or inject anything.
-- **A malicious member.** They can't forge others' messages, can't make the host accept undecryptable data, and can't flood the room.
-- **A malicious host.** The host can't forge, edit or reorder messages without members detecting it and nuking the room. If it drops a member's message, that member is warned (see Known limits).
+- **A malicious member.** They can't forge others' messages, can't make the host accept undecryptable or oversized data, and are rate-limited in everything the host relays. The host can remove and ban them. They *can* keep what they were shown, and end an `any-member` room by leaving.
+- **A malicious host.** The host can't forge, edit, reorder or replay messages, show people different histories, or tell them different room settings, without members detecting it and nuking the room. If it drops a member's message, that member is warned (see Known limits).
 - **Someone who later gets your disk.** Saved aliases are passphrase-encrypted. Blobs are ciphertext whose keys only ever lived in RAM.
 - **Someone who dumps a running process's memory.** History is sealed in RAM and freed memory is wiped.
 
@@ -26,7 +30,9 @@ commx is unaudited by third parties. This file records the internal review and t
 
 - **On the air:** content, sender, packet type and counters are encrypted or masked, and every packet is one of four sizes. Keys ratchet hourly and old ones are erased, so a radio seized later can't read traffic from more than an hour or two before.
 - **Location and timing:** any transmitter can be direction-found, and packets go out when people type.
-- **Any member can end the room**, by sending a signed packet that claims a chain the others don't have. That's detection working as designed (it is how an equivocating host is caught), but it means a hostile member is a denial of service, as with `any-member` rooms on IP.
+- **Forged packets don't end the room.** Everyone with the room key can make packets in anyone's name, including someone removed a moment ago. Those are dropped with a warning. (Before this, a removed member could destroy the room.)
+- **A current member can still end it**, by *signing* a claim to a chain the others don't have: that is also how a lying host is caught. The host removes such a member when its room is `host-only`, but other members who hear the claim first may already have nuked.
+- **Region presets are a starting point.** `region=` keeps you inside one band's usual limits. The rules where you are may differ, and you answer for what you transmit.
 - **Legal:** only for licence-free bands. Amateur bands forbid encryption.
 
 ## Internal audit (October 2026)
@@ -74,6 +80,17 @@ Also new in this round: every frame is padded to a few fixed sizes (README → N
 - **Not covered:** authentication. Ed25519 still signs everything, so a quantum computer that exists *during* a room could impersonate someone. One built later gains nothing from old signatures. ML-DSA signatures are the planned next step.
 - **Implementation:** ML-KEM-768 from Cryspen's `libcrux-ml-kem`, which is formally verified for correctness and panic freedom. The browser member runs the same handshake in WebAssembly. A peer that skips the ML-KEM payloads is refused, so there's no downgrade to X25519 only.
 
+## Protocol v4 (unreleased)
+
+**Breaking change: every node in a room must be updated together.** Older nodes fail the handshake.
+
+- **One history for everyone.** Every message signs what its author had seen, so a host that shows people different histories is caught by the first message that crosses the split. The same check stops the host from replaying old signed messages.
+- **One set of rules for everyone.** Signatures cover the room settings, so a host can't tell one member "host-only" and another "any-member".
+- **Shorter-lived room keys.** They rotate every hour or 1000 messages, not only when someone leaves, and sealed keys are bound to their room and epoch.
+- **Fresh connection keys.** Each connection has its own Noise key, and each room's onion address answers only for that room, so two rooms on one node can't be linked by probing.
+- **Onion addresses need a key.** It's in the invite. Someone who only learns the address can't connect.
+- **Photos lose their metadata** (place, camera, time, thumbnail) before they're sent: JPEG, PNG and WebP. For HEIC, TIFF, raw and video files commx can't do that, and warns instead.
+
 ## Fault containment
 
 A daemon crash is a denial of service against every room on that node, since the kill switch nukes them all. So the daemon treats "a peer can crash me" as a security bug:
@@ -88,6 +105,9 @@ A daemon crash is a denial of service against every room on that node, since the
 - **Screen and notification.** `FLAG_SECURE` is set on the window. The notification is `VISIBILITY_SECRET` and carries no room names or content.
 - **Limit: JVM strings can't be wiped.** Message text the UI displays lives in JVM strings until garbage collection. The Rust side (keys, sealed history, IPC buffers) keeps its memory hardening.
 - **Limit: no Tor yet on Android.** Peers see your IP, as in desktop direct mode.
+- **Invite links.** `commx:` links and QR codes read by the camera app open commx, which asks before joining. The camera app sees the invite, and another installed app could claim the same link type. For a sensitive room, type or paste the code.
+- **Battery saving.** Android may stop the app, which ends your rooms like any other drop. commx warns when it isn't exempt, and says at the next start if that's what happened.
+- **Files** go through the system's picker as open files; commx makes no unencrypted copy of its own.
 - **Limit: signing.** Builds without a release key are signed with a throwaway debug key. Only install APKs from the official release page.
 
 ## Web client
@@ -111,9 +131,12 @@ A daemon crash is a denial of service against every room on that node, since the
   - **Offline guessing:** the password-derived proof is bound to the Noise channel. It's only sent after the host proves its alias on that channel, so an interceptor learns nothing to guess against offline. The host itself holds the Argon2id key, as it would hold any password it sets.
   - **Online guessing:** limited to 5 wrong passwords per 10 minutes per invite, after which it pauses. A weak password can still fall to patient online guessing, so use a real passphrase. The flip side: someone who has the code but not the password can keep the invite paused. If that happens, make a new one (`/invite pw`).
   - **Who joined:** anyone with both can join any number of times, as a fresh alias each time. Watch the join lines and fingerprints, and revoke when done.
-- **Late joiners miss running calls.** A member who joins while a call is already running doesn't get the call key, and can't join until a new call starts.
-- **No reconnect.** A real disconnect is a drop, by design.
-- **Dropped messages are flagged, not prevented.** A host can discard a member's valid message, file or call. The author gets a warning when it hasn't come back within 10 s; other members see nothing, and the host's own rate limit (5/s, burst 20) looks the same. A host can also show different members different histories (SPEC OPEN-2).
+- **Reconnecting is a choice.** By default a broken connection is a drop. With `/room new --reconnect`, members have the grace time to come back, so for that long nobody can tell a lost connection from a seized device. The room says when it's on.
+- **Deleting is a request.** `/delete`, `/edit` and disappearing messages work on honest clients. A modified one keeps everything.
+- **Bans are only as strong as the door.** A new alias is free. Combine `/ban` with `/room lock` or `--approve`.
+- **The screen lock hides, it doesn't encrypt.** `/hide` asks for a PIN before showing content again. The daemon still has the keys, and anyone who can run programs as you can ask it.
+- **The clipboard** is cleared 60 s after copying from commx where the terminal allows it. A clipboard manager may have kept a copy.
+- **Dropped messages are flagged, not prevented.** A host can discard a member's valid message, file or call. The author gets a warning when it hasn't come back within 10 s; other members see nothing, and the host's own rate limit (5/s, burst 20) looks the same. An honest host says why it refuses a message.
 - **Voice frames aren't signed per sender.** They're authenticated as "someone holding the call key". A malicious participant, or the host, could inject audio attributed to someone else. Chat messages and files *are* signed. Per-frame signatures would roughly double call bandwidth.
 - **UDP fast path (direct mode only).**
   - Each connection's UDP datagrams are encrypted and authenticated with per-direction keys derived from a secret only the two ends hold, ratcheted forward every 30 s (see M7).

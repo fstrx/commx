@@ -65,7 +65,7 @@ Dependencies point one way: `commx-core` ← everything; `commx-radio` ←
    `handle_inbound` (host) and `join` (member). Then `reader_loop` / `writer_task`,
    which run for the life of a connection.
 6. **[`commxd/src/state.rs`](crates/commxd/src/state.rs)**: `Daemon` and `Room`.
-   `admit` (host accepts a joiner), `send_text`, `host_submit`, `publish`,
+   `send_text`, `host_submit`, `publish`,
    `member_block`, `apply_block`, `rotate_key`.
 7. **[`commxd/src/killswitch.rs`](crates/commxd/src/killswitch.rs)**: `on_wire` (every
    message from a peer lands here), `peer_gone`, `nuke`, and `tick` (runs every
@@ -88,7 +88,8 @@ Alice hosts, Bob is a member, Bob types `hi`:
    `SecureWriter::send`).
 4. **Alice's daemon**: `reader_loop` → `SecureReader::recv` → `Daemon::on_wire`
    (`killswitch.rs`) → `Room::host_submit`. It checks the room, author signature
-   and that the ciphertext decrypts, then `Room::publish` → `Chain::append` (seq,
+   that the author had seen the same history, and that the ciphertext
+   decrypts, then `Room::publish` → `Chain::append` (seq,
    prev hash, host signature) and sends `WireMsg::Block` to everyone.
 5. **Each member**: `on_wire` → `Room::member_block` → `Chain::verify_append` (both
    signatures, continuity). Any error means nuke. Then `apply_block` decrypts and
@@ -102,7 +103,9 @@ sees one order.
 | flow | path through the code |
 |---|---|
 | **Create a room** | `IpcRequest::RoomNew` → `Daemon::create_room` (`state.rs`) → `Daemon::make_invite`. Invite format: `commx-core/src/invite.rs` (`cx1:` / `cx2:`). |
-| **Join (single-use invite)** | Member: `net.rs::join` dials, handshakes, sends `JoinReq` signed over the channel binding. Host: `net.rs::handle_inbound` → `Daemon::admit` checks the token and signature, seals the room key to the joiner, and appends a `Join` block. |
+| **Join (single-use invite)** | Member: `net.rs::join` dials, handshakes, sends `JoinReq` signed over the channel binding. Host: `net.rs::handle_inbound` → `Daemon::check_join` (token, signature, name, locks and bans), the user's answer if the room asks for it (`ask_approval`), then `Daemon::admit` seals the room key to the joiner and appends a `Join` block. All in `admit.rs`; `door.rs` limits strangers. |
+| **Coming back** | A `--reconnect` member whose connection broke dials again (`net.rs`) and sends `Resume`; `admit.rs::resume_member` answers with the blocks it missed. |
+| **What's on screen** | `commx-core/src/timeline.rs::Timeline` turns decrypted messages into lines, with replies, reactions, edits, deletes and expiry. The daemon (`lines.rs`) and the browser use the same code. |
 | **Join (password invite)** | Same, but `JoinHello` → host proves itself (`Daemon::pw_hello`) → only then `JoinReqPw` with `invite::password_proof`. |
 | **Kill switch** | `killswitch.rs::tick` every second → `tick_room` (heartbeats, timeouts) → `peer_gone` → per kill mode: `nuke` (everyone) or `Leave` block + `rotate_key` (host-only). `power.rs` notices the machine slept past the grace window. |
 | **Drop detection** | Members submit through `Room::submit`, which records the payload's signature in a `commx-core/src/pending.rs::PendingSubmits`. `apply_block` confirms it when the block comes back; `tick_room` warns for anything still missing after 10 s. The browser does the same in `member.rs`, checking on each host heartbeat. |
@@ -133,7 +136,9 @@ Read in this order:
 3. [`airtime.rs`](crates/commx-radio/src/airtime.rs): LoRa time on air and the
    one-hour budget.
 4. [`link.rs`](crates/commx-radio/src/link.rs) and [`kiss.rs`](crates/commx-radio/src/kiss.rs):
-   the `rnode:` serial adapter and the `udp:` simulator.
+   the link options and the `udp:` simulator. [`rnode.rs`](crates/commx-radio/src/rnode.rs):
+   the serial device, including checks, pacing and reconnecting.
+   [`compress.rs`](crates/commx-radio/src/compress.rs): short texts, shorter.
 5. [`tests/sim.rs`](crates/commx-radio/tests/sim.rs): a whole simulated channel (loss,
    hidden nodes, clock skew) driving several `Radio`s. It's the best way to see
    the protocol run.
@@ -145,8 +150,8 @@ a panic costs at most one room, never the daemon.
 
 | boundary | entry point | what guards it |
 |---|---|---|
-| Network, before auth | `net.rs::handle_inbound`, `web.rs::sniff` / `read_head` | pre-auth connection cap, handshake timeouts, frame size limits |
-| Noise channel | `transport/mod.rs::handshake` | prologue `commx-noise-v3`, exact payload lengths, ML-KEM key validation |
+| Network, before auth | `net.rs::handle_inbound`, `web.rs::sniff` / `read_head` | `door.rs` (64 connections, 8 per address), handshake timeouts, frame size limits |
+| Noise channel | `transport/mod.rs::handshake` | prologue `commx-noise-v4`, exact payload lengths, ML-KEM key validation |
 | Peer messages | `killswitch.rs::on_wire` | per-member rate limit (`allow_submit`), signature and chain checks, bounded queues (`Peer::send`) |
 | UDP datagrams | `udp.rs::on_datagram` → `UdpPath::open` | path id lookup, AEAD, ratchet window |
 | Radio packets | `commx-radio/src/room.rs::on_packet` | tag, AEAD, replay window, signatures/MACs, padding checks |
@@ -157,7 +162,12 @@ a panic costs at most one room, never the daemon.
 
 | file | what it covers |
 |---|---|
-| [`crates/commxd/tests/rooms.rs`](crates/commxd/tests/rooms.rs) | End to end with real `commxd` processes: kill modes, SIGKILL/SIGSTOP drops, files, calls (UDP and TCP), Tor, IPv6, fault containment, hostile input, password invites, radio handover. |
+| [`crates/commxd/tests/rooms.rs`](crates/commxd/tests/rooms.rs) | End to end with real `commxd` processes: kill modes, SIGKILL/SIGSTOP drops, files, calls (UDP and TCP), Tor, IPv6, fault containment, password invites, radio handover. |
+| [`crates/commxd/tests/features.rs`](crates/commxd/tests/features.rs) | Kicks, approval, replies and edits, expiry, reconnecting, photos, aliases. |
+| [`crates/commxd/tests/hostile.rs`](crates/commxd/tests/hostile.rs) | A member who skips every local check (debug-only requests), and strangers at the door. |
+| [`crates/commxd/tests/bench.rs`](crates/commxd/tests/bench.rs) | Speed of joins, messages to 50 members, and files. Run by hand. |
+| [`crates/commx-core/tests`](crates/commx-core/tests) | Damaged input for every decoder, random rooms with tampering, and the test vectors of SPEC §17. |
+| [`fuzz/`](fuzz) | cargo-fuzz targets for the same decoders. CI runs each for a minute. |
 | [`crates/commx-web/tests/member.rs`](crates/commx-web/tests/member.rs) | The browser member, run natively against an in-process commxd. |
 | [`crates/commx-radio/tests/sim.rs`](crates/commx-radio/tests/sim.rs) | The radio profile on a simulated lossy channel. |
 | `#[cfg(test)]` modules | Unit tests next to the code they test (crypto, chain, padding, transport handshake and re-keying, UDP ratchet, KISS framing, airtime). |
@@ -173,4 +183,5 @@ Windows ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
 | [`android/`](android) | The Android app: Kotlin/Compose UI (`ui/App.kt`), a foreground service that keeps the daemon alive (`CommxService.kt`), and the JNI glue (`NativeBridge.kt`). `build-rust.sh` cross-compiles `commx-android`. |
 | [`web/`](web) | Static browser client: `app.js` (WebSocket ↔ WASM member, rendering), `audio.js` (mic and playback), `build.sh` (wasm-bindgen build). |
 | [`dist/`](dist) | Run commxd as a service: launchd plist (macOS), systemd unit (Linux), Windows installer script. |
-| [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | Tests on three OSes, the Android APK, and a release job on `v*` tags. |
+| [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | Tests on three OSes, browser client, dependency check, Miri, ThreadSanitizer, fuzzing, the Android APK, and on `v*` tags a release with checksums and build provenance. |
+| [`docs/`](docs) | [What commx protects you from](docs/what-commx-protects.md), for people who don't read specs. |

@@ -70,17 +70,27 @@ The host runs `commxd --web web/ --web-tls` (release zips include `web/`; from s
 ```
 /alias new ghost --ephemeral        RAM-only identity (drop --ephemeral to save it, passphrase-encrypted)
 /room new lounge --any-member       host a room; prints a single-use invite (cx1:...)
+/room new club --approve --ttl 5m   let people in by hand; messages disappear
+/invite --uses 5 --ttl 1h           an invite for several people
+/qr                                 the invite as a QR code (Android: scan it with the camera app)
 /invite pw   /invite revoke         reusable invite that needs a password (cx2:...) / kill it
 /join cx1:...                       join a friend's room (cx2: asks for the password)
 /send ~/notes.pdf                   share a file (max 256 MiB)
 /files   /save 1 [path]             list files / export a decrypted copy
+/reply   /react 👍  /edit  /delete   act on the latest message, or on #N (see /ids)
+/who     /verify bo                 who's connected / compare safety numbers
+/kick bo /ban bo  /room lock        for the host
+/hide                               cover the screen until you type a PIN
+/doctor                             check your port, Tor, memory locking and clock
 /call    /hangup   /mute            start or join the room's voice call / leave / mute
 /ptt     /echotest                  push-to-talk (hold Space) / hear yourself through the codec
 /devices /mic 2  /speaker 1         list and pick audio devices
 /nuke    /nuke all                  destroy this room / everything
 ```
 
-**Invites.** A `cx1:` invite is single use and expires after 10 minutes. A `cx2:` invite can be used again and again until the room ends or you revoke it, but only with its password. Send the password over a different channel from the code. The password never crosses the network: joiners prove they know it with a key derived from it (Argon2id) and bound to the encrypted connection. They only send that proof after the host has proven, on the same connection, that it is the invite's host, so someone intercepting the connection gets nothing to guess against offline. Five wrong passwords in 10 minutes pause the invite, and the host sees every failed attempt.
+`/help` has the rest. For scripts there's `commx send`, `commx tail` and `commx status`; the last two take `--json`. `--theme plain` suits screen readers, and `NO_COLOR` is respected.
+
+**Invites.** A `cx1:` invite is single use and expires after 10 minutes, unless you say otherwise. A `cx2:` invite can be used again and again until the room ends or you revoke it, but only with its password. Send the password over a different channel from the code. The password never crosses the network: joiners prove they know it with a key derived from it (Argon2id) and bound to the encrypted connection. They only send that proof after the host has proven, on the same connection, that it is the invite's host, so someone intercepting the connection gets nothing to guess against offline. Five wrong passwords in 10 minutes pause the invite, and the host sees every failed attempt.
 
 Send invite codes over a channel you trust. Each side shows a fingerprint for the other (`[abcd-efgh-...]`); compare fingerprints once, out of band. Panic button from any shell: `commx nuke`.
 
@@ -90,6 +100,7 @@ Send invite codes over a channel you trust. Each side shows a fingerprint for th
   - **Room addresses:** every room gets its own onion address. The keys are discarded at creation and the onion is deleted on nuke.
   - **Outgoing connections:** each one uses its own circuit.
   - **No IP leaks:** peers never see your IP. Clearnet addresses are refused, and the listener binds to loopback only.
+  - **Where Tor is blocked:** `--tor-bridge` and `--tor-transport` take the lines from [bridges.torproject.org](https://bridges.torproject.org).
   - **Timing:** first bootstrap takes about 15–30s. A new room's onion takes up to a minute before friends can join.
 - **Direct TCP (default).** Port 4700. Use this on a LAN, or over Tailscale/WireGuard with `--advertise 100.x.y.z:4700`, or with a port forward. Peers see each other's IP.
 - **What a captured packet gives away.** Anyone on a shared network (a mesh neighbour, café Wi-Fi, an ISP) can record your traffic; no software can stop that. commx makes the recording useless:
@@ -100,13 +111,13 @@ Send invite codes over a channel you trust. Each side shows a fingerprint for th
   - **Still visible:** timing, volume and, outside Tor, who connects to whom.
 - **Wi-Fi mesh, no internet.** commx only needs IP between the nodes, so any mesh that provides it works unchanged, e.g. [batman-adv](https://www.open-mesh.org/projects/batman-adv/wiki) or 802.11s on Linux, or [Yggdrasil](https://yggdrasil-network.github.io/) on top of any link. Advertise the mesh address: `commxd --listen '[::]:4700' --advertise '[200:abcd::1]:4700'` (IPv6 addresses go in brackets). Mesh routes blink out for a few seconds when nodes move, so give rooms a longer grace window (`/room new camp --grace 60`) and keep them `host-only`, so a flapping member is removed instead of nuking the room. Each radio hop roughly halves throughput: text and files are fine, voice over more than two or three hops may stutter. Android can't join an ad hoc mesh without root; use a Linux laptop or a travel router as the mesh node. Turn on the mesh's own link encryption too (an 802.11s mesh with SAE/WPA3 under batman-adv, or Yggdrasil's built-in encryption). commx doesn't need it, but it keeps strangers off the mesh and hides more metadata.
 - **LoRa radio, text only (experimental).** For when there's no network at all. Everyone joins over IP while together (a phone hotspot is enough), then the host types `/radio` and the room continues over [RNode](https://unsigned.io/rnode/) LoRa radios on USB. Details in [SPEC.md §18](SPEC.md#18-radio-profile-draft).
-  - **Start:** `commxd --radio rnode:/dev/ttyACM0,freq=869525000,sf=9` on every node, with the same frequency and settings. There's no default frequency: use one that's licence-free where you are (e.g. 869.4–869.65 MHz in the EU). Never use amateur bands, which forbid encryption.
-  - **What you get:** messages up to 134 bytes. Each one is sent once and heard directly by everyone in range; the host confirms the order, and lost packets are re-sent.
+  - **Start:** `commxd --radio rnode:/dev/ttyACM0,region=eu868` on every node (or `us915`, `au915`, `in865`), all with the same settings. A region sets the frequency, bandwidth, power limit and airtime limit; `freq=`, `sf=`, `bw=`, `cr=` and `txp=` change them. Check the rules where you are: presets can be wrong for your country. Never use amateur bands, which forbid encryption.
+  - **What you get:** messages up to 134 bytes after compression (about 200 characters of plain English). Each one is sent once and heard directly by everyone in range; the host confirms the order, and lost packets are re-sent.
   - **Kill switch:** grace is 20 minutes by default (`--radio-grace`). Same kill modes as on IP; the host leaving still nukes the room.
-  - **Airtime:** at SF9 with a 1% duty cycle (the default, and the limit on most EU 868 MHz sub-bands), about 25 messages per member per hour. `--radio-budget` sets the percentage to your band's limit; commxd never exceeds it.
+  - **Airtime:** at SF9 with a 1% duty cycle (the default without a region), about 25 messages per member per hour. The title bar shows what's left and how long until you can send again. `--radio-budget` sets the percentage to your band's limit; commxd never exceeds it.
   - **What's on the air:** every packet is one of four sizes, and the type, sender and counter are masked, so a listener can't tell a heartbeat from a short message. Keys ratchet every hour and old ones are erased: a radio seized later doesn't unlock what was recorded earlier. The IP room key is wiped at the handover for the same reason.
   - **Not hidden:** encryption hides what was said and who said it, not where you are. Radio transmitters can be located by direction-finding, and when you transmit shows when you're typing.
-  - **Not yet:** voice, files, joining over the air, and Android (it can't reach USB radios yet). The RNode adapter hasn't been tested on hardware; `udp:127.0.0.1:4801,peer=127.0.0.1:4802,loss=0.2` simulates a radio between nodes on one machine.
+  - **Not yet:** voice, files, joining over the air, and Android (it can't reach USB radios yet). The RNode adapter checks the device's replies and survives unplugging, but has only met a simulated one so far; `udp:127.0.0.1:4801,peer=127.0.0.1:4802,loss=0.2` simulates a radio between nodes on one machine.
 
 ## Kill switch
 
@@ -117,7 +128,7 @@ Each room chooses its kill mode when it's created. Every member enforces the hos
 | `host-only` (default) | room nuked everywhere | member removed, room key rotated |
 | `any-member` (`--any-member`, all DMs) | room nuked everywhere | room nuked everywhere |
 
-- **Disconnect:** a closed connection is a drop immediately.
+- **Disconnect:** a closed connection is a drop immediately, unless the room was made with `--reconnect`. Then members have the grace time to come back, and get what they missed.
 - **Silence:** a silent peer (frozen, offline, asleep) counts as dropped after `--grace N` seconds (default 15).
 - **Shutdown:** stopping `commxd` nukes its rooms and tells the peers.
 - **What a nuke does:** it wipes the room key, the chain head, the sealed history and the file keys. It deletes the blob files, drops connections and takes the onion down.
@@ -127,12 +138,14 @@ Each room chooses its kill mode when it's created. Every member enforces the hos
 ## Files
 
 - **Announcement.** A file is announced through the room's signed hash chain. The announcement carries the name, size, BLAKE3 hash and a per-file key, all sealed under the room key.
-- **Transfer.** Chunks travel on a separate bulk lane. Heartbeats always go first, so a big transfer can't trip the kill switch. The host relays chunks only from the person who announced the file.
+- **Transfer.** Chunks travel on a separate bulk lane. Heartbeats always go first and disk writes happen off to the side, so a big transfer or a slow disk doesn't trip the kill switch. The host relays chunks only from the person who announced the file.
 - **On disk.**
   - Received files live in `<data-dir>/blobs/<random>.blob`.
   - Each blob is fixed-size encrypted slots, padded up to a size bucket with random bytes.
   - Blob names, sizes and contents say nothing about the file.
   - The file key exists only in RAM, so after a nuke (or a crash) a blob is noise. Blobs are unlinked on nuke, and orphans are purged at startup.
+- **Photos.** Place, camera, time and thumbnails are removed from JPEG, PNG and WebP before sending. For other formats that can carry them, you get a warning.
+- **Limits.** 256 MiB a file, 2 GiB a room, 1 GiB from one person.
 - **Export.** `/save` checks the hash and writes a decrypted copy. That copy is yours, and commx can't nuke it.
 
 ## Voice calls
@@ -153,13 +166,16 @@ Each room chooses its kill mode when it's created. Every member enforces the hos
   - The call header shows the active path: `udp`, `tcp` or `tor`.
   - If you host behind a router, forward UDP 4700 as well as TCP.
 - **Microphone permission.** Audio runs in the `commx` TUI, so your OS asks for microphone permission for your terminal app. The daemon holds the keys.
-- **Headphones.** Use them. There's no echo cancellation yet.
+- **Headphones.** Use them. There's a noise gate, automatic gain and echo *suppression* (your mic is turned down while others talk), but no real echo cancellation.
 - **Testing alone.** `/echotest` runs your microphone through the whole receive path (Opus encode → jitter buffer → decode → mix → speakers) and plays you back about a second later. Use it to check devices and levels without anyone else.
 - **Push-to-talk.** `/ptt`, then hold Space while the input box is empty.
   - Works in every terminal. Where the terminal reports key releases (Windows Terminal, kitty, WezTerm, Ghostty, foot, iTerm2 with CSI-u), the mic closes about 150 ms after you let go.
   - Elsewhere (e.g. macOS Terminal) the mic closes about 0.7 s after the key's auto-repeat stops.
   - Muting and push-to-talk still send silence frames, so they leak nothing.
 - **Speaking indicator.** The call header highlights whoever is talking. Each listener works this out from the audio it decodes, so nothing extra is sent. The status bar shows your own mic level.
+- **Lost audio.** Missing frames are rebuilt from the next one where possible (Opus FEC), and the delay grows and shrinks with the connection. The call header shows loss and delay.
+- **Volume.** `/volume <name> <0-200>` for each person, only for you.
+- **Unplugged.** If a device disappears mid-call, commx moves to the default one.
 - **Devices.** `/devices` lists microphones and speakers; `/mic <n>` and `/speaker <n>` switch them, even mid-call. Device names never leave your machine.
 
 ## Reliability
@@ -206,13 +222,13 @@ Limits: text is plaintext while it's on screen. Your terminal emulator holds wha
 | piece | what |
 |---|---|
 | alias | Ed25519 + X25519. Each alias has its own keys, so aliases are unlinkable. |
-| transport | Noise `XX_25519_ChaChaPoly_BLAKE2s` with a fresh node key per run, plus an ML-KEM-768 exchange in the handshake: channel keys need both, so traffic recorded today stays sealed against a future quantum computer. Aliases sign the handshake hash (channel binding). |
+| transport | Noise `XX_25519_ChaChaPoly_BLAKE2s` with a fresh node key per connection, plus an ML-KEM-768 exchange in the handshake: channel keys need both, so traffic recorded today stays sealed against a future quantum computer. Aliases sign the handshake hash (channel binding). |
 | room | XChaCha20-Poly1305 room key, sealed to each member and rotated on removal. |
 | "blockchain" | Per-room hash chain, double-signed (author + host). Members reject gaps, reorders, forgeries and splices, and nuke the room if verification fails. It lives only in RAM. |
 | password invites | Argon2id (19 MiB, t=2) of the password, salted with room and token. A keyed BLAKE3 proof bound to the Noise handshake hash, sent only after the host signs that same channel. |
 | saved aliases | Argon2id (64 MiB, t=3) → XChaCha20-Poly1305, with authenticated parameters. Files have random names and sit in a private directory. |
 
-See [SECURITY.md](SECURITY.md) for the audit and known limits, and [SPEC.md](SPEC.md) for the protocol itself (draft) and its open issues.
+New to this? [What commx protects you from](docs/what-commx-protects.md) is the short version. See [SECURITY.md](SECURITY.md) for the audit and known limits, and [SPEC.md](SPEC.md) for the protocol itself (draft) and its open issues.
 
 ## Develop
 
@@ -223,6 +239,7 @@ Android: `rustup target add aarch64-linux-android x86_64-linux-android && cargo 
 ```sh
 cargo test --workspace                                 # unit + end-to-end (real daemons, SIGKILL/SIGSTOP)
 cargo test -p commxd --test rooms -- --ignored tor     # live Tor test (needs tor + internet)
+cargo test --release -p commxd --test bench -- --ignored --nocapture    # speed
 cargo clippy --target x86_64-pc-windows-gnu --workspace --all-targets -- -D warnings   # Windows check
 ```
 
@@ -232,6 +249,9 @@ crates/commxd       daemon: transports (TCP/Tor), rooms, kill switch, files, pow
 crates/commx        ratatui TUI
 crates/commx-voice  voice engine (Opus, jitter buffer, mixing, cpal), shared by TUI and Android
 crates/commx-android  JNI bridge: embeds the daemon + voice engine in the Android app
+crates/commx-web    browser member (WebAssembly); web/ has the page
+crates/commx-radio  LoRa radio profile
+fuzz/               fuzz targets: cargo +nightly fuzz run wire
 android/            Android app (Kotlin, Jetpack Compose); build-rust.sh builds the .so files
 dist/               launchd, systemd, Windows installer
 ```
