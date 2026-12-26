@@ -4,10 +4,13 @@
 //! difference is how the UI connects ([`Control`]): a private unix socket /
 //! named pipe on desktop, an in-process pipe on Android.
 
+mod admit;
 mod call;
+mod door;
 mod files;
 mod ipc_server;
 mod killswitch;
+mod lines;
 mod net;
 mod power;
 mod radio;
@@ -16,6 +19,8 @@ mod supervise;
 mod transport;
 mod udp;
 mod web;
+
+pub use files::hand_over;
 
 pub use commx_core::local_ipc::{Reader, Writer};
 pub use radio::RadioOpts;
@@ -29,14 +34,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::mpsc;
 
 use state::{lock, Daemon, Shared};
-use transport::{Net, NodeKey};
+use transport::{tor::TorOpts, Net};
 
-/// Connections allowed in the handshake/join phase at once.
-const MAX_PREAUTH: usize = 32;
+/// Every address, IPv4 and IPv6. (On Windows an IPv6 socket is only that.)
+pub const DEFAULT_LISTEN: &str = if cfg!(windows) { "0.0.0.0:4700" } else { "[::]:4700" };
 
+#[derive(Default)]
 pub struct Config {
     /// Where encrypted alias files and blobs live.
     pub data_dir: PathBuf,
@@ -49,6 +55,10 @@ pub struct Config {
     pub keep_awake: bool,
     pub tor: bool,
     pub tor_bin: String,
+    /// Tor bridge lines and `ClientTransportPlugin` lines, for networks that
+    /// block Tor.
+    pub tor_bridges: Vec<String>,
+    pub tor_transports: Vec<String>,
     pub no_udp: bool,
     /// Serve the browser client (files in this dir) and accept browser
     /// members over WebSocket on the peer port.
@@ -80,6 +90,15 @@ pub fn private_dir(p: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Listen for peers. A machine without IPv6 can't do `[::]`; use IPv4 then.
+async fn bind_peers(listen: &str) -> Result<TcpListener> {
+    let res = match (TcpListener::bind(listen).await, listen.strip_prefix("[::]:")) {
+        (Err(_), Some(port)) => TcpListener::bind(format!("0.0.0.0:{port}")).await,
+        (res, _) => res,
+    };
+    res.with_context(|| format!("listen on {listen}"))
+}
+
 /// Best guess at our LAN address. A UDP "connect" picks a route without
 /// sending anything.
 fn guess_ip() -> IpAddr {
@@ -95,6 +114,8 @@ fn guess_ip() -> IpAddr {
 pub async fn run(cfg: Config, control: Control, shutdown: impl Future<Output = ()>) -> Result<()> {
     let data_dir = cfg.data_dir.clone();
     private_dir(&data_dir)?;
+    // First of all: a second daemon here would delete the first one's files.
+    let _data_lock = files::lock_data_dir(&data_dir)?;
     let control = match control {
         Control::Endpoint(endpoint) => {
             // Create a missing socket parent privately, but never chmod an existing
@@ -115,27 +136,44 @@ pub async fn run(cfg: Config, control: Control, shutdown: impl Future<Output = (
     };
     files::purge_orphans(&data_dir);
 
-    // In Tor mode only tor itself may reach us, so listen on loopback.
-    let listen = if cfg.tor { "127.0.0.1:0".to_string() } else { cfg.listen.clone() };
-    let tcp = TcpListener::bind(&listen).await.with_context(|| format!("listen on {listen}"))?;
-    let bound: SocketAddr = tcp.local_addr()?;
-    let key = NodeKey::generate()?;
-    let transport = if cfg.tor {
-        let net = Arc::new(Net::tor(key, bound.port()));
-        let tor_dir = data_dir.join("tor");
-        private_dir(&tor_dir)?;
-        net.start_tor(cfg.tor_bin.clone(), tor_dir);
-        net
-    } else {
-        let advertise = cfg.advertise.clone().unwrap_or_else(|| {
-            let ip = if bound.ip().is_unspecified() { guess_ip() } else { bound.ip() };
-            SocketAddr::new(ip, bound.port()).to_string()
-        });
-        Arc::new(Net::tcp(key, bound.port(), advertise))
+    // Try the thing every key will need, so a refusal is known from the start.
+    drop(commx_core::secmem::Locked::<32>::random());
+    if commx_core::secmem::memory_lock_failed() {
+        eprintln!(
+            "commxd: can't lock memory (limit too low?): keys may end up in swap. \
+             Raise the memlock limit (ulimit -l, LimitMEMLOCK=)."
+        );
+    }
+
+    // In Tor mode there's no common port: every room listens on its own
+    // loopback port that only its onion address leads to.
+    let tcp = if cfg.tor { None } else { Some(bind_peers(&cfg.listen).await?) };
+    let bound: Option<SocketAddr> = tcp.as_ref().map(|t| t.local_addr()).transpose()?;
+    let transport = match bound {
+        None => {
+            let net = Arc::new(Net::tor());
+            let tor_dir = data_dir.join("tor");
+            private_dir(&tor_dir)?;
+            let opts = TorOpts {
+                bin: cfg.tor_bin.clone(),
+                bridges: cfg.tor_bridges.clone(),
+                transports: cfg.tor_transports.clone(),
+            };
+            net.start_tor(opts, tor_dir);
+            net
+        }
+        Some(bound) => {
+            let advertise = cfg.advertise.clone().unwrap_or_else(|| {
+                let ip = if bound.ip().is_unspecified() { guess_ip() } else { bound.ip() };
+                SocketAddr::new(ip, bound.port()).to_string()
+            });
+            Arc::new(Net::tcp(advertise))
+        }
     };
 
+    let (lost_tx, mut lost_rx) = mpsc::unbounded_channel();
     let shared: Shared =
-        Arc::new(Mutex::new(Daemon::new(data_dir, transport.clone(), cfg.keep_awake)));
+        Arc::new(Mutex::new(Daemon::new(data_dir, transport.clone(), cfg.keep_awake, lost_tx)));
     let web = match cfg.web_dir.clone() {
         Some(dir) => {
             let tls =
@@ -148,13 +186,13 @@ pub async fn run(cfg: Config, control: Control, shutdown: impl Future<Output = (
                 https: tls.is_some(),
                 cert: tls.as_ref().map(|t| t.fingerprint.clone()),
             });
-            Some(web::WebServe { dir, tls })
+            Some(web::WebServe { dir, tls, host: transport.advertised() })
         }
         None => None,
     };
-    let web_dir = Arc::new(web);
+    lock(&shared).web_files = Arc::new(web);
     // Voice fast path, direct mode only: Tor mode must never open UDP.
-    if !cfg.tor && !cfg.no_udp {
+    if let (Some(bound), false) = (bound, cfg.no_udp) {
         match tokio::net::UdpSocket::bind(bound).await {
             Ok(sock) => lock(&shared).udp_out = Some(udp::start(shared.clone(), sock)),
             Err(e) => eprintln!("udp {bound} unavailable ({e}); voice will use tcp"),
@@ -168,33 +206,18 @@ pub async fn run(cfg: Config, control: Control, shutdown: impl Future<Output = (
 
     // Core service loops run supervised: if one dies it's restarted, and the
     // daemon (with every room on it) keeps going. See supervise.rs.
-    {
+    if let Some(tcp) = tcp {
         let (shared, transport) = (shared.clone(), transport.clone());
         let tcp = Arc::new(tcp);
-        let preauth = Arc::new(Semaphore::new(MAX_PREAUTH));
         supervise::supervise("peer listener", move || {
-            let (shared, transport, tcp, preauth) =
-                (shared.clone(), transport.clone(), tcp.clone(), preauth.clone());
-            let web_dir = web_dir.clone();
-            async move {
-                loop {
-                    let stream = match transport.accept(&tcp).await {
-                        Ok(s) => s,
-                        Err(_) => {
-                            supervise::io_backoff().await;
-                            continue;
-                        }
-                    };
-                    // Shed load instead of queueing unauthenticated strangers.
-                    let Ok(permit) = preauth.clone().try_acquire_owned() else { continue };
-                    tokio::spawn(net::handle_inbound(
-                        shared.clone(),
-                        transport.clone(),
-                        stream,
-                        permit,
-                        web_dir.clone(),
-                    ));
-                }
+            net::accept_loop(shared.clone(), transport.clone(), tcp.clone(), None)
+        });
+    }
+    {
+        let (shared, transport) = (shared.clone(), transport.clone());
+        tokio::spawn(async move {
+            while let Some(id) = lost_rx.recv().await {
+                tokio::spawn(net::reconnect(shared.clone(), transport.clone(), id));
             }
         });
     }

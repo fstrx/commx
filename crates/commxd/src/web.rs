@@ -14,7 +14,12 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 const HEAD_LIMIT: usize = 8 * 1024;
-const MAX_WS_PAYLOAD: u64 = 1 << 20;
+/// Our own client sends at most 64 KiB at a time.
+const MAX_WS_PAYLOAD: u64 = 256 * 1024;
+/// RFC 6455: control frames (ping, pong, close) carry at most this.
+const MAX_WS_CONTROL: u64 = 125;
+/// Longest wait for the other end to take what we send.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -39,6 +44,8 @@ Cache-Control: no-store\r\n";
 /// The browser client, as configured by `--web` / `--web-tls`.
 pub struct WebServe {
     pub dir: PathBuf,
+    /// `host[:port]` we tell people to use.
+    pub host: String,
     /// HTTPS with a self-signed certificate made at startup (RAM only).
     pub tls: Option<Tls>,
 }
@@ -142,8 +149,8 @@ async fn redirect_to_https(mut stream: TcpStream) -> Result<()> {
             let head = format!(
                 "HTTP/1.1 308 Permanent Redirect\r\nLocation: https://{h}{path}\r\nContent-Length: 0\r\n{SECURITY_HEADERS}Connection: close\r\n\r\n"
             );
-            stream.write_all(head.as_bytes()).await?;
-            stream.flush().await?;
+            let sent = stream.write_all(head.as_bytes());
+            tokio::time::timeout(WRITE_TIMEOUT, sent).await.context("slow reader")??;
         }
         None => respond(&mut stream, None, "400 Bad Request", "text/plain", b"use https").await?,
     }
@@ -225,10 +232,35 @@ async fn respond<S: AsyncWrite + Unpin>(
         body.len(),
         csp(host)
     );
-    stream.write_all(head.as_bytes()).await?;
-    stream.write_all(body).await?;
-    stream.flush().await?;
+    // Someone who never reads the reply doesn't get to keep the connection.
+    tokio::time::timeout(WRITE_TIMEOUT, async {
+        stream.write_all(head.as_bytes()).await?;
+        stream.write_all(body).await?;
+        stream.flush().await
+    })
+    .await
+    .context("slow reader")??;
     Ok(())
+}
+
+/// `host` of `host[:port]`, brackets removed.
+fn host_part(h: &str) -> &str {
+    match h.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or(""),
+        None => h.rsplit_once(':').map_or(h, |(h, _)| h),
+    }
+}
+
+/// Is this a name for us that a stranger's DNS can't make up? A website could
+/// point its own name at our address, and its visitors' browsers would then
+/// treat us as part of that site. Addresses, onions, `localhost` and the name
+/// the user advertises are safe.
+fn our_name(host: Option<&str>, advertised: &str) -> bool {
+    let Some(h) = host.map(host_part) else { return false };
+    h.parse::<std::net::IpAddr>().is_ok()
+        || h.eq_ignore_ascii_case("localhost")
+        || h.to_ascii_lowercase().ends_with(".onion")
+        || (!h.is_empty() && h.eq_ignore_ascii_case(host_part(advertised)))
 }
 
 /// Same-origin check for the WebSocket upgrade: another website can't make a
@@ -265,6 +297,11 @@ where
         .context("slow request")??;
     let path = req.path.split(['?', '#']).next().unwrap_or("");
     let host = req.host.as_deref();
+    if !our_name(host, &web.host) {
+        let msg = b"unknown host name; start commxd with --advertise <name>:<port>";
+        respond(&mut stream, None, "421 Misdirected Request", "text/plain", msg).await?;
+        return Ok(None);
+    }
     if path == "/ws" {
         let (true, Some(key), true) =
             (req.upgrade, req.ws_key.as_deref(), same_origin(&req, https))
@@ -298,47 +335,60 @@ where
     Ok(None)
 }
 
-/// Bridge WebSocket binary messages <-> a plain byte stream.
+/// Bridge WebSocket binary messages <-> a plain byte stream. One task for both
+/// directions, so when either end stops, all of it is gone.
 fn bridge<S>(stream: S) -> tokio::io::DuplexStream
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (ours, theirs) = tokio::io::duplex(256 * 1024);
-    let (mut net_r, mut net_w) = tokio::io::split(stream);
-    let (mut pipe_r, mut pipe_w) = tokio::io::split(ours);
-    let (pong_tx, mut pong_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-    // WebSocket → bytes
     tokio::spawn(async move {
-        while let Ok(Some((op, payload))) = read_frame(&mut net_r).await {
-            match op {
-                0x0 | 0x2 => {
-                    if pipe_w.write_all(&payload).await.is_err() {
-                        break;
+        let (mut net_r, mut net_w) = tokio::io::split(stream);
+        let (mut pipe_r, mut pipe_w) = tokio::io::split(ours);
+        // Bounded: whoever sends pings and doesn't read the pongs is made to
+        // wait, not remembered.
+        let (pong_tx, mut pong_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+        let inbound = async {
+            while let Ok(Some((op, payload))) = read_frame(&mut net_r).await {
+                let ok = match op {
+                    0x0 | 0x2 => pipe_w.write_all(&payload).await.is_ok(),
+                    0x9 => pong_tx.send(payload).await.is_ok(),
+                    0x8 => false,
+                    _ => true, // text, pong: ignored
+                };
+                if !ok {
+                    break;
+                }
+            }
+        };
+        let outbound = async {
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                let (op, body) = tokio::select! {
+                    n = pipe_r.read(&mut buf) => match n {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => (0x2, &buf[..n]),
+                    },
+                    Some(p) = pong_rx.recv() => {
+                        buf[..p.len()].copy_from_slice(&p);
+                        (0xA, &buf[..p.len()])
                     }
+                };
+                let sent = tokio::time::timeout(WRITE_TIMEOUT, write_frame(&mut net_w, op, body));
+                if !matches!(sent.await, Ok(Ok(()))) {
+                    break;
                 }
-                0x9 => {
-                    let _ = pong_tx.send(payload);
-                }
-                0x8 => break,
-                _ => {} // text, pong: ignored
             }
+        };
+        tokio::select! {
+            _ = inbound => {}
+            _ = outbound => {}
         }
-        let _ = pipe_w.shutdown().await;
-    });
-    // bytes → WebSocket
-    tokio::spawn(async move {
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            tokio::select! {
-                n = pipe_r.read(&mut buf) => match n {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => if write_frame(&mut net_w, 0x2, &buf[..n]).await.is_err() { break },
-                },
-                Some(p) = pong_rx.recv() => if write_frame(&mut net_w, 0xA, &p).await.is_err() { break },
-            }
-        }
-        let _ = write_frame(&mut net_w, 0x8, &[]).await;
-        let _ = net_w.shutdown().await;
+        let bye = async {
+            let _ = write_frame(&mut net_w, 0x8, &[]).await;
+            let _ = net_w.shutdown().await;
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(1), bye).await;
     });
     theirs
 }
@@ -358,7 +408,7 @@ async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<(u8, Vec<u
         127 => r.read_u64().await?,
         n => n as u64,
     };
-    if len > MAX_WS_PAYLOAD {
+    if len > if op >= 0x8 { MAX_WS_CONTROL } else { MAX_WS_PAYLOAD } {
         bail!("frame too large");
     }
     let mut mask = [0u8; 4];
@@ -408,6 +458,76 @@ mod tests {
             assert!(csp(Some(evil)).contains("connect-src 'self';"), "{evil:?}");
         }
         assert!(csp(None).contains("connect-src 'self';"));
+    }
+
+    #[test]
+    fn only_names_nobody_else_controls_reach_us() {
+        let adv = "node.example:4700";
+        for ok in [
+            "10.0.0.5:4700",
+            "[::1]:4700",
+            "localhost:1",
+            "node.example",
+            "NODE.example:9",
+            "abc.onion",
+        ] {
+            assert!(our_name(Some(ok), adv), "{ok}");
+        }
+        for bad in ["evil.example:4700", "", "node.example.evil.org", "10.0.0.5.evil.org"] {
+            assert!(!our_name(Some(bad), adv), "{bad}");
+        }
+        assert!(!our_name(None, adv) && !our_name(Some(""), ""));
+    }
+
+    /// A masked client frame.
+    fn client_frame(op: u8, body: &[u8]) -> Vec<u8> {
+        let mut f = vec![0x80 | op];
+        match body.len() {
+            n if n < 126 => f.push(0x80 | n as u8),
+            n => {
+                f.push(0x80 | 127);
+                f.extend_from_slice(&(n as u64).to_be_bytes());
+            }
+        }
+        f.extend_from_slice(&[0; 4]);
+        f.extend_from_slice(body);
+        f
+    }
+
+    #[tokio::test]
+    async fn bridge_carries_bytes_and_ends_with_either_side() {
+        let (mut client, server) = tokio::io::duplex(1 << 16);
+        let mut peer = bridge(server);
+        client.write_all(&client_frame(0x2, b"hello")).await.unwrap();
+        client.write_all(&client_frame(0x9, b"hi")).await.unwrap();
+        let mut b = [0u8; 5];
+        peer.read_exact(&mut b).await.unwrap();
+        assert_eq!(&b, b"hello");
+        let mut pong = [0u8; 4];
+        client.read_exact(&mut pong).await.unwrap();
+        assert_eq!(&pong, &[0x8A, 2, b'h', b'i']);
+        // An oversized ping ends it, on both sides.
+        client.write_all(&client_frame(0x9, &[0; 200])).await.unwrap();
+        assert_eq!(peer.read(&mut b).await.unwrap(), 0);
+
+        let (mut client, server) = tokio::io::duplex(1 << 16);
+        drop(bridge(server));
+        let mut rest = Vec::new();
+        client.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(rest, [0x88, 0], "closes when the peer code is done");
+    }
+
+    #[tokio::test]
+    async fn a_ping_flood_from_someone_who_never_reads_costs_nothing() {
+        let (mut client, server) = tokio::io::duplex(256);
+        let _peer = bridge(server);
+        // Every one of these used to queue a pong. Now we just stop reading.
+        let flood = async {
+            for _ in 0..100_000 {
+                client.write_all(&client_frame(0x9, &[7; 125])).await.unwrap();
+            }
+        };
+        assert!(tokio::time::timeout(Duration::from_millis(300), flood).await.is_err());
     }
 
     #[test]

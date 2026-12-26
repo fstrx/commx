@@ -6,6 +6,10 @@
 //! The name and the size on disk say little, and the bytes look random. The
 //! file key exists only in RAM, so dropping it (a nuke) makes the blob noise,
 //! and the blob is unlinked too.
+//!
+//! Chunks are checked under the daemon lock but written outside it: accepting
+//! one hands back a [`StoreJob`] that the connection's own task runs on a
+//! blocking thread, so a slow disk only slows the sender down.
 
 use anyhow::{bail, Context, Result};
 use commx_core::chain::{chunk_aad, FileMeta, FILE_CHUNK};
@@ -13,9 +17,11 @@ use commx_core::crypto::aead_decrypt;
 use commx_core::ipc::FileInfo;
 use commx_core::secmem::Locked;
 use rand::{rngs::OsRng, RngCore};
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 const SLOT: u64 = (24 + 4 + FILE_CHUNK + 16).next_multiple_of(64) as u64;
 
@@ -33,8 +39,36 @@ pub fn blob_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("blobs")
 }
 
+/// Received files one room may keep on this disk, all together and per sender.
+pub const MAX_ROOM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub const MAX_AUTHOR_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Take the data folder for this process. A second daemon on the same folder
+/// would delete the blobs the first one is using, so it must not start.
+/// The lock goes when the returned file is dropped, or the process dies.
+pub fn lock_data_dir(data_dir: &Path) -> Result<File> {
+    let path = data_dir.join("commxd.lock");
+    let f = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("can't open {}", path.display()))?;
+    match f.try_lock() {
+        Ok(()) => Ok(f),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            bail!("another commxd is already using {}", data_dir.display())
+        }
+        Err(std::fs::TryLockError::Error(e)) => {
+            // Some filesystems have no locks; better to run than not.
+            eprintln!("commxd: can't lock {}: {e}", data_dir.display());
+            Ok(f)
+        }
+    }
+}
+
 /// Blobs left behind by a crash are undecryptable (their keys died with the
-/// process); remove them at startup.
+/// process); remove them at startup. Call only while holding the lock.
 pub fn purge_orphans(data_dir: &Path) {
     let dir = blob_dir(data_dir);
     let _ = std::fs::remove_dir_all(&dir);
@@ -42,7 +76,52 @@ pub fn purge_orphans(data_dir: &Path) {
 
 pub struct Blob {
     path: PathBuf,
-    file: File,
+    file: Arc<File>,
+}
+
+#[cfg(unix)]
+fn write_at(f: &File, buf: &[u8], at: u64) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::write_all_at(f, buf, at)
+}
+
+#[cfg(windows)]
+fn write_at(f: &File, mut buf: &[u8], mut at: u64) -> std::io::Result<()> {
+    while !buf.is_empty() {
+        let n = std::os::windows::fs::FileExt::seek_write(f, buf, at)?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        buf = &buf[n..];
+        at += n as u64;
+    }
+    Ok(())
+}
+
+/// One accepted chunk on its way to disk.
+pub struct StoreJob {
+    file: Arc<File>,
+    idx: u32,
+    nonce: [u8; 24],
+    ct: Vec<u8>,
+    /// Slots to fill with noise after the last chunk.
+    pad: std::ops::Range<u64>,
+}
+
+impl StoreJob {
+    /// Blocking.
+    pub fn run(&self) -> Result<()> {
+        let mut slot = vec![0u8; SLOT as usize];
+        slot[..24].copy_from_slice(&self.nonce);
+        slot[24..28].copy_from_slice(&(self.ct.len() as u32).to_le_bytes());
+        slot[28..28 + self.ct.len()].copy_from_slice(&self.ct);
+        OsRng.fill_bytes(&mut slot[28 + self.ct.len()..]);
+        write_at(&self.file, &slot, self.idx as u64 * SLOT)?;
+        for i in self.pad.clone() {
+            OsRng.fill_bytes(&mut slot);
+            write_at(&self.file, &slot, i * SLOT)?;
+        }
+        Ok(())
+    }
 }
 
 impl Blob {
@@ -62,29 +141,7 @@ impl Blob {
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
         let file = opts.open(&path)?;
-        Ok(Self { path, file })
-    }
-
-    fn write_slot(&mut self, idx: u64, nonce: &[u8; 24], ct: &[u8]) -> Result<()> {
-        let mut slot = vec![0u8; SLOT as usize];
-        slot[..24].copy_from_slice(nonce);
-        slot[24..28].copy_from_slice(&(ct.len() as u32).to_le_bytes());
-        slot[28..28 + ct.len()].copy_from_slice(ct);
-        OsRng.fill_bytes(&mut slot[28 + ct.len()..]);
-        self.file.seek(SeekFrom::Start(idx * SLOT))?;
-        self.file.write_all(&slot)?;
-        Ok(())
-    }
-
-    fn fill_padding(&mut self, from: u64, to: u64) -> Result<()> {
-        let mut slot = vec![0u8; SLOT as usize];
-        for idx in from..to {
-            OsRng.fill_bytes(&mut slot);
-            self.file.seek(SeekFrom::Start(idx * SLOT))?;
-            self.file.write_all(&slot)?;
-        }
-        self.file.flush()?;
-        Ok(())
+        Ok(Self { path, file: Arc::new(file) })
     }
 }
 
@@ -95,9 +152,11 @@ impl Drop for Blob {
 }
 
 pub enum FileState {
-    Sending,
+    /// Chunks handed to the network so far.
+    Sending(u32),
     Sent,
-    Receiving { got: Vec<bool>, count: u32 },
+    /// Chunks safely on disk so far.
+    Receiving(u32),
     Verifying,
     Ready,
     Failed(String),
@@ -116,6 +175,23 @@ pub struct FileEntry {
     pub blob: Option<Blob>,
     pub state: FileState,
     pub last_progress: std::time::Instant,
+    /// Chunks that arrived and checked out, whether or not we keep the file:
+    /// the host relays each one exactly once.
+    got: Vec<bool>,
+    accepted: u32,
+    /// The author sent something no honest client would.
+    bad: bool,
+    /// Host: members too slow to keep receiving this file.
+    pub skip: HashSet<[u8; 32]>,
+}
+
+/// What to do with a chunk that arrived.
+pub enum Chunk {
+    /// Garbage, a repeat, or after the end: ignore, and don't relay.
+    Rejected,
+    /// Good. Relay it, and store it if there's a job (we may have declined
+    /// the file ourselves).
+    Accepted(Option<StoreJob>),
 }
 
 impl FileEntry {
@@ -126,12 +202,16 @@ impl FileEntry {
         from: String,
         meta: &FileMeta,
         data_dir: &Path,
+        // Bytes this room (and this sender) may still store.
+        quota: u64,
     ) -> Self {
-        let (blob, state) = match Blob::create(data_dir) {
-            Ok(b) => {
-                (Some(b), FileState::Receiving { got: vec![false; meta.chunks as usize], count: 0 })
+        let (blob, state) = if meta.size > quota {
+            (None, FileState::Failed("over this room's file limit".into()))
+        } else {
+            match Blob::create(data_dir) {
+                Ok(b) => (Some(b), FileState::Receiving(0)),
+                Err(e) => (None, FileState::Failed(format!("can't store: {e}"))),
             }
-            Err(e) => (None, FileState::Failed(format!("can't store: {e}"))),
         };
         Self::new(no, id, author, from, meta, blob, state)
     }
@@ -143,7 +223,7 @@ impl FileEntry {
         from: String,
         meta: &FileMeta,
     ) -> Self {
-        Self::new(no, id, author, from, meta, None, FileState::Sending)
+        Self::new(no, id, author, from, meta, None, FileState::Sending(0))
     }
 
     fn new(
@@ -168,22 +248,39 @@ impl FileEntry {
             blob,
             state,
             last_progress: std::time::Instant::now(),
+            got: vec![false; meta.chunks as usize],
+            accepted: 0,
+            bad: false,
+            skip: HashSet::new(),
         }
+    }
+
+    /// Disk space this file takes or will take.
+    pub fn held(&self) -> u64 {
+        self.blob.as_ref().map_or(0, |_| self.size)
+    }
+
+    /// Give up on this file and drop what's here of it.
+    pub fn fail(&mut self, why: impl Into<String>) {
+        self.state = FileState::Failed(why.into());
+        self.blob = None;
+    }
+
+    fn percent(&self, n: u32) -> u64 {
+        n as u64 * 100 / self.chunks.max(1) as u64
     }
 
     /// Receiving, but nothing arrived for a while (sender left, or a relay
     /// skipped chunks for us).
     pub fn stalled(&self, after: std::time::Duration) -> bool {
-        matches!(self.state, FileState::Receiving { .. }) && self.last_progress.elapsed() > after
+        matches!(self.state, FileState::Receiving(_)) && self.last_progress.elapsed() > after
     }
 
     pub fn info(&self) -> FileInfo {
         let state = match &self.state {
-            FileState::Sending => "sending".into(),
+            FileState::Sending(n) => format!("sending {}%", self.percent(*n)),
             FileState::Sent => "sent".into(),
-            FileState::Receiving { count, .. } => {
-                format!("receiving {}%", (*count as u64 * 100) / self.chunks.max(1) as u64)
-            }
+            FileState::Receiving(n) => format!("receiving {}%", self.percent(*n)),
             FileState::Verifying => "verifying".into(),
             FileState::Ready => "ready".into(),
             FileState::Failed(e) => format!("failed: {e}"),
@@ -197,45 +294,58 @@ impl FileEntry {
         }
     }
 
-    /// Store one chunk. Returns true when the last missing chunk arrived.
-    pub fn store_chunk(&mut self, idx: u32, nonce: &[u8; 24], ct: &[u8]) -> bool {
-        let FileState::Receiving { got, count } = &mut self.state else { return false };
-        if idx >= self.chunks || got[idx as usize] {
-            return false;
+    /// Check a chunk that arrived. Cheap and in memory; the disk write is the
+    /// returned job.
+    pub fn accept_chunk(&mut self, idx: u32, nonce: &[u8; 24], ct: &[u8]) -> Chunk {
+        if self.bad || self.got.get(idx as usize).is_none_or(|got| *got) {
+            return Chunk::Rejected;
         }
         // Authenticate now so garbage is caught early; plaintext is dropped (wiped).
         let Ok(plain) = aead_decrypt(self.key.bytes(), nonce, ct, &chunk_aad(&self.id, idx)) else {
-            self.state = FileState::Failed("corrupt chunk".into());
-            self.blob = None;
-            return false;
+            self.bad = true;
+            self.fail("corrupt chunk");
+            return Chunk::Rejected;
         };
-        // Exact size: a bigger chunk would overflow its slot in write_slot,
-        // a smaller one would fail verify() after the whole transfer.
+        // Exact size: a bigger chunk would overflow its slot on disk, a
+        // smaller one would fail verify() after the whole transfer.
         let start = idx as usize * FILE_CHUNK;
         let want = (self.size as usize - start).min(FILE_CHUNK);
         if plain.len() != want {
-            self.state = FileState::Failed("wrong chunk size".into());
-            self.blob = None;
-            return false;
+            self.bad = true;
+            self.fail("wrong chunk size");
+            return Chunk::Rejected;
         }
-        let Some(blob) = &mut self.blob else { return false };
-        if let Err(e) = blob.write_slot(idx as u64, nonce, ct) {
-            self.state = FileState::Failed(format!("disk: {e}"));
-            self.blob = None;
-            return false;
-        }
-        got[idx as usize] = true;
-        *count += 1;
+        self.got[idx as usize] = true;
+        self.accepted += 1;
         self.last_progress = std::time::Instant::now();
-        if *count == self.chunks {
-            let pad = blob.fill_padding(self.chunks as u64, padded_slots(self.chunks));
-            self.state = match pad {
-                Ok(()) => FileState::Verifying,
-                Err(e) => FileState::Failed(format!("disk: {e}")),
-            };
-            return matches!(self.state, FileState::Verifying);
+        let last = self.accepted == self.chunks;
+        let job = match (&self.state, &self.blob) {
+            (FileState::Receiving(_), Some(blob)) => Some(StoreJob {
+                file: blob.file.clone(),
+                idx,
+                nonce: *nonce,
+                ct: ct.to_vec(),
+                pad: if last { self.chunks as u64..padded_slots(self.chunks) } else { 0..0 },
+            }),
+            _ => None,
+        };
+        Chunk::Accepted(job)
+    }
+
+    /// A [`StoreJob`] finished. Returns a reader to verify the file with once
+    /// everything is on disk.
+    pub fn chunk_stored(&mut self, res: Result<()>) -> Option<BlobReader> {
+        let FileState::Receiving(n) = &mut self.state else { return None };
+        if let Err(e) = res {
+            self.fail(format!("disk: {e}"));
+            return None;
         }
-        false
+        *n += 1;
+        if *n < self.chunks {
+            return None;
+        }
+        self.state = FileState::Verifying;
+        self.reader()
     }
 
     /// What a blocking task needs to verify or export this file.
@@ -303,27 +413,87 @@ impl BlobReader {
         Ok(())
     }
 
+    /// Write the checked, decrypted contents to an open file.
+    pub fn write_to(&self, out: &mut File) -> Result<()> {
+        self.verify()?;
+        self.stream(|p| Ok(out.write_all(p)?))
+    }
+
     /// Write a decrypted copy to `dest`, refusing to overwrite anything.
     pub fn export(&self, dest: &Path) -> Result<()> {
         self.verify()?;
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
-        // Never follow a symlink someone planted at the destination name.
+        // Never follow a symlink someone planted at the destination name, and
+        // don't let other users read what was a private file.
         #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NOFOLLOW);
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW).mode(0o600);
+        }
         let mut out =
             opts.open(dest).with_context(|| format!("can't create {}", dest.display()))?;
         let res = self.stream(|p| Ok(out.write_all(p)?));
         if res.is_err() {
             let _ = std::fs::remove_file(dest);
+        } else {
+            mark_downloaded(&out, dest);
         }
         res
     }
 }
 
+/// Files the app around this daemon opened for it. An Android app gets open
+/// files from the system's picker, not paths. Keyed by a random name that
+/// stands in for the path in `SendFile` and `SaveFile`, and usable once.
+static HANDED: Mutex<Vec<(String, File, String)>> = Mutex::new(Vec::new());
+
+/// Give the daemon an open file called `name`; returns what to say as its path.
+pub fn hand_over(file: File, name: &str) -> String {
+    let mut id = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut id);
+    let token = format!("handed:{}", hex::encode(id));
+    let mut all = HANDED.lock().unwrap_or_else(|e| e.into_inner());
+    all.push((token.clone(), file, name.to_string()));
+    token
+}
+
+/// Take back a file given to [`hand_over`].
+pub fn take_handed(token: &str) -> Option<(File, String)> {
+    let mut all = HANDED.lock().unwrap_or_else(|e| e.into_inner());
+    let i = all.iter().position(|(t, ..)| t == token)?;
+    let (_, file, name) = all.swap_remove(i);
+    Some((file, name))
+}
+
+/// Tell the OS this file came from someone else, so it asks before running it
+/// (macOS quarantine, Windows Mark of the Web). Best effort; says nothing
+/// about who or where from.
+#[allow(unused_variables)]
+fn mark_downloaded(f: &File, dest: &Path) {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        use std::os::fd::AsRawFd;
+        let value = b"0081;00000000;commx;";
+        libc::fsetxattr(
+            f.as_raw_fd(),
+            c"com.apple.quarantine".as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+            0,
+        );
+    }
+    #[cfg(windows)]
+    {
+        let mut stream = dest.as_os_str().to_owned();
+        stream.push(":Zone.Identifier");
+        let _ = std::fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n");
+    }
+}
+
 /// Hash a file and count its size (first pass before announcing).
-pub fn hash_file(path: &Path) -> Result<(u64, [u8; 32])> {
-    let mut f = File::open(path).with_context(|| format!("can't open {}", path.display()))?;
+pub fn hash_file(f: &mut File) -> Result<(u64, [u8; 32])> {
     let mut h = blake3::Hasher::new();
     let mut buf = zeroize::Zeroizing::new(vec![0u8; FILE_CHUNK]);
     let mut size = 0u64;
@@ -366,13 +536,15 @@ mod tests {
             key,
         };
         let id = [3u8; 16];
-        let mut e = FileEntry::incoming(1, id, [0; 32], "bob".into(), &meta, &dir);
-        let mut done = false;
+        let mut e = FileEntry::incoming(1, id, [0; 32], "bob".into(), &meta, &dir, u64::MAX);
+        let mut done = None;
         for (i, chunk) in data.chunks(FILE_CHUNK).enumerate().rev() {
             let (n, ct) = aead_encrypt(&key, chunk, &chunk_aad(&id, i as u32)).unwrap();
-            done = e.store_chunk(i as u32, &n, &ct);
+            let Chunk::Accepted(Some(job)) = e.accept_chunk(i as u32, &n, &ct) else { panic!() };
+            assert!(matches!(e.accept_chunk(i as u32, &n, &ct), Chunk::Rejected), "repeat");
+            done = e.chunk_stored(job.run());
         }
-        assert!(done);
+        assert!(done.is_some());
         let blob_path = e.blob.as_ref().unwrap().path.clone();
         let on_disk = std::fs::read(&blob_path).unwrap();
         assert_eq!(on_disk.len() as u64, 4 * SLOT, "padded to bucket");
@@ -388,6 +560,12 @@ mod tests {
         r.export(&out).unwrap();
         assert_eq!(std::fs::read(&out).unwrap(), data);
         assert!(r.export(&out).is_err(), "never overwrites");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&out).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
 
         drop(e);
         assert!(!blob_path.exists(), "blob unlinked on drop");
@@ -409,14 +587,33 @@ mod tests {
             key,
         };
         let id = [4u8; 16];
-        let mut e = FileEntry::incoming(1, id, [0; 32], "mallory".into(), &meta, &dir);
+        let mut e = FileEntry::incoming(1, id, [0; 32], "mallory".into(), &meta, &dir, u64::MAX);
 
         // validly encrypted (author has the key), but bigger than a chunk
         let big = vec![7u8; FILE_CHUNK + 1000];
         let (n, ct) = aead_encrypt(&key, &big, &chunk_aad(&id, 0)).unwrap();
 
-        assert!(!e.store_chunk(0, &n, &ct));
+        assert!(matches!(e.accept_chunk(0, &n, &ct), Chunk::Rejected));
         assert!(matches!(e.state, FileState::Failed(_)));
+        // Nothing after that is relayed either.
+        let (n, ct) = aead_encrypt(&key, &big[..FILE_CHUNK], &chunk_aad(&id, 1)).unwrap();
+        assert!(matches!(e.accept_chunk(1, &n, &ct), Chunk::Rejected));
+
+        // Over the limit: not stored here, but still relayed to the others.
+        let mut e = FileEntry::incoming(1, id, [0; 32], "bob".into(), &meta, &dir, 10);
+        assert!(matches!(e.state, FileState::Failed(_)));
+        assert!(matches!(e.accept_chunk(1, &n, &ct), Chunk::Accepted(None)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_daemon_per_data_folder() {
+        let dir = std::env::temp_dir().join(format!("cx-files-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = lock_data_dir(&dir).unwrap();
+        assert!(lock_data_dir(&dir).is_err());
+        drop(first);
+        lock_data_dir(&dir).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

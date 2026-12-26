@@ -2,28 +2,29 @@
 //! RAM only. Locked with a std mutex and never held across an await.
 
 use anyhow::{anyhow, bail, Result};
-use commx_core::chain::{file_meta_aad, msg_aad, Block, Body, Chain, ChatPlain, FileMeta, Payload};
-use commx_core::crypto::{aead_decrypt, aead_encrypt, open_sealed, seal_to, RoomKey};
-use commx_core::identity::{verify, Identity};
-use commx_core::invite::{check_password_proof, Invite};
-use commx_core::ipc::{AliasInfo, ChatLine, FileInfo, IpcEvent, RoomSummary};
+use commx_core::chain::{file_meta_aad, Block, Body, Chain, FileMeta, Payload};
+use commx_core::crypto::{aead_decrypt, aead_encrypt, open_sealed, room_key_ctx, seal_to, RoomKey};
+use commx_core::identity::Identity;
+use commx_core::ipc::{AliasInfo, ChatLine, FileInfo, IpcEvent, RoomOpts, RoomSummary};
 use commx_core::pending::{Kind, PendingSubmits};
-use commx_core::room::{KillMode, MemberInfo, RoomConfig, MIN_GRACE_SECS};
-use commx_core::secmem::{Locked, SealedLog};
+use commx_core::room::{KillMode, MemberInfo, RoomConfig, MAX_GRACE_SECS, MIN_GRACE_SECS};
+use commx_core::secmem::Locked;
 use commx_core::text::{clean, safe_file_name, valid_name};
-use commx_core::wire::{channel_binding, WireMsg};
-use commx_core::{room_id_hex, RoomId, MAX_TEXT_LEN};
+use commx_core::timeline::Timeline;
+use commx_core::wire::WireMsg;
+use commx_core::{room_id_hex, RoomId};
 use rand::{rngs::OsRng, RngCore};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use zeroize::Zeroizing;
 
+use crate::admit::{PendingInvite, PwInvite, Waiting};
 use crate::call::Call;
-use crate::files::{BlobReader, FileEntry};
+use crate::files::{BlobReader, Chunk, FileEntry, FileState, StoreJob};
 use crate::power::Power;
 use crate::transport::Net;
 use crate::udp::{Outbox, UdpPath};
@@ -71,15 +72,17 @@ impl EventSub {
                         return Some(plain);
                     }
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                // This client fell behind and events were overwritten, maybe a
+                // nuke among them: have it reload instead of guessing.
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    let json = serde_json::to_vec(&IpcEvent::Resync).expect("serialize event");
+                    return Some(Zeroizing::new(json));
+                }
                 Err(broadcast::error::RecvError::Closed) => return None,
             }
         }
     }
 }
-
-pub const INVITE_TTL: Duration = Duration::from_secs(10 * 60);
-pub const MAX_LINES: usize = 500;
 
 pub fn human_size(n: u64) -> String {
     match n {
@@ -87,6 +90,17 @@ pub fn human_size(n: u64) -> String {
         n if n >= 1 << 20 => format!("{:.1} MiB", n as f64 / (1u64 << 20) as f64),
         n if n >= 1 << 10 => format!("{:.1} KiB", n as f64 / 1024.0),
         n => format!("{n} B"),
+    }
+}
+
+/// `90` → `1m30s`.
+pub fn human_secs(n: u64) -> String {
+    let parts = [(n / 86400, "d"), (n / 3600 % 24, "h"), (n / 60 % 60, "m"), (n % 60, "s")];
+    let s: String = parts.iter().filter(|(n, _)| *n > 0).map(|(n, u)| format!("{n}{u}")).collect();
+    if s.is_empty() {
+        "0s".into()
+    } else {
+        s
     }
 }
 
@@ -108,26 +122,37 @@ pub const MEDIA_QUEUE: usize = 16;
 /// Member message rate limit: sustained per second, and burst.
 const SUBMIT_RATE: f64 = 5.0;
 const SUBMIT_BURST: f64 = 20.0;
+/// Same for joining and leaving calls.
+const PRESENCE_RATE: f64 = 1.0;
+const PRESENCE_BURST: f64 = 10.0;
+
+/// A message on its way out. Shared, so sending one block to fifty members
+/// doesn't copy it fifty times.
+pub type Outgoing = Arc<WireMsg>;
+/// Who to send something to, and the queue that leads there.
+pub type Targets = Vec<([u8; 32], mpsc::Sender<Outgoing>)>;
 
 /// Sending halves of a connection's three priority lanes.
 pub struct Lanes {
-    pub ctl: mpsc::Sender<WireMsg>,
-    pub bulk: mpsc::Sender<WireMsg>,
-    pub media: mpsc::Sender<WireMsg>,
+    pub ctl: mpsc::Sender<Outgoing>,
+    pub bulk: mpsc::Sender<Outgoing>,
+    pub media: mpsc::Sender<Outgoing>,
 }
 
 /// One live connection. Dropping it closes the channel: the writer drains and
 /// exits, and the dropped cancel sender stops the reader.
 pub struct Peer {
-    tx: mpsc::Sender<WireMsg>,
+    /// Tells this connection from an earlier one of the same member.
+    pub conn: u64,
+    tx: mpsc::Sender<Outgoing>,
     /// File chunks: awaited (backpressure) instead of try_send.
-    bulk: mpsc::Sender<WireMsg>,
+    bulk: mpsc::Sender<Outgoing>,
     /// Voice: try_send, and a full queue just drops the frame (it'd be late).
-    media: mpsc::Sender<WireMsg>,
+    media: mpsc::Sender<Outgoing>,
     pub last_seen: Instant,
     overflowed: AtomicBool,
-    tokens: f64,
-    refilled: Instant,
+    submits: Bucket,
+    presence: Bucket,
     /// UDP fast path for voice (direct-TCP mode only).
     pub udp: Option<Box<UdpPath>>,
     _cancel: oneshot::Sender<()>,
@@ -135,30 +160,41 @@ pub struct Peer {
 
 impl Peer {
     pub fn new(lanes: Lanes, cancel: oneshot::Sender<()>, udp: Option<UdpPath>) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
         let Lanes { ctl: tx, bulk, media } = lanes;
         Self {
+            conn: NEXT.fetch_add(1, Ordering::Relaxed),
             tx,
             bulk,
             media,
             last_seen: Instant::now(),
             overflowed: AtomicBool::new(false),
-            tokens: SUBMIT_BURST,
-            refilled: Instant::now(),
+            submits: Bucket::new(SUBMIT_RATE, SUBMIT_BURST),
+            presence: Bucket::new(PRESENCE_RATE, PRESENCE_BURST),
             udp: udp.map(Box::new),
             _cancel: cancel,
         }
     }
 
+    /// Stands in while there's no connection: whatever is sent goes nowhere.
+    pub fn dead(last_seen: Instant) -> Self {
+        let lane = || mpsc::channel(1).0;
+        let lanes = Lanes { ctl: lane(), bulk: lane(), media: lane() };
+        let mut p = Self::new(lanes, oneshot::channel().0, None);
+        p.last_seen = last_seen;
+        p
+    }
+
     /// Never blocks. A peer that can't keep up is flagged and dropped on the
     /// next tick instead of growing memory without bound.
-    pub fn send(&self, msg: WireMsg) {
-        if self.tx.try_send(msg).is_err() {
+    pub fn send(&self, msg: impl Into<Outgoing>) {
+        if self.tx.try_send(msg.into()).is_err() {
             self.overflowed.store(true, Ordering::Relaxed);
         }
     }
 
     /// Voice: UDP when that path is live, else the TCP media lane.
-    pub fn send_media(&self, msg: WireMsg) {
+    pub fn send_media(&self, msg: Outgoing) {
         if self.udp.as_ref().is_some_and(|u| u.send_voice(&msg)) {
             return;
         }
@@ -173,19 +209,37 @@ impl Peer {
         }
     }
 
-    pub fn bulk(&self) -> mpsc::Sender<WireMsg> {
+    pub fn bulk(&self) -> mpsc::Sender<Outgoing> {
         self.bulk.clone()
+    }
+
+    /// The control lane itself, to use after this peer is gone.
+    pub fn sender(&self) -> mpsc::Sender<Outgoing> {
+        self.tx.clone()
     }
 
     pub fn overflowed(&self) -> bool {
         self.overflowed.load(Ordering::Relaxed)
     }
+}
 
-    /// Token bucket for member submissions.
-    fn allow_submit(&mut self) -> bool {
+/// Token bucket for what members may ask of the host.
+struct Bucket {
+    rate: f64,
+    burst: f64,
+    tokens: f64,
+    refilled: Instant,
+}
+
+impl Bucket {
+    fn new(rate: f64, burst: f64) -> Self {
+        Self { rate, burst, tokens: burst, refilled: Instant::now() }
+    }
+
+    fn take(&mut self) -> bool {
         let now = Instant::now();
-        let refill = now.duration_since(self.refilled).as_secs_f64() * SUBMIT_RATE;
-        self.tokens = (self.tokens + refill).min(SUBMIT_BURST);
+        let refill = now.duration_since(self.refilled).as_secs_f64() * self.rate;
+        self.tokens = (self.tokens + refill).min(self.burst);
         self.refilled = now;
         if self.tokens >= 1.0 {
             self.tokens -= 1.0;
@@ -217,42 +271,6 @@ pub struct WebInfo {
     pub cert: Option<String>,
 }
 
-pub struct PendingInvite {
-    pub room_id: RoomId,
-    pub expires: Instant,
-}
-
-/// Wrong passwords tolerated per room within `PW_FAIL_WINDOW` before the
-/// password invite stops answering until older failures age out.
-pub const PW_MAX_FAILS: usize = 5;
-pub const PW_FAIL_WINDOW: Duration = Duration::from_secs(10 * 60);
-
-/// A reusable `cx2:` invite (host only). Lives and dies with the room.
-pub struct PwInvite {
-    pub token: [u8; 16],
-    /// `invite::password_key`; wiped on drop.
-    pub key: Zeroizing<[u8; 32]>,
-    pub fails: VecDeque<Instant>,
-}
-
-impl PwInvite {
-    /// Too many recent wrong passwords?
-    pub fn locked(&mut self, now: Instant) -> bool {
-        while self.fails.front().is_some_and(|t| now.duration_since(*t) > PW_FAIL_WINDOW) {
-            self.fails.pop_front();
-        }
-        self.fails.len() >= PW_MAX_FAILS
-    }
-}
-
-/// How a joiner is authorised.
-pub enum JoinAuth {
-    /// Single-use `cx1:` token.
-    Token([u8; 16]),
-    /// `cx2:` token plus a channel-bound password proof.
-    Password { token: [u8; 16], proof: [u8; 32] },
-}
-
 /// Milliseconds on a monotonic clock, for the submit tracker.
 pub fn mono_ms(at: Instant) -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
@@ -269,13 +287,17 @@ pub struct Room {
     pub epoch: u32,
     pub chain: Chain,
     /// History, encrypted in RAM; dropped (key wiped) on nuke.
-    pub lines: SealedLog,
+    pub lines: Timeline,
     pub role: Role,
     pub last_hb: Instant,
     /// Where invites point (host only).
     pub addr: String,
     /// This room's onion service, taken down on nuke (Tor mode, host only).
     pub onion: Option<String>,
+    /// Goes into its invites: without it nobody can reach the onion service.
+    pub onion_key: Option<Locked<32>>,
+    /// Member, rooms that allow coming back: where the host is.
+    pub dial: Option<(String, Option<Locked<32>>)>,
     /// Shared files; dropping an entry wipes its key and unlinks its blob.
     pub files: HashMap<[u8; 16], FileEntry>,
     pub next_file_no: u32,
@@ -292,18 +314,116 @@ pub struct Room {
     pub radio: Option<commx_radio::Radio>,
     /// Member: own submissions waiting to come back from the host (OPEN-1).
     pub pending: PendingSubmits,
+    /// Newest block each member had seen when they last wrote something.
+    pub seen_by: HashMap<[u8; 32], u64>,
+    /// Members whose safety number the user confirmed (this session only).
+    pub verified: HashSet<[u8; 32]>,
+    pub created: Instant,
+    /// Host: when the room key last changed, and messages under it since.
+    pub key_since: Instant,
+    pub key_msgs: u32,
+    /// Host: no more joins.
+    pub locked: bool,
+    /// Host: joiners wait until the user lets them in.
+    pub approve: bool,
+    pub waiting: HashMap<String, Waiting>,
+    pub banned: HashSet<[u8; 32]>,
+    /// Host, rooms that allow coming back: recent blocks (ciphertext) for
+    /// members who missed them, and members whose connection broke.
+    pub backlog: VecDeque<Block>,
+    pub away: HashMap<[u8; 32], Instant>,
+    /// Member: the connection broke at this time and we're trying to return.
+    pub lost: Option<Instant>,
+    /// Ends the room's own listener (Tor mode) when the room is dropped.
+    pub listener: Option<oneshot::Sender<()>>,
+    /// Hostile-member tests resend it.
+    #[cfg(debug_assertions)]
+    pub last_submit: Option<Payload>,
+    /// The last notice and when, to not repeat it.
+    last_notice: Option<(String, Instant)>,
 }
+
+/// What a new `Room` can't default.
+pub struct RoomBase {
+    pub cfg: RoomConfig,
+    pub me: Arc<Identity>,
+    pub host: MemberInfo,
+    pub members: Vec<MemberInfo>,
+    pub key: RoomKey,
+    pub epoch: u32,
+    pub chain: Chain,
+    pub role: Role,
+    pub addr: String,
+}
+
+/// Same notice again within this time: not repeated.
+const NOTICE_REPEAT: Duration = Duration::from_secs(10);
+/// The host changes the room key this often while people talk, so a key taken
+/// from memory opens an hour of recorded messages, not the room's whole life.
+pub const KEY_MAX_AGE: Duration = Duration::from_secs(60 * 60);
+pub const KEY_MAX_MSGS: u32 = 1000;
+/// Blocks kept for members who come back.
+const BACKLOG: usize = 256;
 
 /// Work the connection task does after releasing the lock.
 #[derive(Default)]
 pub struct Followup {
-    /// File chunks to relay, awaited one by one (backpressure).
-    pub forward: Vec<(mpsc::Sender<WireMsg>, WireMsg)>,
-    /// A file finished arriving and needs its hash checked.
-    pub verify: Option<(RoomId, [u8; 16], BlobReader)>,
+    /// The file a chunk belongs to.
+    pub file_id: Option<[u8; 16]>,
+    /// The chunk, to relay to these members, awaited (backpressure).
+    pub chunk: Option<Outgoing>,
+    pub forward: Vec<([u8; 32], mpsc::Sender<Outgoing>)>,
+    /// The same chunk on its way to our own disk.
+    pub store: Option<StoreJob>,
 }
 
 impl Room {
+    pub fn new(d: &Daemon, b: RoomBase) -> Self {
+        let now = Instant::now();
+        Self {
+            id: b.chain.room_id,
+            cfg: b.cfg,
+            me: b.me,
+            host: b.host,
+            members: b.members,
+            keys: HashMap::from([(b.epoch, b.key)]),
+            epoch: b.epoch,
+            chain: b.chain,
+            lines: Timeline::default(),
+            role: b.role,
+            last_hb: now,
+            addr: b.addr,
+            onion: None,
+            onion_key: None,
+            dial: None,
+            files: HashMap::new(),
+            next_file_no: 0,
+            data_dir: d.data_dir.clone(),
+            call: None,
+            over_tor: d.net.is_tor(),
+            pw_invite: None,
+            fault_armed: None,
+            radio: None,
+            pending: PendingSubmits::default(),
+            seen_by: HashMap::new(),
+            verified: HashSet::new(),
+            created: now,
+            key_since: now,
+            key_msgs: 0,
+            locked: false,
+            approve: false,
+            waiting: HashMap::new(),
+            banned: HashSet::new(),
+            backlog: VecDeque::new(),
+            away: HashMap::new(),
+            lost: None,
+            listener: None,
+            #[cfg(debug_assertions)]
+            last_submit: None,
+            last_notice: None,
+        }
+    }
+
     pub fn is_host(&self) -> bool {
         matches!(self.role, Role::Host { .. })
     }
@@ -321,6 +441,7 @@ impl Room {
             members: self.members.iter().map(|m| m.name.clone()).collect(),
             link: match &self.role {
                 _ if self.radio.is_some() => "radio".into(),
+                _ if self.lost.is_some() => "reconnecting".into(),
                 _ if self.over_tor => "tor".into(),
                 Role::Member { host } => host.link().to_string(),
                 Role::Host { peers } => {
@@ -328,10 +449,18 @@ impl Room {
                     format!("udp {up}/{}", peers.len())
                 }
             },
+            announce_only: self.cfg.announce_only,
+            ttl_secs: self.cfg.ttl_secs,
+            locked: self.locked,
+            airtime_left: self.radio.as_ref().map(|r| r.airtime_left()),
+            send_wait_secs: self
+                .radio
+                .as_ref()
+                .map(|r| r.send_wait_ms(crate::radio::unix_ms()).div_ceil(1000)),
         }
     }
 
-    fn name_of(&self, pk: &[u8; 32]) -> Option<String> {
+    pub fn name_of(&self, pk: &[u8; 32]) -> Option<String> {
         self.members.iter().find(|m| &m.id.sign_pk == pk).map(|m| m.name.clone())
     }
 
@@ -341,21 +470,24 @@ impl Room {
     }
 
     pub fn system(&mut self, ev: &Events, text: impl Into<String>) {
-        let line = ChatLine {
-            from: "*".into(),
-            text: text.into(),
-            ts_min: commx_core::now_minute(),
-            mine: false,
-            system: true,
-        };
-        self.push(ev, line);
+        let text = text.into();
+        let now = Instant::now();
+        // Someone toggling the same thing over and over is one notice.
+        if let Some((last, at)) = &self.last_notice {
+            if *last == text && now.duration_since(*at) < NOTICE_REPEAT {
+                return;
+            }
+        }
+        self.push(ev, ChatLine::system(text.clone()));
+        self.last_notice = Some((text, now));
     }
 
     /// Send to every connection of this room (host: all members; member: host).
-    pub fn send_all(&self, msg: &WireMsg) {
+    pub fn send_all(&self, msg: impl Into<Outgoing>) {
+        let msg = msg.into();
         match &self.role {
             Role::Host { peers } => peers.values().for_each(|p| p.send(msg.clone())),
-            Role::Member { host } => host.send(msg.clone()),
+            Role::Member { host } => host.send(msg),
         }
     }
 
@@ -371,28 +503,48 @@ impl Room {
         }
     }
 
-    /// Host: rate-limit a member's submissions; floods are dropped silently.
+    /// Host: rate-limit a member's submissions.
     pub fn allow_submit(&mut self, pk: &[u8; 32]) -> bool {
         match &mut self.role {
-            Role::Host { peers } => peers.get_mut(pk).is_some_and(Peer::allow_submit),
+            Role::Host { peers } => peers.get_mut(pk).is_some_and(|p| p.submits.take()),
             Role::Member { .. } => false,
         }
+    }
+
+    pub fn allow_presence(&mut self, pk: &[u8; 32]) -> bool {
+        match &mut self.role {
+            Role::Host { peers } => peers.get_mut(pk).is_some_and(|p| p.presence.take()),
+            Role::Member { .. } => false,
+        }
+    }
+
+    /// One line about the rules of this room.
+    pub fn describe(&self, what: &str) -> String {
+        let c = &self.cfg;
+        let mut s =
+            format!("{what} · kill switch: {} · grace {}s", c.kill_mode.label(), c.grace_secs);
+        if c.resume {
+            s.push_str(" · may reconnect");
+        }
+        if c.announce_only {
+            s.push_str(" · only the host writes");
+        }
+        if let Some(t) = c.ttl_secs {
+            s.push_str(&format!(" · messages vanish after {}", human_secs(t as u64)));
+        }
+        if let Some(t) = c.max_age_secs {
+            s.push_str(&format!(" · room ends after {}", human_secs(t)));
+        }
+        s
     }
 
     fn set_key(&mut self, epoch: u32, key: RoomKey) {
         self.keys.insert(epoch, key);
         self.epoch = epoch;
+        self.key_since = Instant::now();
+        self.key_msgs = 0;
         // Keep the previous epoch for in-flight messages; drop the rest.
         self.keys.retain(|e, _| e.saturating_add(1) >= epoch);
-    }
-
-    fn decrypt_msg(&self, p: &Payload) -> Result<String> {
-        let Body::Msg { nonce, ct } = &p.body else { bail!("not a message") };
-        let key =
-            self.keys.get(&p.epoch).ok_or_else(|| anyhow!("unknown key epoch {}", p.epoch))?;
-        let plain = key.decrypt(nonce, ct, &msg_aad(&self.id, p.epoch, &p.author))?;
-        let msg: ChatPlain = postcard::from_bytes(&plain)?;
-        Ok(msg.text)
     }
 
     /// Interpret a block that's already part of the chain.
@@ -403,13 +555,9 @@ impl Room {
             self.pending.confirm(&p.author_sig);
         }
         let from_host = p.author == self.host.id.sign_pk;
+        self.seen_by.insert(p.author, p.seen_seq);
         match &p.body {
-            Body::Msg { .. } => {
-                let from =
-                    self.name_of(&p.author).ok_or_else(|| anyhow!("message from non-member"))?;
-                let text = clean(&self.decrypt_msg(p)?);
-                self.push(ev, ChatLine { from, text, ts_min: p.ts_min, mine, system: false });
-            }
+            Body::Msg { .. } => self.apply_msg(ev, block, mine)?,
             Body::KeyRotate { new_epoch, sealed } => {
                 if !from_host {
                     bail!("key rotation not from host");
@@ -420,7 +568,8 @@ impl Room {
                         .iter()
                         .find(|(pk, _)| *pk == me_pk)
                         .ok_or_else(|| anyhow!("excluded from key rotation"))?;
-                    let key = RoomKey::from_bytes(&open_sealed(&self.me, s)?)?;
+                    let ctx = room_key_ctx(&self.id, *new_epoch);
+                    let key = RoomKey::from_bytes(&open_sealed(&self.me, s, &ctx)?)?;
                     self.set_key(*new_epoch, key);
                 }
                 self.system(ev, format!("room key rotated (epoch {new_epoch})"));
@@ -429,6 +578,8 @@ impl Room {
                 if !from_host {
                     bail!("join not from host");
                 }
+                // The host picked this string; it ends up on screen.
+                let member = MemberInfo { name: clean(&member.name), id: member.id };
                 if !self.members.iter().any(|m| m.id == member.id) {
                     self.members.push(member.clone());
                 }
@@ -447,12 +598,25 @@ impl Room {
                 let entry = if mine {
                     FileEntry::outgoing(no, *file_id, p.author, from.clone(), &meta)
                 } else {
-                    FileEntry::incoming(no, *file_id, p.author, from.clone(), &meta, &self.data_dir)
+                    let quota = self.file_quota(&p.author);
+                    FileEntry::incoming(
+                        no,
+                        *file_id,
+                        p.author,
+                        from.clone(),
+                        &meta,
+                        &self.data_dir,
+                        quota,
+                    )
+                };
+                let note = match &entry.state {
+                    FileState::Failed(why) => format!(" — not receiving it: {why}"),
+                    _ => String::new(),
                 };
                 let size = human_size(meta.size);
                 let name = entry.name.clone();
                 self.files.insert(*file_id, entry);
-                self.system(ev, format!("📎 {from} is sharing #{no} '{name}' ({size})"));
+                self.system(ev, format!("📎 {from} is sharing #{no} '{name}' ({size}){note}"));
             }
             Body::Call { call_id, nonce, ct } => self.apply_call(ev, p, call_id, nonce, ct)?,
             Body::Leave { sign_pk } => {
@@ -461,6 +625,8 @@ impl Room {
                 }
                 let name = self.name_of(sign_pk).unwrap_or_else(|| "?".into());
                 self.members.retain(|m| &m.id.sign_pk != sign_pk);
+                self.seen_by.remove(sign_pk);
+                self.verified.remove(sign_pk);
                 self.system(ev, format!("{name} dropped"));
                 ev.send(IpcEvent::Room { room: self.summary() });
             }
@@ -470,13 +636,26 @@ impl Room {
 
     /// Host: sequence a payload, fan it out, show it locally.
     pub fn publish(&mut self, ev: &Events, payload: Payload) -> Result<()> {
+        // Every payload type has its own, much smaller limit; this is the
+        // backstop. A block that doesn't fit a frame can't reach anyone.
+        let len = postcard::to_allocvec(&payload)?.len();
+        if len + 256 > commx_core::wire::MAX_PLAIN {
+            bail!("too large to sequence");
+        }
         let block = self.chain.append(&self.me, payload);
-        self.send_all(&WireMsg::Block(block.clone()));
+        if self.cfg.resume {
+            self.backlog.push_back(block.clone());
+            if self.backlog.len() > BACKLOG {
+                self.backlog.pop_front();
+            }
+        }
+        self.send_all(WireMsg::Block(block.clone()));
+        self.key_msgs = self.key_msgs.saturating_add(1);
         self.apply_block(ev, &block)
     }
 
     pub fn host_body(&mut self, ev: &Events, body: Body) -> Result<()> {
-        let payload = Payload::new(&self.me, self.id, self.epoch, body);
+        let payload = Payload::new(&self.me, &self.chain, self.epoch, body);
         self.publish(ev, payload)
     }
 
@@ -485,35 +664,68 @@ impl Room {
         let key = RoomKey::generate();
         let new_epoch = self.epoch.checked_add(1).ok_or_else(|| anyhow!("key epochs exhausted"))?;
         let me_pk = self.me.public().sign_pk;
+        let ctx = room_key_ctx(&self.id, new_epoch);
         let sealed = self
             .members
             .iter()
             .filter(|m| m.id.sign_pk != me_pk)
-            .map(|m| Ok((m.id.sign_pk, seal_to(&m.id.dh_pk, key.as_bytes())?)))
+            .map(|m| Ok((m.id.sign_pk, seal_to(&m.id.dh_pk, key.as_bytes(), &ctx)?)))
             .collect::<Result<Vec<_>>>()?;
         self.host_body(ev, Body::KeyRotate { new_epoch, sealed })?;
         self.set_key(new_epoch, key);
         Ok(())
     }
 
-    /// Host: a member asked us to sequence their message.
-    pub fn host_submit(&mut self, ev: &Events, from: [u8; 32], payload: Payload) {
-        let ok = payload.room_id == self.id
-            && payload.author == from
-            && payload.verify_author()
-            // Refuse anything members couldn't decrypt, so one bad member
-            // can't trip everyone's integrity check.
-            && match &payload.body {
-                Body::Msg { .. } => self.decrypt_msg(&payload).is_ok(),
-                Body::File { file_id, nonce, ct } => {
-                    !self.files.contains_key(file_id) && self.open_file_meta(&payload, file_id, nonce, ct).is_ok()
-                }
-                Body::Call { call_id, nonce, ct } => self.open_call_meta(&payload, call_id, nonce, ct).is_ok(),
-                _ => false,
-            };
-        if ok {
-            let _ = self.publish(ev, payload);
+    /// Host: a member asked us to sequence their message. Refuses anything an
+    /// honest client wouldn't send and anything members couldn't check or
+    /// decrypt, so one bad member can't trip everyone's integrity check. The
+    /// reason goes back to the author.
+    pub fn host_submit(
+        &mut self,
+        ev: &Events,
+        from: [u8; 32],
+        payload: Payload,
+    ) -> std::result::Result<(), &'static str> {
+        const BAD: &str = "the host couldn't verify it";
+        if payload.author != from || self.chain.check_payload(&payload).is_err() {
+            return Err(BAD);
         }
+        if !payload.body.within_limits() {
+            return Err("too large");
+        }
+        if self.cfg.announce_only {
+            return Err("only the host can write here");
+        }
+        match &payload.body {
+            Body::Msg { .. } => self.check_msg(&payload)?,
+            Body::File { file_id, nonce, ct } => {
+                if self.files.contains_key(file_id)
+                    || self.open_file_meta(&payload, file_id, nonce, ct).is_err()
+                {
+                    return Err(BAD);
+                }
+            }
+            Body::Call { call_id, nonce, ct } => {
+                // Replacing a running call would kick everyone out of it.
+                if self.call.is_some() {
+                    return Err("a call is already running here");
+                }
+                if self.open_call_meta(&payload, call_id, nonce, ct).is_err() {
+                    return Err(BAD);
+                }
+            }
+            _ => return Err(BAD),
+        }
+        self.publish(ev, payload).map_err(|_| BAD)
+    }
+
+    /// Bytes `author` may still store here.
+    fn file_quota(&self, author: &[u8; 32]) -> u64 {
+        use crate::files::{MAX_AUTHOR_BYTES, MAX_ROOM_BYTES};
+        let held = |f: &mut dyn Iterator<Item = &FileEntry>| f.map(FileEntry::held).sum::<u64>();
+        let room = held(&mut self.files.values());
+        let theirs = held(&mut self.files.values().filter(|f| f.author == *author));
+        MAX_ROOM_BYTES.saturating_sub(room).min(MAX_AUTHOR_BYTES.saturating_sub(theirs))
     }
 
     fn open_file_meta(
@@ -537,42 +749,47 @@ impl Room {
         Ok(meta)
     }
 
-    /// Announce a file through the chain. Returns where its chunks must go.
+    /// Announce a file through the chain. Returns where its chunks must go,
+    /// and for a member the signature to watch for in `pending`: the file only
+    /// exists once the host's block brings it back.
     pub fn announce_file(
         &mut self,
         ev: &Events,
         file_id: [u8; 16],
         meta: &FileMeta,
-    ) -> Result<Vec<mpsc::Sender<WireMsg>>> {
+    ) -> Result<(Targets, Option<Vec<u8>>)> {
         if self.radio.is_some() {
             bail!("radio rooms carry text only");
         }
+        self.can_write()?;
         let key = self.keys.get(&self.epoch).ok_or_else(|| anyhow!("no room key"))?;
         let me_pk = self.me.public().sign_pk;
         let plain = Zeroizing::new(postcard::to_allocvec(meta)?);
         let (nonce, ct) =
             key.encrypt(&plain, &file_meta_aad(&self.id, self.epoch, &me_pk, &file_id))?;
         let payload =
-            Payload::new(&self.me, self.id, self.epoch, Body::File { file_id, nonce, ct });
+            Payload::new(&self.me, &self.chain, self.epoch, Body::File { file_id, nonce, ct });
         match &self.role {
             Role::Host { peers } => {
-                let targets = peers.values().map(Peer::bulk).collect();
+                let targets = peers.iter().map(|(pk, p)| (*pk, p.bulk())).collect();
                 self.publish(ev, payload)?;
-                Ok(targets)
+                Ok((targets, None))
             }
             Role::Member { host } => {
-                let bulk = host.bulk();
+                let target = (self.host.id.sign_pk, host.bulk());
+                let sig = payload.author_sig.clone();
                 self.submit(Kind::File, payload);
-                Ok(vec![bulk])
+                Ok((vec![target], Some(sig)))
             }
         }
     }
 
     /// A file chunk arrived on one of this room's connections.
-    pub fn on_chunk(&mut self, kind: PeerKind, msg: WireMsg) -> Followup {
+    pub fn on_chunk(&mut self, ev: &Events, kind: PeerKind, msg: WireMsg) -> Followup {
         let mut out = Followup::default();
         let WireMsg::FileChunk { file_id, idx, nonce, ct, .. } = &msg else { return out };
-        let Some(entry) = self.files.get_mut(file_id) else { return out };
+        let file_id = *file_id;
+        let Some(entry) = self.files.get_mut(&file_id) else { return out };
         // Only the announcer may supply chunks; the host only relays.
         let allowed = match kind {
             PeerKind::Member(pk) => entry.author == pk,
@@ -581,17 +798,69 @@ impl Room {
         if !allowed {
             return out;
         }
-        if entry.store_chunk(*idx, nonce, ct) {
-            out.verify = entry.reader().map(|r| (self.id, *file_id, r));
+        let was_ok = !matches!(entry.state, FileState::Failed(_));
+        match entry.accept_chunk(*idx, nonce, ct) {
+            Chunk::Accepted(job) => {
+                out.file_id = Some(file_id);
+                out.store = job;
+            }
+            // Not relayed either: a member can't use us to multiply junk.
+            Chunk::Rejected => {
+                if let (true, FileState::Failed(why)) = (was_ok, &entry.state) {
+                    let line = format!("📎 #{} '{}' failed: {why}", entry.no, entry.name);
+                    self.system(ev, line);
+                }
+                return out;
+            }
         }
         if let (Role::Host { peers }, PeerKind::Member(author)) = (&self.role, kind) {
             out.forward = peers
                 .iter()
-                .filter(|(pk, _)| **pk != author)
-                .map(|(_, p)| (p.bulk(), msg.clone()))
+                .filter(|(pk, _)| **pk != author && !entry.skip.contains(*pk))
+                .map(|(pk, p)| (*pk, p.bulk()))
                 .collect();
+            out.chunk = Some(Arc::new(msg));
         }
         out
+    }
+
+    /// Host: this member can't keep up with a file; stop sending it to them so
+    /// the sender and everyone else aren't held up.
+    pub fn skip_file(&mut self, ev: &Events, file_id: [u8; 16], pk: [u8; 32]) {
+        let name = self.name_of(&pk).unwrap_or_else(|| "?".into());
+        let Some(f) = self.files.get_mut(&file_id) else { return };
+        if f.skip.insert(pk) {
+            let line = format!("📎 {name} is too slow for #{}; they won't get it", f.no);
+            self.system(ev, line);
+        }
+    }
+
+    /// A chunk reached the disk (or didn't).
+    pub fn chunk_stored(
+        &mut self,
+        ev: &Events,
+        file_id: [u8; 16],
+        res: Result<()>,
+    ) -> Option<BlobReader> {
+        let f = self.files.get_mut(&file_id)?;
+        let reader = f.chunk_stored(res);
+        if let (None, FileState::Failed(why)) = (&reader, &f.state) {
+            let line = format!("📎 #{} '{}' failed: {why}", f.no, f.name);
+            self.system(ev, line);
+        }
+        reader
+    }
+
+    pub fn cancel_file(&mut self, ev: &Events, no: u32) -> Result<()> {
+        let f =
+            self.files.values_mut().find(|f| f.no == no).ok_or_else(|| anyhow!("no file #{no}"))?;
+        if matches!(f.state, FileState::Sent | FileState::Failed(_)) {
+            bail!("file #{no} is already {}", f.info().state);
+        }
+        f.fail("cancelled");
+        let line = format!("📎 #{no} '{}' cancelled", f.name);
+        self.system(ev, line);
+        Ok(())
     }
 
     pub fn file_list(&self) -> Vec<FileInfo> {
@@ -606,37 +875,15 @@ impl Room {
         self.apply_block(ev, block)
     }
 
-    pub fn send_text(&mut self, ev: &Events, text: &str) -> Result<()> {
-        if text.trim().is_empty() {
-            bail!("empty message");
-        }
-        // Shown once it's on the air.
-        if let Some(r) = &mut self.radio {
-            return r.send_text(text);
-        }
-        if text.len() > MAX_TEXT_LEN {
-            bail!("message too long (max {MAX_TEXT_LEN} bytes)");
-        }
-        let plain = postcard::to_allocvec(&ChatPlain { text: text.to_string() })?;
-        let key = self.keys.get(&self.epoch).ok_or_else(|| anyhow!("no room key"))?;
-        let me_pk = self.me.public().sign_pk;
-        let (nonce, ct) = key.encrypt(&plain, &msg_aad(&self.id, self.epoch, &me_pk))?;
-        let payload = Payload::new(&self.me, self.id, self.epoch, Body::Msg { nonce, ct });
-        match &self.role {
-            Role::Host { .. } => self.publish(ev, payload),
-            // Shown when the host's block comes back, so everyone sees one order.
-            Role::Member { .. } => {
-                self.submit(Kind::Message, payload);
-                Ok(())
-            }
-        }
-    }
-
     /// Member: hand a payload to the host and watch for it to come back.
     pub(crate) fn submit(&mut self, kind: Kind, payload: Payload) {
         let Role::Member { host } = &self.role else {
             return;
         };
+        #[cfg(debug_assertions)]
+        {
+            self.last_submit = Some(payload.clone());
+        }
         self.pending.track(&payload.author_sig, kind, mono_ms(Instant::now()));
         host.send(WireMsg::Submit(payload));
     }
@@ -644,6 +891,9 @@ impl Room {
 
 pub struct Daemon {
     pub data_dir: PathBuf,
+    /// Bumped by every "nuke everything": a join still in flight is part of
+    /// everything.
+    pub nukes: u64,
     pub net: Arc<Net>,
     pub aliases: Vec<AliasEntry>,
     pub active: Option<usize>,
@@ -655,8 +905,14 @@ pub struct Daemon {
     pub udp_out: Option<Outbox>,
     /// Browser client enabled (`--web`): invites also get a web link.
     pub web: Option<WebInfo>,
+    /// What inbound connections need: the browser client's files, and the
+    /// limit on strangers.
+    pub web_files: Arc<Option<crate::web::WebServe>>,
+    pub door: crate::door::Door,
     /// Radio link (`--radio`), for rooms moved off IP.
     pub radio: Option<crate::radio::RadioHw>,
+    /// Rooms whose host connection broke, for the reconnect task.
+    pub lost_tx: mpsc::UnboundedSender<RoomId>,
     /// Test-only fault injection ("tick-task"); inert in release builds.
     #[cfg_attr(not(debug_assertions), allow(dead_code))]
     pub fault: Option<String>,
@@ -665,9 +921,15 @@ pub struct Daemon {
 }
 
 impl Daemon {
-    pub fn new(data_dir: PathBuf, net: Arc<Net>, keep_awake: bool) -> Self {
+    pub fn new(
+        data_dir: PathBuf,
+        net: Arc<Net>,
+        keep_awake: bool,
+        lost_tx: mpsc::UnboundedSender<RoomId>,
+    ) -> Self {
         Self {
             data_dir,
+            nukes: 0,
             net,
             aliases: Vec::new(),
             active: None,
@@ -676,7 +938,10 @@ impl Daemon {
             udp_index: HashMap::new(),
             udp_out: None,
             web: None,
+            web_files: Arc::new(None),
+            door: Default::default(),
             radio: None,
+            lost_tx,
             fault: None,
             events: Events::new(),
             power: Power::new(keep_awake),
@@ -692,6 +957,24 @@ impl Daemon {
             .and_then(|i| self.aliases.get(i))
             .map(|a| a.id.clone())
             .ok_or_else(|| anyhow!("no active alias: /alias new <name> or /unlock"))
+    }
+
+    /// By name, or by the start of the fingerprint when names repeat.
+    pub fn find_alias(&self, who: &str) -> Result<usize> {
+        let hits = |f: &dyn Fn(&Identity) -> bool| -> Vec<usize> {
+            (0..self.aliases.len()).filter(|i| f(&self.aliases[*i].id)).collect()
+        };
+        let named = hits(&|id| id.name == who);
+        let found = if named.is_empty() && who.len() >= 4 {
+            hits(&|id| id.fingerprint().starts_with(&who.to_lowercase()))
+        } else {
+            named
+        };
+        match found[..] {
+            [i] => Ok(i),
+            [] => bail!("no alias '{who}'"),
+            _ => bail!("several aliases are called '{who}'; use the start of the fingerprint"),
+        }
     }
 
     pub fn alias_list(&self) -> IpcEvent {
@@ -737,268 +1020,59 @@ impl Daemon {
         self.power.set_active(active);
     }
 
-    /// `addr`/`onion` come from [`Net::room_endpoint`].
+    /// `addr` comes from [`Net::room_endpoint`]; the caller adds the onion.
     pub fn create_room(
         &mut self,
         name: &str,
         kill_mode: KillMode,
         grace_secs: u64,
         dm: bool,
-        (addr, onion): (String, Option<String>),
+        opts: &RoomOpts,
+        addr: String,
     ) -> Result<RoomId> {
         let me = self.active_identity()?;
         let name = name.trim();
         if !valid_name(name, 48) {
             bail!("room name must be 1-48 printable chars");
         }
+        if grace_secs > MAX_GRACE_SECS {
+            bail!("grace can be at most {MAX_GRACE_SECS} seconds");
+        }
+        if opts.ttl_secs == Some(0) || opts.max_age_secs == Some(0) {
+            bail!("timers must be at least a second");
+        }
         let mut id = [0u8; 16];
         OsRng.fill_bytes(&mut id);
         let host = MemberInfo { name: me.name.clone(), id: me.public() };
-        let mut room = Room {
-            id,
-            cfg: RoomConfig {
-                name: name.to_string(),
-                kill_mode: if dm { KillMode::AnyMember } else { kill_mode },
-                grace_secs: grace_secs.max(MIN_GRACE_SECS),
-                is_dm: dm,
-            },
-            chain: Chain::genesis(id, host.id.sign_pk),
+        let cfg = RoomConfig {
+            name: name.to_string(),
+            kill_mode: if dm { KillMode::AnyMember } else { kill_mode },
+            grace_secs: grace_secs.max(MIN_GRACE_SECS),
+            is_dm: dm,
+            announce_only: opts.announce_only,
+            ttl_secs: opts.ttl_secs,
+            max_age_secs: opts.max_age_secs,
+            resume: opts.resume,
+        };
+        let base = RoomBase {
+            chain: Chain::genesis(id, host.id.sign_pk, &cfg),
+            cfg,
             me,
             members: vec![host.clone()],
             host,
-            keys: HashMap::new(),
+            key: RoomKey::generate(),
             epoch: 0,
-            lines: SealedLog::new(MAX_LINES),
             role: Role::Host { peers: HashMap::new() },
-            last_hb: Instant::now(),
             addr,
-            onion,
-            files: HashMap::new(),
-            next_file_no: 0,
-            call: None,
-            data_dir: self.data_dir.clone(),
-            over_tor: self.net.is_tor(),
-            pw_invite: None,
-            fault_armed: None,
-            radio: None,
-            pending: PendingSubmits::default(),
         };
-        room.keys.insert(0, RoomKey::generate());
+        let mut room = Room::new(self, base);
+        room.approve = opts.approve;
         let ev = self.events.clone();
-        room.system(
-            &ev,
-            format!(
-                "{} created · kill switch: {} · grace {}s",
-                if dm { "DM" } else { "room" },
-                room.cfg.kill_mode.label(),
-                room.cfg.grace_secs
-            ),
-        );
+        let line = room.describe(if dm { "DM created" } else { "room created" });
+        room.system(&ev, line);
         self.emit(IpcEvent::Room { room: room.summary() });
         self.rooms.insert(id, room);
         self.refresh_power();
         Ok(id)
-    }
-
-    pub fn make_invite(&mut self, room_id: &RoomId) -> Result<String> {
-        let room = self.rooms.get(room_id).ok_or_else(|| anyhow!("no such room"))?;
-        let Role::Host { peers } = &room.role else {
-            bail!("only the room host can invite");
-        };
-        if room.radio.is_some() {
-            bail!("radio rooms can't take new members");
-        }
-        if room.cfg.is_dm && !peers.is_empty() {
-            bail!("DM is full");
-        }
-        let mut token = [0u8; 16];
-        OsRng.fill_bytes(&mut token);
-        let invite = Invite {
-            addr: room.addr.clone(),
-            host: room.host.id,
-            room_id: *room_id,
-            token,
-            password: false,
-        };
-        self.invites.insert(
-            token,
-            PendingInvite { room_id: *room_id, expires: Instant::now() + INVITE_TTL },
-        );
-        Ok(invite.encode())
-    }
-
-    /// Check that a room can take a password invite (host only).
-    pub fn can_pw_invite(&self, room_id: &RoomId) -> Result<()> {
-        let room = self.rooms.get(room_id).ok_or_else(|| anyhow!("no such room"))?;
-        if !matches!(room.role, Role::Host { .. }) {
-            bail!("only the room host can invite");
-        }
-        if room.cfg.is_dm {
-            bail!("DMs only take single-use invites");
-        }
-        if room.radio.is_some() {
-            bail!("radio rooms can't take new members");
-        }
-        Ok(())
-    }
-
-    /// Install (or replace) the room's reusable invite; `key` is
-    /// `invite::password_key(password, room_id, token)`.
-    pub fn install_pw_invite(
-        &mut self,
-        room_id: &RoomId,
-        token: [u8; 16],
-        key: Zeroizing<[u8; 32]>,
-    ) -> Result<String> {
-        self.can_pw_invite(room_id)?;
-        let ev = self.events.clone();
-        let room = self.rooms.get_mut(room_id).ok_or_else(|| anyhow!("no such room"))?;
-        let replaced =
-            room.pw_invite.replace(PwInvite { token, key, fails: VecDeque::new() }).is_some();
-        room.system(
-            &ev,
-            if replaced {
-                "password invite replaced; the old one no longer works"
-            } else {
-                "password invite created"
-            },
-        );
-        let invite = Invite {
-            addr: room.addr.clone(),
-            host: room.host.id,
-            room_id: *room_id,
-            token,
-            password: true,
-        };
-        Ok(invite.encode())
-    }
-
-    pub fn revoke_pw_invite(&mut self, room_id: &RoomId) -> Result<()> {
-        self.can_pw_invite(room_id)?;
-        let ev = self.events.clone();
-        let room = self.rooms.get_mut(room_id).ok_or_else(|| anyhow!("no such room"))?;
-        if room.pw_invite.take().is_none() {
-            bail!("this room has no password invite");
-        }
-        room.system(&ev, "password invite revoked");
-        Ok(())
-    }
-
-    /// Host side, step one of a password join: prove our alias on this
-    /// channel, but only to someone holding the current reusable invite.
-    pub fn pw_hello(
-        &mut self,
-        room_id: &RoomId,
-        token: &[u8; 16],
-        handshake_hash: &[u8],
-    ) -> std::result::Result<WireMsg, String> {
-        let room = self.rooms.get_mut(room_id).ok_or("invite invalid or revoked")?;
-        let Some(pw) = room.pw_invite.as_mut().filter(|p| &p.token == token) else {
-            return Err("invite invalid or revoked".into());
-        };
-        if pw.locked(Instant::now()) {
-            return Err("too many wrong passwords; try again later".into());
-        }
-        Ok(WireMsg::HostProof {
-            host: room.host.clone(),
-            sig: room.me.sign(&channel_binding(handshake_hash, "host")),
-        })
-    }
-
-    /// Host side of a join. On success the JoinOk is already queued on `peer`.
-    pub fn admit(
-        &mut self,
-        room_id: RoomId,
-        auth: JoinAuth,
-        member: MemberInfo,
-        sig: &[u8],
-        handshake_hash: &[u8],
-        peer: Peer,
-    ) -> std::result::Result<(), String> {
-        let deny = |s: &str| Err(s.to_string());
-        match auth {
-            JoinAuth::Token(token) => {
-                let invite_ok = self
-                    .invites
-                    .remove(&token)
-                    .is_some_and(|i| i.room_id == room_id && i.expires > Instant::now());
-                if !invite_ok {
-                    return deny("invite invalid, used or expired");
-                }
-            }
-            JoinAuth::Password { token, proof } => {
-                let ev = self.events.clone();
-                let Some(room) = self.rooms.get_mut(&room_id) else {
-                    return deny("invite invalid or revoked");
-                };
-                let Some(pw) = room.pw_invite.as_mut().filter(|p| p.token == token) else {
-                    return deny("invite invalid or revoked");
-                };
-                let now = Instant::now();
-                if pw.locked(now) {
-                    return deny("too many wrong passwords; try again later");
-                }
-                if !check_password_proof(&pw.key, handshake_hash, &proof) {
-                    pw.fails.push_back(now);
-                    let locked = pw.locked(now);
-                    room.system(
-                        &ev,
-                        if locked {
-                            format!("⚠ wrong invite password ({PW_MAX_FAILS} in 10 min): password invite paused")
-                        } else {
-                            "⚠ someone tried the password invite with a wrong password".into()
-                        },
-                    );
-                    return deny("wrong password");
-                }
-            }
-        }
-        if !verify(&member.id.sign_pk, &channel_binding(handshake_hash, "member"), sig) {
-            return deny("bad identity proof");
-        }
-        if !valid_name(&member.name, 32) || member.name.contains(char::is_whitespace) {
-            return deny("bad alias name");
-        }
-        let ev = self.events.clone();
-        let Some(room) = self.rooms.get_mut(&room_id) else {
-            return deny("room is gone");
-        };
-        let Role::Host { peers } = &room.role else {
-            return deny("not hosted here");
-        };
-        if room.radio.is_some() {
-            return deny("the room has moved to radio");
-        }
-        if room.cfg.is_dm && !peers.is_empty() {
-            return deny("DM is full");
-        }
-        if room.members.iter().any(|m| m.id == member.id) {
-            return deny("already a member");
-        }
-        // Names are display-only, but duplicates make impersonation trivial.
-        if room.members.iter().any(|m| m.name.eq_ignore_ascii_case(&member.name)) {
-            return deny("that alias name is taken in this room");
-        }
-        let sealed_key = match seal_to(&member.id.dh_pk, room.keys[&room.epoch].as_bytes()) {
-            Ok(s) => s,
-            Err(_) => return deny("internal error"),
-        };
-        if room.host_body(&ev, Body::Join { member: member.clone() }).is_err() {
-            return deny("internal error");
-        }
-        peer.send(WireMsg::JoinOk {
-            cfg: room.cfg.clone(),
-            host: room.host.clone(),
-            host_sig: room.me.sign(&channel_binding(handshake_hash, "host")),
-            epoch: room.epoch,
-            sealed_key,
-            members: room.members.clone(),
-            next_seq: room.chain.next_seq,
-            head: room.chain.head,
-        });
-        if let Role::Host { peers } = &mut room.role {
-            peers.insert(member.id.sign_pk, peer);
-        }
-        Ok(())
     }
 }
