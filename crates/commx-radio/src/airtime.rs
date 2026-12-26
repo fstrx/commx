@@ -81,6 +81,39 @@ impl Budget {
         self.used += ms;
     }
 
+    /// How long until `ms` of airtime may be sent; 0 if it may now.
+    pub fn wait_ms(&self, now: u64, ms: f64) -> u64 {
+        let mut over = self.used + ms - self.fraction * HOUR_MS as f64;
+        for &(t, spent) in &self.sent {
+            let left = (t + HOUR_MS).saturating_sub(now);
+            if left == 0 {
+                over -= spent;
+                continue;
+            }
+            if over <= 0.0 {
+                break;
+            }
+            over -= spent;
+            if over <= 0.0 {
+                return left;
+            }
+        }
+        if over > 0.0 {
+            HOUR_MS
+        } else {
+            0
+        }
+    }
+
+    /// Share of the budget still unused, in percent (as of the last packet).
+    pub fn left_pct(&self) -> u8 {
+        let all = self.fraction * HOUR_MS as f64;
+        if all <= 0.0 {
+            return 0;
+        }
+        ((all - self.used) / all * 100.0).clamp(0.0, 100.0) as u8
+    }
+
     /// Airtime left in the current window, in milliseconds.
     pub fn left_ms(&mut self, now: u64) -> f64 {
         self.expire(now);
@@ -109,6 +142,9 @@ mod tests {
             b.spend(i * 1000, 1000.0);
         }
         assert!(!b.allows(36_000, 1000.0));
+        assert_eq!(b.wait_ms(36_000, 1000.0), HOUR_MS - 36_000);
+        assert_eq!(b.wait_ms(HOUR_MS, 1000.0), 0);
+        assert_eq!(b.wait_ms(HOUR_MS, 2000.0), 1000);
         assert!(b.allows(HOUR_MS, 1000.0), "the first packet left the window");
     }
 }

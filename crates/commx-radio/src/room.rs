@@ -17,9 +17,10 @@ use rand::{Rng, SeedableRng};
 use zeroize::Zeroizing;
 
 use crate::airtime::{Budget, LoRa};
+use crate::compress::{pack, unpack};
 use crate::packet::{
-    bucket, mac, short_hash, signing_bytes, unix_hour, unpad, EpochChain, Header, Kind, MAC_LEN,
-    MAX_CTR, MAX_TEXT, MTU, OVERHEAD, SIG_LEN,
+    bucket, mac, same_mac, short_hash, signing_bytes, unix_hour, unpad, EpochChain, Header, Kind,
+    MAC_LEN, MAX_CTR, MAX_TEXT, MTU, OVERHEAD, SIG_LEN,
 };
 
 /// Most entries one `ORDER` sequences: 32 + 4 + 10 × 13 + 64 = 230.
@@ -39,6 +40,10 @@ const REKEY_HEAD: usize = 6;
 const BEHIND_LIMIT_MS: u64 = 60 * 60_000;
 /// Missing messages stop being asked for after this long, for the same reason.
 const WANTED_TTL_MS: u64 = 90 * 60_000;
+/// Repairs one unverified "you're behind" is worth before we ignore them.
+const HINT_TRIES: u8 = 3;
+/// At most one warning about forged packets this often.
+const FORGED_EVERY_MS: u64 = 10 * 60_000;
 /// Messages waiting for airtime before `send_text` refuses more.
 const TEXT_QUEUE: usize = 8;
 const CACHE_CAP: usize = 512;
@@ -100,6 +105,8 @@ pub enum Event {
     Rekeyed {
         epoch: u32,
     },
+    /// Something odd that isn't proof of anything.
+    Warning(String),
     /// The room is dead. Drain `poll_transmit` (the host's `NUKE`), then drop it.
     Nuked {
         reason: String,
@@ -207,8 +214,15 @@ pub struct Radio {
     stash: BTreeMap<u32, (PktId, Vec<u8>)>,
     /// Chain positions others reported beyond ours, checked once we get there.
     claims: VecDeque<(u32, [u8; 4])>,
-    /// Furthest chain position anyone has reported.
+    /// Furthest chain position the host has signed.
     target_seq: u32,
+    /// A position somebody claims, and how often we've asked about it. Anyone
+    /// with the room key can claim anything: worth a question, no more.
+    hint: Option<(u32, u8)>,
+    hints_off_until: u64,
+    forged_noted: Option<u64>,
+    /// The air was just in use: wait this out before sending.
+    quiet_until: u64,
 
     msgs: HashMap<PktId, MsgState>,
     msg_fifo: VecDeque<PktId>,
@@ -277,10 +291,15 @@ fn rekey_crypto(
     (XChaCha20Poly1305::new(Key::from_slice(pair)), nonce, aad)
 }
 
-/// Zero-pad text so the whole `MSG` fills its size class. The padding sits
+/// Does `text` fit in one message, once compressed?
+pub fn fits(text: &str) -> bool {
+    pack(text).len() <= MAX_TEXT
+}
+
+/// Compress and zero-pad text so the whole `MSG` fills its size class. The padding sits
 /// inside the signature, which stays last.
 fn pad(text: &str) -> Vec<u8> {
-    let mut v = text.as_bytes().to_vec();
+    let mut v = pack(text);
     let target = bucket(v.len() + SIG_LEN) - OVERHEAD - SIG_LEN;
     v.resize(target.max(v.len()), 0);
     v
@@ -331,6 +350,10 @@ impl Radio {
             stash: BTreeMap::new(),
             claims: VecDeque::new(),
             target_seq: 0,
+            hint: None,
+            hints_off_until: 0,
+            forged_noted: None,
+            quiet_until: 0,
             msgs: HashMap::new(),
             msg_fifo: VecDeque::new(),
             wanted: HashMap::new(),
@@ -490,8 +513,8 @@ impl Radio {
         if text.trim().is_empty() {
             bail!("empty message");
         }
-        if text.len() > MAX_TEXT {
-            bail!("too long for radio ({} bytes, max {MAX_TEXT})", text.len());
+        if !fits(text) {
+            bail!("too long for radio ({} bytes compressed, max {MAX_TEXT})", pack(text).len());
         }
         if text.contains('\0') {
             bail!("message contains a NUL byte");
@@ -501,6 +524,16 @@ impl Radio {
         }
         self.texts.push_back(Zeroizing::new(text.to_string()));
         Ok(())
+    }
+
+    /// Share of this hour's airtime budget still unused, in percent.
+    pub fn airtime_left(&self) -> u8 {
+        self.budget.left_pct()
+    }
+
+    /// How long until the airtime budget allows a short message; 0: now.
+    pub fn send_wait_ms(&self, now: u64) -> u64 {
+        self.budget.wait_ms(now, self.lora.airtime_ms(bucket(SIG_LEN)))
     }
 
     /// Messages still waiting for airtime.
@@ -527,6 +560,9 @@ impl Radio {
         self.advance(now);
         if self.dead {
             return self.final_out.pop_front();
+        }
+        if now < self.quiet_until {
+            return None;
         }
         loop {
             let from_ctl = !self.ctl.is_empty();
@@ -599,10 +635,10 @@ impl Radio {
         match out {
             Out::Msg(text) => {
                 let mut body = Zeroizing::new(pad(&text));
+                let hash = short_hash(&signing_bytes(&self.room_id, &hdr, &body));
                 let sig = self.sign(&hdr, &body);
                 body.extend_from_slice(&sig);
                 let pkt = self.seal(epoch, &hdr, &body)?;
-                let hash = short_hash(&pkt);
                 let next_retry = now + 2 * self.order_ms();
                 self.track(
                     id,
@@ -733,7 +769,19 @@ impl Radio {
             return;
         }
         self.advance(now);
+        // Someone just transmitted. If several of us have something to say,
+        // spread out instead of all starting now.
+        let slot = self.lora.airtime_ms(crate::packet::SIZES[0]) as u64;
+        self.quiet_until = now + self.rng.gen_range(0..=2 * slot);
         let Some((epoch, hdr, body)) = self.open_any(pkt) else { return };
+        // The previous key stays for members who missed the new one, and for
+        // messages already on their way. Someone just removed has it too, so
+        // nothing that isn't signed counts under it (the host can check MACs).
+        let signed = !matches!(hdr.kind, Kind::Beat | Kind::Repair | Kind::Join);
+        let old = epoch < self.epoch();
+        if old && !signed && !self.is_host() {
+            return;
+        }
         if hdr.sender == self.my_idx || self.member(hdr.sender).is_none() {
             return;
         }
@@ -743,9 +791,9 @@ impl Radio {
             // Someone else already rebroadcast it: no need for us to.
             self.rb.remove(&id);
         }
-        // Even an unverifiable packet can tell us we're behind; asking for
-        // a repair is harmless if it lied.
-        self.note_claimed_seq(hdr.seen_seq);
+        if !old {
+            self.note_hint(hdr.seen_seq, now);
+        }
         let res = match hdr.kind {
             Kind::Msg => self.on_msg(&hdr, &body, pkt, id, fresh),
             Kind::Order => self.on_order(&hdr, &body, pkt, id, fresh),
@@ -767,8 +815,15 @@ impl Radio {
                 if self.is_host() || hdr.sender == 0 {
                     self.heard.insert(hdr.sender, now);
                 }
-                if let Err(reason) = self.check_claim(hdr.seen_seq, hdr.seen_head) {
-                    self.die(&reason);
+                if let Err(reason) = self.check_claim(&hdr) {
+                    // The host knows its own chain, so there the member lies.
+                    if self.is_host() && self.kill_mode == KillMode::HostOnly {
+                        if self.pending_rekey.is_none() {
+                            self.remove(hdr.sender, "claimed a false history");
+                        }
+                    } else {
+                        self.die(&reason);
+                    }
                     return;
                 }
                 if self.is_host() && epoch < self.epoch() {
@@ -780,28 +835,25 @@ impl Radio {
 
     /// Check a host-signed packet whose unpadded body is `body[..len]`
     /// (signature last). Returns where the signature starts.
-    fn host_signed(
-        &self,
-        hdr: &Header,
-        body: &[u8],
-        len: usize,
-    ) -> std::result::Result<usize, String> {
-        if hdr.sender != 0 {
-            return Err(format!("{} sent a host-only packet", self.name(hdr.sender)));
+    fn host_signed(&self, hdr: &Header, body: &[u8], len: usize) -> Option<usize> {
+        let body = unpad(body, len).filter(|_| hdr.sender == 0)?;
+        let split = body.len().checked_sub(SIG_LEN)?;
+        let signed = signing_bytes(&self.room_id, hdr, &body[..split]);
+        verify(&self.member(0)?.id.sign_pk, &signed, &body[split..]).then_some(split)
+    }
+
+    /// A packet that opened but isn't really from who it says. Everyone in the
+    /// room can make those, so it proves nothing about the named sender, and
+    /// ending the room over it would hand that power to anyone. Drop it.
+    fn forged(&mut self, sender: u8) -> Handled {
+        if self.forged_noted.is_none_or(|t| self.now.saturating_sub(t) >= FORGED_EVERY_MS) {
+            self.forged_noted = Some(self.now);
+            let who = self.name(sender);
+            self.events.push_back(Event::Warning(format!(
+                "someone with the room key sent a forged packet in {who}'s name; ignored"
+            )));
         }
-        let body = unpad(body, len).ok_or("malformed packet from the host")?;
-        let Some(split) = body.len().checked_sub(SIG_LEN) else {
-            return Err("malformed packet from the host".into());
-        };
-        let host = self.member(0).ok_or("no host")?;
-        if !verify(
-            &host.id.sign_pk,
-            &signing_bytes(&self.room_id, hdr, &body[..split]),
-            &body[split..],
-        ) {
-            return Err("bad host signature".into());
-        }
-        Ok(split)
+        Ok(Verdict::Ignored)
     }
 
     fn on_msg(&mut self, hdr: &Header, body: &[u8], pkt: &[u8], id: PktId, fresh: bool) -> Handled {
@@ -810,29 +862,26 @@ impl Radio {
         }
         let from = self.name(hdr.sender);
         let Some(split) = body.len().checked_sub(SIG_LEN) else {
-            return Err(format!("malformed message from {from}"));
+            return self.forged(hdr.sender);
         };
         let author = self.member(hdr.sender).ok_or("unknown sender")?;
-        if !verify(
-            &author.id.sign_pk,
-            &signing_bytes(&self.room_id, hdr, &body[..split]),
-            &body[split..],
-        ) {
-            return Err(format!("forged message claiming to be from {from}"));
+        let signed = signing_bytes(&self.room_id, hdr, &body[..split]);
+        if !verify(&author.id.sign_pk, &signed, &body[split..]) {
+            return self.forged(hdr.sender);
         }
         if self.msgs.contains_key(&id) {
             return Ok(Verdict::Authentic);
         }
-        let hash = short_hash(pkt);
-        let confirmed = match self.wanted.remove(&id).map(|(h, _)| h) {
-            Some(want) if want != hash => {
-                return Err(format!("a message from {from} doesn't match the host's order"));
-            }
-            Some(_) => true,
-            None => false,
-        };
+        let hash = short_hash(&signed);
+        // The author signed something else under this number for the host.
+        // Keep asking for the one that counts.
+        if self.wanted.get(&id).is_some_and(|(want, _)| *want != hash) {
+            return Ok(Verdict::Ignored);
+        }
+        let confirmed = self.wanted.remove(&id).is_some();
         let end = body[..split].iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
-        let text = Zeroizing::new(String::from_utf8_lossy(&body[..end]).into_owned());
+        let text = unpack(&body[..end]).unwrap_or_else(|| "(unreadable message)".into());
+        let text = Zeroizing::new(text);
         self.track(
             id,
             MsgState {
@@ -882,10 +931,11 @@ impl Radio {
         id: PktId,
         fresh: bool,
     ) -> Handled {
-        if body.len() < 4 || body[3] as usize > ORDER_MAX {
-            return Err("malformed order from the host".into());
-        }
-        let split = self.host_signed(hdr, body, 4 + ENTRY_LEN * body[3] as usize + SIG_LEN)?;
+        let n = body.get(3).map_or(0, |n| *n as usize);
+        let split = self.host_signed(hdr, body, 4 + ENTRY_LEN * n + SIG_LEN);
+        let Some(split) = split.filter(|_| n <= ORDER_MAX) else {
+            return self.forged(hdr.sender);
+        };
         let body = &body[..split];
         let first = be24(body);
         let n = body[3] as u32;
@@ -927,10 +977,21 @@ impl Radio {
         Ok(Verdict::Authentic)
     }
 
-    fn note_claimed_seq(&mut self, seq16: u16) {
+    fn note_hint(&mut self, seq16: u16, now: u64) {
         let delta = seq16.wrapping_sub(self.next_seq as u16) as i16;
-        if delta > 0 && !self.is_host() {
-            self.note_target(self.next_seq + delta as u32);
+        if delta > 0 && !self.is_host() && self.hint.is_none() && now >= self.hints_off_until {
+            self.hint = Some((self.next_seq.saturating_add(delta as u32), 0));
+        }
+    }
+
+    /// We're about to ask for a repair: a hint only lasts a few of those.
+    fn spend_hint(&mut self) {
+        if let Some((_, tries)) = &mut self.hint {
+            *tries += 1;
+            if *tries >= HINT_TRIES {
+                self.hint = None;
+                self.hints_off_until = self.now + 10 * self.order_ms();
+            }
         }
     }
 
@@ -961,11 +1022,20 @@ impl Radio {
         for e in &listed {
             let Some(eid) = e.id else { continue };
             match self.msgs.get_mut(&eid) {
+                // We know what we signed, so here the host is caught lying.
+                Some(m) if m.hash != e.hash && m.mine => {
+                    return Err("the host's order names a message I never sent".into());
+                }
+                // Someone else's: they signed two messages under one number
+                // and sent us the other. The host's choice counts.
                 Some(m) if m.hash != e.hash => {
+                    self.msgs.remove(&eid);
+                    self.cache.remove(&eid);
+                    self.wanted.insert(eid, (e.hash, self.now));
                     let who = self.name(eid.0);
-                    return Err(format!(
-                        "the host's order names a different message from {who} than the one sent"
-                    ));
+                    self.events.push_back(Event::Warning(format!(
+                        "{who} sent different messages to different people"
+                    )));
                 }
                 Some(m) => m.confirmed = true,
                 None if eid.0 == self.my_idx => {
@@ -1014,7 +1084,8 @@ impl Radio {
         }
     }
 
-    fn check_claim(&mut self, seq16: u16, head4: [u8; 4]) -> std::result::Result<(), String> {
+    fn check_claim(&mut self, hdr: &Header) -> std::result::Result<(), String> {
+        let (seq16, head4) = (hdr.seen_seq, hdr.seen_head);
         let delta = seq16.wrapping_sub(self.next_seq as u16) as i16 as i64;
         let full = self.next_seq as i64 + delta;
         if full < 0 {
@@ -1025,7 +1096,10 @@ impl Radio {
             if self.is_host() {
                 return Err("a member reports a chain the host never made".into());
             }
-            self.note_target(full);
+            // Only the host's word starts the clock on being too far behind.
+            if hdr.sender == 0 {
+                self.note_target(full);
+            }
             if self.claims.len() >= CLAIMS_CAP {
                 self.claims.pop_front();
             }
@@ -1055,7 +1129,7 @@ impl Radio {
             return Ok(Verdict::Ignored);
         };
         let Some(pk) = self.pair.get(&hdr.sender) else { return Ok(Verdict::Ignored) };
-        Ok(if mac(pk.bytes(), hdr, &[]) == body[..] {
+        Ok(if same_mac(&mac(pk.bytes(), hdr, &[]), body) {
             Verdict::Authentic
         } else {
             Verdict::Ignored
@@ -1074,7 +1148,10 @@ impl Radio {
         let split = body.len() - MAC_LEN;
         // Anyone may answer, but only the host can check who asked.
         let verdict = match self.pair.get(&hdr.sender) {
-            Some(pk) if self.is_host() && mac(pk.bytes(), hdr, &body[..split]) == body[split..] => {
+            Some(pk)
+                if self.is_host()
+                    && same_mac(&mac(pk.bytes(), hdr, &body[..split]), &body[split..]) =>
+            {
                 Verdict::Authentic
             }
             _ if self.is_host() => return Ok(Verdict::Ignored),
@@ -1103,7 +1180,9 @@ impl Radio {
     }
 
     fn on_remove(&mut self, hdr: &Header, body: &[u8], fresh: bool) -> Handled {
-        self.host_signed(hdr, body, 1 + SIG_LEN)?;
+        if self.host_signed(hdr, body, 1 + SIG_LEN).is_none() {
+            return self.forged(hdr.sender);
+        }
         if !fresh {
             return Ok(Verdict::Ignored);
         }
@@ -1124,11 +1203,11 @@ impl Radio {
     }
 
     fn on_rekey(&mut self, hdr: &Header, body: &[u8], fresh: bool) -> Handled {
-        if body.len() < 2 || body[1] as usize > REKEY_MAX {
-            return Err("malformed rekey from the host".into());
-        }
-        let split =
-            self.host_signed(hdr, body, REKEY_HEAD + REKEY_ENTRY * body[1] as usize + SIG_LEN)?;
+        let n = body.get(1).map_or(0, |n| *n as usize);
+        let split = self.host_signed(hdr, body, REKEY_HEAD + REKEY_ENTRY * n + SIG_LEN);
+        let Some(split) = split.filter(|_| n <= REKEY_MAX) else {
+            return self.forged(hdr.sender);
+        };
         let cur = self.epoch();
         if body[0] != cur.wrapping_add(1) as u8 {
             // Old news, or a rekey we already have.
@@ -1158,8 +1237,8 @@ impl Radio {
 
     fn on_nuke(&mut self, hdr: &Header, body: &[u8]) -> Handled {
         match self.host_signed(hdr, body, SIG_LEN) {
-            Ok(0) => Err("host nuked the room".into()),
-            _ => Ok(Verdict::Ignored),
+            Some(0) => Err("host nuked the room".into()),
+            _ => self.forged(hdr.sender),
         }
     }
 
@@ -1248,8 +1327,12 @@ impl Radio {
                 self.die("fell too far behind the room to catch up");
                 return;
             }
-            let behind = !self.wanted.is_empty() || chain_gap;
+            if self.hint.is_some_and(|(seq, _)| seq <= self.next_seq) {
+                self.hint = None;
+            }
+            let behind = !self.wanted.is_empty() || chain_gap || self.hint.is_some();
             if behind && now >= self.repair_due && !self.ctl.contains(&Out::Repair) {
+                self.spend_hint();
                 self.ctl.push_back(Out::Repair);
                 self.repair_due = now + self.order_ms();
             }

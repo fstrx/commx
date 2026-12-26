@@ -322,9 +322,17 @@ pub fn mac(pair_key: &[u8; 32], hdr: &Header, body: &[u8]) -> [u8; MAC_LEN] {
     h.finalize().as_bytes()[..MAC_LEN].try_into().unwrap()
 }
 
-/// `BLAKE3(packet)[0..8]`: how an `ORDER` names a packet.
-pub fn short_hash(pkt: &[u8]) -> [u8; 8] {
-    blake3::hash(pkt).as_bytes()[..8].try_into().unwrap()
+/// `BLAKE3(signed bytes)[0..8]`: how an `ORDER` names a message. It covers what
+/// the author signed, not the sealed packet: anyone with the room key can seal
+/// the same message again in another hour, and that must not change its name.
+pub fn short_hash(signed: &[u8]) -> [u8; 8] {
+    blake3::hash(signed).as_bytes()[..8].try_into().unwrap()
+}
+
+/// Compare MACs without revealing where they differ.
+pub fn same_mac(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len()
+        && std::hint::black_box(a.iter().zip(b).fold(0, |d, (x, y)| d | (x ^ y))) == 0
 }
 
 #[cfg(test)]
