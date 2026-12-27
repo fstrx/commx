@@ -2,8 +2,8 @@
 
 Small private networks between people who trust each other. Someone hosts a
 network and hands out invites. Its members open encrypted streams to each other,
-which the host carries but can't read. When the network ends, it's gone. Direct,
-or over Tor.
+which the host carries but can't read, or which go straight from one to the
+other if both allow it. When the network ends, it's gone. With or without Tor.
 
 ```rust
 use cxn::{Identity, Node, Options};
@@ -33,6 +33,9 @@ bob$   cxn expose 8080 --as web
 alice$ cxn join --as alice
 alice$ cxn open bob.lounge:8080
 ```
+
+Two members can skip the host with `cxn direct` (`Net::allow_direct`). Without
+Tor they then learn each other's IP address, so both have to say yes.
 
 **Early, and not stable.** The protocol and the API will change. Nobody outside
 the project has reviewed the security. The design, and what it doesn't protect

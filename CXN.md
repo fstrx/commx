@@ -137,8 +137,8 @@ someone talks to. Everything in §8 resolves names itself.
 
 ## 5. Tunnels
 
-A tunnel is an encrypted channel between two members, carried by the host.
-At first all traffic goes through the host. Direct links come in step 4 (§12).
+A tunnel is an encrypted channel between two members, carried by the host or,
+if both want that, by a connection of their own (§5.5).
 
 ### 5.1 Messages
 
@@ -150,7 +150,8 @@ New `WireMsg` variants, appended to SPEC §8:
 | 22 | `TunnelData` | both | `room_id`, `tunnel: [16]`, `peer: [32]`, `data` |
 | 23 | `TunnelCredit` | H→M | `room_id`, `tunnel: [16]`, `peer: [32]`, `bytes: u32` |
 | 24 | `TunnelClose` | both | `room_id`, `tunnel: [16]`, `peer: [32]`, `reason: u8` |
-| 25 | `TunnelDgram` | both | `room_id`, `tunnel: [16]`, `peer: [32]`, `life: u8`, `data` (§6.1) |
+| 25 | `DirectHello` | M→M | `ticket: [16]` (§5.5) |
+| 26 | `TunnelDgram` | both | `room_id`, `tunnel: [16]`, `peer: [32]`, `life: u8`, `data` (§6.1) |
 
 - `peer` is a member's `sign_pk`: the destination on the way to the host, the
   sender on the way from it. The host MUST replace it with the key of the
@@ -272,6 +273,66 @@ For chat, the next protocol version SHOULD add the same `members` value to
 every signed payload, beside `seen_head`. That breaks v4, so it waits until
 there are other reasons to break it.
 
+### 5.5 Direct links
+
+Through the host, every byte costs the host twice and takes the long way round.
+Two members who both want it connect to each other instead.
+
+**Who learns what.** Without Tor, a direct link shows two members each other's
+IP address. So a node MUST NOT ask for one, agree to one or say where it is
+unless its user allowed that for this network. Over Tor each member gets an
+onion address for the network, which shows nobody anything, so there it's on
+from the start. An address is only ever said inside a tunnel: the host sees two
+members talk, but not that.
+
+**Agreeing.** The opener of a tunnel asks. The frames are part of §6:
+
+```
+Direct = Willing                                             (0)
+       | Unwilling                                           (1)
+       | Reach { addrs: Vec<String>,
+                 onion_key: Option<[32]>, ticket: [16] }     (2)
+```
+
+1. The opener sends `Willing`. The target answers `Unwilling`, or `Reach`:
+   where it is, and a random ticket.
+2. The opener connects to those addresses (at most 4) and takes the first that
+   really is the target. If none is, it sends a `Reach` of its own, and the
+   target tries. If that fails too, the target says `Unwilling`.
+3. If both ask at once, the question of the member with the lower key counts,
+   and the other gets no answer.
+
+After a failure, the opener asks again after 30 s, then 60 s, and so on up to
+10 min. There's no hole punching: if both members are behind routers that let
+nothing in, they stay with the host.
+
+**Connecting.** The connection starts as any other does (SPEC §7.1), which
+proves nothing yet about who's there. The first message is
+`DirectHello { ticket }`. Then follow the messages of one tunnel, opened by
+whoever connected, with `room_id` and `peer` all zero: the handshake of §5.2
+says who it is and in which network, and the lists are compared as in §5.4. The
+`Tunnel*` messages mean the same as before, except that nobody lends credit,
+since there's nobody in between.
+
+- A ticket is good once, for the member it was given to, and not for long. A
+  wrong one gets the same answer as a wrong invite.
+- A member picks the addresses we connect to, so a node MUST NOT connect to
+  names, to itself, or to link-local, multicast or broadcast addresses, and
+  over Tor only to onion addresses. It MUST NOT agree more often than every
+  15 s (unless the last attempt worked), and MUST take equally long over every
+  failure. Otherwise a member could use it to look around its network.
+
+**Using it.** New streams take the direct link once it's up. A first stream
+waits up to 1.5 s for one that's being made (not over Tor, where it takes
+longer), since a stream stays on the link it was opened on. If the link breaks,
+its streams fail, and new ones go through the host until there's another.
+
+**When it ends.** With the network, with either one's membership, and when
+either user no longer allows it. If a member's connection to the host breaks,
+the direct link stays for as long as that member may come back. In that time
+the member doesn't hear of anyone's removal, so a direct link to someone who
+was removed can last that long at that end.
+
 ## 6. Streams
 
 Inside a tunnel, each Noise message holds one of:
@@ -284,6 +345,7 @@ Frame = Open   { stream: u32, port: u16 }        (0)
       | Fin    { stream: u32 }                   (4)   no more data from this side
       | Reset  { stream: u32, code: u8 }         (5)   both directions, now
       | Alive                                    (6)   nothing to say
+      | Direct { .. }                            (7)   §5.5, never on a direct link
 ```
 
 encoded with postcard, as in SPEC §4.
@@ -307,8 +369,8 @@ Reset codes: 0 cancelled, 1 refused, 2 local service unreachable, 3 too many.
 to you, MUST get the same answer after the same steps. Otherwise members could
 map what others are running.
 
-The host sees that two members have a tunnel, how much it carries and when. It
-sees neither ports nor the number of streams nor content.
+The host sees that two members have a tunnel, how much it carries and when. On
+a direct link it sees only that they first had one through it. It sees neither ports nor the number of streams nor content.
 
 ### 6.1 Datagrams
 
@@ -525,6 +587,7 @@ let reason = net.ended().await;
 ```
 
 `expose`, `forward`, `socks` and `web` do what the commands of §7 and §8 do.
+`net.allow_direct(true)` allows direct links (§5.5), as `cxn direct` does.
 Datagrams (`net.datagrams(27015, Life::Ms100)`) come with step 5.
 
 - `peer()` is always the key from §5.2, never something the peer merely said.
@@ -571,8 +634,8 @@ and not require callers to implement traits.
 | Who | Can | Can't |
 |---|---|---|
 | Someone on the network path | see that a node talks to the host, sizes (padded) and times | read anything, or tell cxn from commx |
-| The host | see which members talk, how much, when, and how urgent their datagrams are; refuse to carry it; drop datagrams | read or change a tunnel, pose as a key you know, or lie about names to someone who then talks to an honest member |
-| A member | reach what others exposed to them; attack those programs | reach anything else, or learn that it exists |
+| The host | see which members talk and, unless they have a direct link, how much, when, and how urgent their datagrams are; refuse to carry it; drop datagrams | read or change a tunnel, pose as a key you know, or lie about names to someone who then talks to an honest member |
+| A member | reach what others exposed to them; attack those programs; with a direct link, learn your IP address (not over Tor), and be the one who sees when you talk | reach anything else, or learn that it exists |
 | A removed member | keep what they already received | open or keep tunnels: they end with the membership |
 | A member's website, in the locked browser | talk to its own server and other cxn sites | reach the viewer's machine, LAN or the internet |
 | A website in your normal browser | try to send requests to the local ports | get an answer from the browser's proxy (§8.1) or SOCKS5; what you `cxn map` is an ordinary local port to it |
@@ -581,6 +644,11 @@ and not require callers to implement traits.
 - **Over Tor**, members and host don't learn each other's IP address. The
   programs you use may still give you away: a browser has a fingerprint, and
   a git commit has your name in it.
+- **Direct links over Tor** mean that every member who uses them runs an onion
+  service for as long as the network lasts. Whoever got its address can tell
+  whether it's still up, also after being removed, and an onion service is
+  easier to track down than a client, for someone who can watch a lot of the
+  Tor network. `cxn direct --off` avoids that.
 - **Exposing a service means trusting everyone it's exposed to** with that
   program's bugs. cxn decides who can knock, not what happens inside.
 - **When a network ends**, keys are wiped and streams cut. What the programs
@@ -603,6 +671,7 @@ and not require callers to implement traits.
 | datagrams per member | 256 KiB/s |
 | tunnel with no streams | closed after 5 min |
 | stream waiting for `Accept` | 10 s (60 s over Tor) |
+| direct link, to connect | 5 s each way (120 s over Tor) |
 
 These are first guesses, except the credit. It caps speed at about 200 KiB
 per round trip to the host. Measured on one machine, with the distance
@@ -610,13 +679,21 @@ simulated and both members equally far from the host:
 
 | to the host and back | speed | a byte there and back, during a download |
 |---|---|---|
-| 0 ms | 52 MB/s | 7 ms |
-| 20 ms | 8.1 MB/s | 47 ms |
-| 50 ms | 3.7 MB/s | 107 ms |
-| 150 ms | 1.3 MB/s | 307 ms |
+| 0 ms | 53 MB/s | 6 ms |
+| 20 ms | 7.8 MB/s | 49 ms |
+| 50 ms | 3.6 MB/s | 110 ms |
+| 150 ms | 1.2 MB/s | 311 ms |
 
-More credit would be faster and cost the host more memory. Direct links
-(step 4) are the better answer.
+More credit would be faster and cost the host more memory. Direct links (§5.5)
+are the better answer. There, only the 1 MiB per stream counts, and the way is
+half as long:
+
+| to the other member and back | speed | a byte there and back, during a download |
+|---|---|---|
+| 0 ms | 291 MB/s | 2 ms |
+| 20 ms | 35 MB/s | 25 ms |
+| 50 ms | 17 MB/s | 54 ms |
+| 150 ms | 6.3 MB/s | 156 ms |
 
 ## 12. Order of work
 
@@ -636,17 +713,14 @@ Each step is useful if the next one never happens.
 3. **Getting programs in. Built** (§7, §8, §9), in `crates/cxn/src/local/` and
    `crates/cxn-cli`. Tested with the real program: the example in §1 between two
    nodes on one machine, also over the real Tor network, and a hostile website
-   in Chrome and Firefox on macOS, which got nowhere. Done when it has also
-   run between two machines, and CI has seen a second user being refused.
-4. **Direct links.** Two members connect without the host. Part of 1.0: without
-   it, every byte costs the host twice.
-   - On a direct network, both have to agree, since it shows them each other's
-     IP address.
-   - Over Tor each member can have an onion address of its own for the network,
-     as rooms have now (**[exists]**). That shows nobody's IP address, so it
-     can be the default.
-   - The handshake of §5.2 is the same. The host no longer sees how much two
-     members say to each other, or when.
+   in Chrome and Firefox on macOS and Chrome on Linux, which got nowhere. CI
+   checks that a second user is refused. Done when it has also run between two
+   machines.
+4. **Direct links. Built** (§5.5), in `crates/cxn/src/tunnel/direct.rs`. Tested
+   with members who steal tickets, send us to addresses of their choice, or
+   don't hang up when removed, and over the real Tor network. Done when it has
+   also run between two machines in different places. Getting through two
+   routers that let nothing in would be a step of its own.
 5. **Datagrams** (§6.1). Done when a game that was never told about cxn is
    playable over it on a LAN and across the internet.
 6. **C library** (§9.1). It wraps the API as it is after step 3, so it can come
@@ -667,7 +741,7 @@ Decided on 2026-12-27:
 | C1 | `.cxn` or `.cxn.alt` | Both (§4). |
 | C2 | HTTPS | Not needed: names in `.localhost` get the same browser features without a certificate (§8.1). |
 | C3 | Other users of the machine | Privacy first: refused by default, with a check most programs don't notice (§8.4). |
-| C4 | The host as bottleneck | Direct links are part of 1.0 (step 4). The host stays a single point of failure; see C8. |
+| C4 | The host as bottleneck | Direct links (§5.5). The host stays a single point of failure; see C8. |
 | C5 | The host's word on names | Members compare lists in every new tunnel (§5.4). |
 | C6 | Datagrams | Yes, with an expiry that a blind relay can act on (§6.1). |
 | C7 | License | AGPL-3.0-or-later, like commx (below). |
