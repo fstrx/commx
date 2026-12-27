@@ -41,6 +41,11 @@ jobs:
       - name: Another user gets nothing
         if: runner.os != 'Windows' && !cancelled()
         run: cargo test --locked -p cxn-cli --test example -- --ignored another_user
+      - name: A hostile website in a locked browser
+        if: runner.os == 'Linux' && !cancelled()
+        run: cargo test --locked -p cxn-cli --test locked -- --ignored --nocapture
+        env:
+          CXN_BROWSER: /usr/bin/google-chrome
       - name: Windows installer (with Tor, upgrade, uninstall)
         if: runner.os == 'Windows'
         shell: powershell

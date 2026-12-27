@@ -37,8 +37,8 @@ use mux::{Mux, Phase};
 
 pub(crate) use lane::Lane;
 pub use mux::Stream;
-pub(crate) use ports::Ports;
 pub use ports::{Allow, Listener, Offer};
+pub(crate) use ports::{Place, Ports};
 
 /// Largest record. With what's around it, it fills a 16 KiB frame.
 pub(crate) const MAX_RECORD: usize = 16 * 1024 - 96;

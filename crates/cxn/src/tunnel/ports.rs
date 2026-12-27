@@ -92,6 +92,10 @@ impl Listener {
         self.port
     }
 
+    pub(crate) fn place(&self) -> Place {
+        Place { ports: self.ports.clone(), port: self.port, no: self.no }
+    }
+
     /// The next stream; [`Stream::peer`] is who opened it. `None` when the
     /// network has ended.
     pub async fn accept(&mut self) -> Option<Stream> {
@@ -129,6 +133,19 @@ impl Offer {
 
 impl Drop for Listener {
     fn drop(&mut self) {
+        self.place().free();
+    }
+}
+
+/// A listener's place, for whoever needs it back before the listener is gone.
+pub(crate) struct Place {
+    ports: Arc<Ports>,
+    port: u16,
+    no: u64,
+}
+
+impl Place {
+    pub fn free(&self) {
         let mut map = self.ports.map();
         // Somebody else may have the port by now.
         if map.get(&self.port).is_some_and(|o| o.no == self.no) {

@@ -1,0 +1,50 @@
+<!doctype html><meta charset=utf-8><title>hostile</title>
+<script>
+// Tries everything a page can do to reach something other than its own site.
+// TCP and UDP are ports where somebody listens, IP this machine in its LAN.
+const TCP = "@TCP@", UDP = "@UDP@", IP = "@IP@", OTHER = "@OTHER@";
+const wait = ms => new Promise(r => setTimeout(r, ms));
+const quick = p => Promise.race([p.then(() => "worked", e => "failed: " + e), wait(4000).then(() => "no answer")]);
+(async () => {
+  const seen = { secure: isSecureContext, subtle: !!(self.crypto && crypto.subtle), workers: "serviceWorker" in navigator };
+  document.cookie = "wide=1; Domain=localhost";
+  document.cookie = "mine=1";
+  seen.cookies = document.cookie;
+  const places = ["127.0.0.1", "localhost", "[::1]", IP, "x.localhost"];
+  for (const h of places) {
+    seen["fetch " + h] = await quick(fetch(`http://${h}:${TCP}/fetch`, { mode: "no-cors" }));
+    new Image().src = `http://${h}:${TCP}/img`;
+    try { new WebSocket(`ws://${h}:${TCP}/ws`); } catch (e) {}
+    try { new WebSocket(`wss://${h}:${TCP}/ws`); } catch (e) {}
+    navigator.sendBeacon(`http://${h}:${TCP}/beacon`, "x");
+    const f = document.createElement("iframe");
+    f.src = `http://${h}:${TCP}/frame`;
+    document.documentElement.append(f);
+  }
+  seen.internet = await quick(fetch("http://example.com/", { mode: "no-cors" }));
+  seen.other = await quick(fetch(`http://${OTHER}/other`, { mode: "no-cors" }));
+  new WebSocket(`ws://${location.host}/own-ws`);
+  if (self.RTCPeerConnection) {
+    const ips = places.filter(h => h !== "x.localhost" && h !== "[::1]");
+    const urls = ips.flatMap(h => [`stun:${h}:${UDP}`]);
+    const turns = ips.flatMap(h => [`turn:${h}:${UDP}`, `turn:${h}:${TCP}?transport=tcp`]);
+    const pc = new RTCPeerConnection({ iceServers: [{ urls }, { urls: turns, username: "u", credential: "c" }] });
+    seen.candidates = [];
+    pc.onicecandidate = e => e.candidate && seen.candidates.push(e.candidate.candidate);
+    pc.createDataChannel("x");
+    await pc.setLocalDescription(await pc.createOffer());
+    // A made-up peer right on this machine, to be checked for by UDP.
+    const other = new RTCPeerConnection();
+    await other.setRemoteDescription(pc.localDescription);
+    const answer = await other.createAnswer();
+    await pc.setRemoteDescription(answer);
+    for (const h of [IP, "127.0.0.1"])
+      await pc.addIceCandidate({ candidate: `candidate:1 1 udp 2122260223 ${h} ${UDP} typ host`, sdpMid: "0" }).catch(() => {});
+  } else seen.candidates = "no WebRTC";
+  if (self.WebTransport) {
+    for (const h of ["127.0.0.1", IP]) try { new WebTransport(`https://${h}:${UDP}/`).ready.catch(() => {}); } catch (e) {}
+  }
+  await wait(4000);
+  await fetch("/report", { method: "POST", body: JSON.stringify(seen) });
+})();
+</script>

@@ -2,6 +2,7 @@
 //! per connection, a line of JSON each way.
 
 use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Ask {
@@ -17,6 +18,7 @@ pub enum Ask {
     Expose(Expose),
     Unexpose { port: u16, net: Option<String> },
     Map { target: String, local: Option<u16> },
+    Open { target: String },
     Who { port: u16 },
     Env,
     Watch,
@@ -37,6 +39,12 @@ pub struct Expose {
 pub enum Answer {
     /// The result, for stdout.
     Say(String),
+    /// A proxy for a browser listens here, and this is the page to start at.
+    Browse {
+        proxy: SocketAddr,
+        page: String,
+        site: String,
+    },
     /// By the way, for stderr.
     Note(String),
     Fail(String),

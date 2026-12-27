@@ -19,7 +19,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
 
 use crate::app::{lock, pump, App, Event, PeerKind, Shared};
-use crate::local::{self, Callers, Running, Socks, Target};
+use crate::local::{self, Callers, Running, Socks, Target, Web};
 use crate::names::{self, Host};
 use crate::network::Network;
 use crate::node::{self, Tasks};
@@ -429,6 +429,16 @@ impl Node {
         self.0.callers.get(source_port)
     }
 
+    /// Start a proxy for one locked-down browser that shows the website at
+    /// this port of `bob.lounge`, or whatever [`Self::resolve`] takes. All the
+    /// browser can reach through it is what members share. It's up to you that
+    /// the browser goes nowhere else (CXN.md §8.1).
+    pub async fn web(&self, host: &str, port: u16) -> Result<Web> {
+        let (net, who) = self.resolve(host)?;
+        let them = net.members().into_iter().find(|m| m.key == who).context("they've left")?;
+        Ok(Web::start(self.clone(), local::site(&them.host, port)).await?)
+    }
+
     /// Start a SOCKS5 proxy on a loopback port (any free one for 0), for
     /// programs with a proxy setting. It only knows cxn names.
     pub async fn socks(&self, port: u16) -> std::io::Result<Socks> {
@@ -651,8 +661,9 @@ impl Net {
     /// the result is dropped.
     pub fn expose(&self, port: u16, name: &str, target: Target, allow: Allow) -> Result<Exposed> {
         let l = self.listen_for(port, name, allow)?;
+        let place = l.place();
         let task = local::expose(l, target, self.node.0.callers.clone());
-        Ok(Exposed { port, _task: task })
+        Ok(Exposed { port, place, _task: task })
     }
 
     /// What a member lets us use.
@@ -732,7 +743,15 @@ impl Net {
 /// A program others can use, until this is dropped.
 pub struct Exposed {
     port: u16,
+    place: tunnel::Place,
     _task: Running,
+}
+
+impl Drop for Exposed {
+    fn drop(&mut self) {
+        // At once: the task takes a moment to go, and the port may be wanted.
+        self.place.free();
+    }
 }
 
 impl Exposed {

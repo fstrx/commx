@@ -4,6 +4,7 @@
 
 mod guard;
 mod socks;
+mod web;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -19,6 +20,8 @@ use crate::supervise::io_backoff;
 use crate::tunnel::{Listener, Offer, Stream};
 pub(crate) use guard::is_ours;
 pub use socks::Socks;
+pub(crate) use web::site;
+pub use web::Web;
 
 /// For a program on this machine to pick up.
 const LOCAL_TIMEOUT: Duration = Duration::from_secs(5);

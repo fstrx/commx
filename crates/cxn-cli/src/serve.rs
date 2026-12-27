@@ -412,6 +412,16 @@ impl Served {
                 Ok(())
             }
             Ask::Map { target, local } => self.map(&target, local, out).await,
+            Ask::Open { target } => {
+                let (host, port) = split_port(&target).unwrap_or((&target, 80));
+                let (net, _) = self.node.resolve(host)?;
+                let web = self.node.web(host, port).await?;
+                out.put(Answer::Browse { proxy: web.addr(), page: web.start_page(), site: target })
+                    .await?;
+                // Until the browser is closed, or there's nothing left to see.
+                let why = net.ended().await;
+                bail!("the network ended: {}", clean(&why))
+            }
             Ask::Who { port } => {
                 let key = self.node.caller(port).context("no connection from that port")?;
                 let hosts: Vec<_> = self

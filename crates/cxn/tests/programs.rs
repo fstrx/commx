@@ -285,3 +285,132 @@ async fn it_all_ends_with_the_node() {
 fn host_node(net: &Net) -> Node {
     net.node().clone()
 }
+
+/// A website that answers whatever it's told to, and reports what it was
+/// asked.
+async fn site(answer: &'static [u8]) -> (u16, tokio::sync::mpsc::UnboundedReceiver<String>) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let _ = s.write_all(answer).await;
+                let mut heard = Vec::new();
+                // Everything that ever arrives on this connection.
+                let _ = s.read_to_end(&mut heard).await;
+                let _ = tx.send(String::from_utf8_lossy(&heard).into_owned());
+            });
+        }
+    });
+    (port, rx)
+}
+
+/// Everything the proxy answers to this. An error shows up as "RESET".
+async fn proxied(at: std::net::SocketAddr, ask: &str) -> String {
+    let mut s = TcpStream::connect(at).await.unwrap();
+    s.write_all(ask.as_bytes()).await.unwrap();
+    let mut all = Vec::new();
+    let end = soon(s.read_to_end(&mut all)).await;
+    let all = String::from_utf8_lossy(&all).into_owned();
+    if end.is_err() {
+        return format!("{all}RESET");
+    }
+    all
+}
+
+#[tokio::test]
+async fn a_browser_gets_to_websites_and_nowhere_else() {
+    let (host, nets) = lounge(&["alice"]).await;
+    let (local, mut heard) =
+        site(b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nAlt-Svc: h3\r\nX: y\r\n\r\nhello")
+            .await;
+    let _exposed = host.expose(8080, "", Target::Port(local), Allow::Everyone).unwrap();
+    let web = host_node(&nets[0]).web("bob.lounge", 8080).await.unwrap();
+    assert!(web.addr().ip().is_loopback());
+
+    // From the start page to the site.
+    let start = proxied(web.addr(), "GET http://cxn.localhost/ HTTP/1.1\r\n\r\n").await;
+    assert!(start.contains("Location: http://bob--lounge.localhost:8080/\r\n"), "{start}");
+
+    let ask = "POST http://bob--lounge.localhost:8080/a?b HTTP/1.1\r\nHost: other\r\n\
+               Proxy-Connection: keep-alive\r\nCookie: c=d\r\nContent-Length: 4\r\n\r\nbody";
+    // The browser asks for something of Alice's own on the same connection:
+    // Bob's program must not get to see that.
+    let next = "GET http://alice--lounge.localhost/ HTTP/1.1\r\nCookie: secret\r\n\r\n";
+    let mut s = TcpStream::connect(web.addr()).await.unwrap();
+    s.write_all(ask.as_bytes()).await.unwrap();
+    let mut buf = vec![0; 4096];
+    let n = soon(s.read(&mut buf)).await.unwrap();
+    let got = String::from_utf8_lossy(&buf[..n]).into_owned();
+    assert!(got.starts_with("HTTP/1.1 200 OK\r\nX: y\r\nConnection: close\r\n\r\n"), "{got}");
+    s.write_all(next.as_bytes()).await.unwrap();
+    let got = soon(heard.recv()).await.unwrap();
+    assert_eq!(
+        got,
+        "POST /a?b HTTP/1.1\r\nHost: bob--lounge.localhost:8080\r\nCookie: c=d\r\n\
+         Content-Length: 4\r\nConnection: close\r\n\r\nbody"
+    );
+
+    // WebSockets and HTTPS get a tunnel, to the same places.
+    let mut s = TcpStream::connect(web.addr()).await.unwrap();
+    s.write_all(b"CONNECT bob--lounge.localhost:8080 HTTP/1.1\r\n\r\n").await.unwrap();
+    let ok = b"HTTP/1.1 200 OK\r\n\r\nHTTP/1.1 200 OK";
+    let mut got = vec![0; ok.len()];
+    soon(s.read_exact(&mut got)).await.unwrap();
+    assert_eq!(got, ok);
+    drop(s);
+    assert_eq!(soon(heard.recv()).await.unwrap(), "");
+
+    // Nowhere else, however it's asked. `local` is on this machine.
+    for no in [
+        format!("GET http://127.0.0.1:{local}/ HTTP/1.1\r\n\r\n"),
+        format!("GET http://localhost:{local}/ HTTP/1.1\r\n\r\n"),
+        format!("GET http://[::1]:{local}/ HTTP/1.1\r\n\r\n"),
+        format!("GET http://bob--lounge.localhost@127.0.0.1:{local}/ HTTP/1.1\r\n\r\n"),
+        format!("CONNECT 127.0.0.1:{local} HTTP/1.1\r\n\r\n"),
+        format!("CONNECT localhost:{local} HTTP/1.1\r\n\r\n"),
+        "GET http://example.com/ HTTP/1.1\r\n\r\n".into(),
+        "GET http://nobody--lounge.localhost/ HTTP/1.1\r\n\r\n".into(),
+        // What a page in an ordinary browser can send.
+        "GET / HTTP/1.1\r\nHost: bob--lounge.localhost:8080\r\n\r\n".into(),
+        "GET /http://bob--lounge.localhost:8080/ HTTP/1.1\r\nHost: x\r\n\r\n".into(),
+    ] {
+        let got = proxied(web.addr(), &no).await;
+        assert!(got.starts_with("HTTP/1.1 403 "), "{no}: {got}");
+    }
+    let closed = proxied(web.addr(), "GET http://bob--lounge.localhost:81/ HTTP/1.1\r\n\r\n").await;
+    assert!(closed.starts_with("HTTP/1.1 502 ") && closed.contains("Nothing is shared"));
+    for unclear in [
+        "Transfer-Encoding: chunked",
+        "Content-Length: 1\r\nContent-Length: 2",
+        "Content-Length: +1",
+    ] {
+        let ask = format!("POST http://bob--lounge.localhost:8080/ HTTP/1.1\r\n{unclear}\r\n\r\n");
+        assert!(proxied(web.addr(), &ask).await.starts_with("HTTP/1.1 411 "), "{unclear}");
+    }
+    assert!(heard.try_recv().is_err(), "none of that reached the program");
+}
+
+#[tokio::test]
+async fn a_site_cannot_answer_for_another() {
+    let (host, nets) = lounge(&["alice"]).await;
+    for sly in [
+        // Heads a browser may read differently than we do.
+        &b"HTTP/1.1 200 OK\r\nX: y\nConnection: keep-alive\r\n\r\n"[..],
+        b"HTTP/1.1 200 OK\r\nX: y\r\n folded\r\n\r\n",
+        b"HTTP/1.1 101 Switching Protocols\r\n\r\n",
+        b"just text, no head\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nand then nothing",
+    ] {
+        let (local, _heard) = site(sly).await;
+        let _exposed = host.expose(80, "", Target::Port(local), Allow::Everyone).unwrap();
+        let web = host_node(&nets[0]).web("bob.lounge", 80).await.unwrap();
+        let mut s = TcpStream::connect(web.addr()).await.unwrap();
+        s.write_all(b"GET http://bob--lounge.localhost/ HTTP/1.1\r\n\r\n").await.unwrap();
+        let mut buf = [0; 100];
+        let said = tokio::time::timeout(Duration::from_millis(500), s.read(&mut buf)).await;
+        assert!(!matches!(said, Ok(Ok(1..))), "{}", String::from_utf8_lossy(&buf));
+    }
+}

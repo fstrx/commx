@@ -246,6 +246,18 @@ mod tests {
         }
     }
 
+    /// Its program is gone, so there's nobody to ask about, and that's a no.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_connection_nobody_holds_is_not_ours() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = l.local_addr().unwrap();
+        let (a, b) = tokio::join!(TcpStream::connect(at), l.accept());
+        let b = b.unwrap().0;
+        drop(a);
+        assert!(!is_ours(&b).await);
+    }
+
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn somebody_elses_is_not_ours() {

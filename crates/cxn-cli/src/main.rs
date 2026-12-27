@@ -4,6 +4,7 @@
 //! it over a private socket.
 
 mod ask;
+mod browser;
 mod serve;
 
 // Every freed heap block is wiped, so keys and invites don't outlive their use.
@@ -145,6 +146,17 @@ enum Cmd {
         #[arg(long = "in")]
         net: Option<String>,
     },
+    /// Open a website a member shares, in a browser window of its own that can
+    /// reach nothing but cxn: not this machine, not your network, not the
+    /// internet. It forgets everything when it's closed.
+    Open {
+        /// `bob.lounge` or `bob.lounge:8080`
+        target: String,
+        /// The browser to use: Chrome or one built on it, or Firefox [default:
+        /// the first one found]
+        #[arg(long, env = "CXN_BROWSER")]
+        browser: Option<PathBuf>,
+    },
     /// Make someone's port a port of this machine, until Ctrl-C.
     Map {
         /// `bob.lounge:27015`
@@ -281,6 +293,7 @@ fn main() -> ExitCode {
 }
 
 async fn command(cmd: Cmd, dir: &Path) -> Result<()> {
+    let mut with = None;
     let (ask, start) = match cmd {
         Cmd::Start(s) if s.foreground => return serve::run(s, dir).await,
         Cmd::Start(_) => {
@@ -288,7 +301,7 @@ async fn command(cmd: Cmd, dir: &Path) -> Result<()> {
                 bail!("the node is already running (`cxn stop` stops it)");
             }
             launch(dir, &std::env::args().skip(1).collect::<Vec<_>>()).await?;
-            return ask(dir, Ask::List { who: None, long: false }).await;
+            return ask(dir, Ask::List { who: None, long: false }, None).await;
         }
         Cmd::New { name, alias: a, approve, any_member_ends_it } => {
             (Ask::New { name, alias: alias(a)?, approve, any_member_ends_it }, true)
@@ -315,6 +328,10 @@ async fn command(cmd: Cmd, dir: &Path) -> Result<()> {
         }
         Cmd::Unexpose { port, net } => (Ask::Unexpose { port, net }, false),
         Cmd::Map { target, local } => (Ask::Map { target, local }, false),
+        Cmd::Open { target, browser } => {
+            with = Some(browser::Browser::find(browser)?);
+            (Ask::Open { target }, false)
+        }
         Cmd::Who { port } => (Ask::Who { port }, false),
         Cmd::Env => (Ask::Env, false),
         Cmd::Watch => (Ask::Watch, false),
@@ -326,7 +343,7 @@ async fn command(cmd: Cmd, dir: &Path) -> Result<()> {
         launch(dir, &args).await?;
     }
     let stop = matches!(ask, Ask::Stop);
-    self::ask(dir, ask).await?;
+    self::ask(dir, ask, with).await?;
     // It says goodbye to everyone first.
     while stop && local_ipc::connect(&endpoint(dir)).await.is_ok() {
         tokio::time::sleep(Duration::from_millis(30)).await;
@@ -379,7 +396,7 @@ async fn launch(dir: &Path, args: &[String]) -> Result<()> {
     }
 }
 
-async fn ask(dir: &Path, ask: Ask) -> Result<()> {
+async fn ask(dir: &Path, ask: Ask, with: Option<browser::Browser>) -> Result<()> {
     let Ok((r, mut w)) = local_ipc::connect(&endpoint(dir)).await else {
         bail!("no node is running; `cxn new` or `cxn join` starts one");
     };
@@ -387,16 +404,30 @@ async fn ask(dir: &Path, ask: Ask) -> Result<()> {
     line.push(b'\n');
     w.write_all(&line).await?;
     let mut lines = ZLines::new(r, 1 << 20);
-    while let Some(line) = lines.next_line().await? {
+    let mut window = None;
+    loop {
+        let line = tokio::select! {
+            line = lines.next_line() => line?,
+            res = browser::closed(&mut window) => return res,
+        };
+        let Some(line) = line else { bail!("the node stopped") };
         match serde_json::from_slice(&line)? {
             // Whoever reads this may have stopped (`| head`): not our problem.
             Answer::Say(s) => drop(writeln!(std::io::stdout(), "{s}")),
             Answer::Note(s) => eprintln!("{s}"),
             Answer::Fail(why) => bail!(why),
             Answer::Done => return Ok(()),
+            Answer::Browse { proxy, page, site } => {
+                let b = with.as_ref().context("no browser was asked for")?;
+                window = Some(b.open(dir, proxy, &page)?);
+                eprintln!(
+                    "{site} is in a {} window of its own. Quit it, or press Ctrl-C here, when \
+                     you're done.",
+                    b.name()
+                );
+            }
         }
     }
-    bail!("the node stopped")
 }
 
 #[cfg(test)]
