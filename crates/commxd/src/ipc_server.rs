@@ -19,8 +19,8 @@ use zeroize::Zeroizing;
 use crate::files::{take_handed, FileState};
 use crate::state::{lock, Room, Shared};
 use crate::transfer::send_file;
-use cxn::supervise::io_backoff;
-use cxn::transport::{Endpoint, Transport};
+use cxn::engine::supervise::io_backoff;
+use cxn::engine::transport::{Endpoint, Transport};
 
 const MAX_LINE: usize = 64 * 1024;
 /// Requests one client may have waiting (a second of voice is 50).
@@ -450,7 +450,7 @@ async fn handle(
                 }
             };
             if let Some(onion) = onion {
-                d.change(|n| cxn::serve_onion(shared, n, &id, onion));
+                d.change(|n| cxn::engine::serve_onion(shared, n, &id, onion));
             }
             if transport.is_tor() {
                 ok(tx, "onion address publishing; friends may need ~1 min before /join connects");
@@ -554,7 +554,7 @@ async fn handle(
             };
             let password = password.as_deref().map(|p| p.as_str());
             let waiting = || ok(tx, "waiting for the host to let you in");
-            let id = cxn::join(shared, me, invite, password, waiting).await?;
+            let id = cxn::engine::join(shared, me, invite, password, waiting).await?;
             ok(tx, format!("joined {}", &room_id_hex(&id)[..8]));
         }
         IpcRequest::Send { room_id, text, reply_to, ttl_secs } => {

@@ -38,6 +38,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
+use tokio::task::AbortHandle;
 use zeroize::Zeroizing;
 
 use crate::app::{lock, pump, App, PeerKind, Shared};
@@ -254,13 +255,13 @@ impl UdpPath {
 
 /// Bind the UDP socket and start the send/receive tasks. Returns the outbox
 /// connections use to send.
-pub fn start<A: App>(shared: Shared<A>, socket: UdpSocket) -> Outbox {
+pub fn start<A: App>(shared: Shared<A>, socket: UdpSocket) -> (Outbox, [AbortHandle; 2]) {
     let socket = Arc::new(socket);
     let (out, rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(OUT_QUEUE);
     // Shared so a restarted sender loop picks up the same queue.
     let rx = Arc::new(tokio::sync::Mutex::new(rx));
     let tx_sock = socket.clone();
-    supervise("udp sender", move || {
+    let sender = supervise("udp sender", move || {
         let (rx, sock) = (rx.clone(), tx_sock.clone());
         async move {
             let mut rx = rx.lock().await;
@@ -274,7 +275,7 @@ pub fn start<A: App>(shared: Shared<A>, socket: UdpSocket) -> Outbox {
             }
         }
     });
-    supervise("udp receiver", move || {
+    let receiver = supervise("udp receiver", move || {
         let (shared, socket) = (shared.clone(), socket.clone());
         async move {
             let mut buf = vec![0u8; 2048];
@@ -293,7 +294,7 @@ pub fn start<A: App>(shared: Shared<A>, socket: UdpSocket) -> Outbox {
             }
         }
     });
-    out
+    (out, [sender, receiver])
 }
 
 fn on_datagram<A: App>(shared: &Shared<A>, d: &[u8], from: SocketAddr) {

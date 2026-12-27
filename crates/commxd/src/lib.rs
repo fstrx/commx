@@ -22,15 +22,14 @@ pub use radio::RadioOpts;
 use anyhow::{Context, Result};
 use commx_core::local_ipc;
 use std::future::Future;
-use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
-use cxn::supervise;
-use cxn::transport::{tor::TorOpts, Transport};
+use cxn::engine::transport::{tor::TorOpts, Transport};
+use cxn::engine::{self, supervise};
 use state::{lock, Daemon, Shared};
 
 /// Every address, IPv4 and IPv6. (On Windows an IPv6 socket is only that.)
@@ -76,7 +75,7 @@ fn log(msg: &str) {
     eprintln!("commxd: {msg}");
 }
 
-/// Report a panic by where it happened and nothing else. See `cxn::supervise`.
+/// Report a panic by where it happened and nothing else. See `cxn::engine::supervise`.
 pub fn install_panic_hook() {
     cxn::set_log(log);
     supervise::install_panic_hook();
@@ -92,25 +91,6 @@ pub fn private_dir(p: &Path) -> Result<()> {
         std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
-}
-
-/// Listen for peers. A machine without IPv6 can't do `[::]`; use IPv4 then.
-async fn bind_peers(listen: &str) -> Result<TcpListener> {
-    let res = match (TcpListener::bind(listen).await, listen.strip_prefix("[::]:")) {
-        (Err(_), Some(port)) => TcpListener::bind(format!("0.0.0.0:{port}")).await,
-        (res, _) => res,
-    };
-    res.with_context(|| format!("listen on {listen}"))
-}
-
-/// Best guess at our LAN address. A UDP "connect" picks a route without
-/// sending anything.
-fn guess_ip() -> IpAddr {
-    UdpSocket::bind("0.0.0.0:0")
-        .and_then(|s| s.connect("192.0.2.1:9").map(|_| s))
-        .and_then(|s| s.local_addr())
-        .map(|a| a.ip())
-        .unwrap_or(IpAddr::from([127, 0, 0, 1]))
 }
 
 /// Run the node until `shutdown` resolves, then nuke every room (going down
@@ -152,9 +132,9 @@ pub async fn run(cfg: Config, control: Control, shutdown: impl Future<Output = (
 
     // In Tor mode there's no common port: every room listens on its own
     // loopback port that only its onion address leads to.
-    let tcp = if cfg.tor { None } else { Some(bind_peers(&cfg.listen).await?) };
+    let tcp = if cfg.tor { None } else { Some(engine::bind(&cfg.listen).await?) };
     let bound: Option<SocketAddr> = tcp.as_ref().map(|t| t.local_addr()).transpose()?;
-    let transport = match bound {
+    let transport = match &tcp {
         None => {
             let net = Arc::new(Transport::tor());
             let tor_dir = data_dir.join("tor");
@@ -167,11 +147,11 @@ pub async fn run(cfg: Config, control: Control, shutdown: impl Future<Output = (
             net.start_tor(opts, tor_dir);
             net
         }
-        Some(bound) => {
-            let advertise = cfg.advertise.clone().unwrap_or_else(|| {
-                let ip = if bound.ip().is_unspecified() { guess_ip() } else { bound.ip() };
-                SocketAddr::new(ip, bound.port()).to_string()
-            });
+        Some(tcp) => {
+            let advertise = match &cfg.advertise {
+                Some(a) => a.clone(),
+                None => engine::reachable_at(tcp)?,
+            };
             Arc::new(Transport::tcp(advertise))
         }
     };
@@ -210,7 +190,7 @@ pub async fn run(cfg: Config, control: Control, shutdown: impl Future<Output = (
     eprintln!("commxd up: {}", transport.label());
 
     // Peers, reconnecting and the kill switch; then the clients.
-    cxn::start(&shared, tcp, udp);
+    engine::start(&shared, tcp, udp);
     {
         let shared = shared.clone();
         supervise::supervise("control channel", move || {

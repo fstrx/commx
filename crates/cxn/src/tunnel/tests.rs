@@ -62,7 +62,7 @@ async fn node(tunnels: bool) -> Program {
         node.allow_tunnels();
     }
     let shared = Arc::new(Mutex::new(Prog { node, seen: Vec::new() }));
-    crate::start(&shared, Some(tcp), None);
+    crate::node::start(&shared, Some(tcp), None);
     shared
 }
 
@@ -78,7 +78,7 @@ async fn enter(at: &Program, id: &RoomId, name: &str, tunnels: bool) -> Program 
     let code = lock(at).node.make_invite(id, None, None).unwrap();
     let new = node(tunnels).await;
     let me = Arc::new(Identity::generate(name));
-    crate::join(&new, me, Invite::decode(&code).unwrap(), None, || ()).await.unwrap();
+    crate::join::join(&new, me, Invite::decode(&code).unwrap(), None, || ()).await.unwrap();
     new
 }
 
@@ -111,7 +111,7 @@ fn me(p: &Program, id: &RoomId) -> [u8; 32] {
 }
 
 fn listen(p: &Program, id: &RoomId, port: u16) -> Listener {
-    lock(p).node.listen(id, port, Allow::Everyone).unwrap()
+    lock(p).node.listen(id, port, "", Allow::Everyone).unwrap()
 }
 
 /// Sends back whatever it gets, on every stream.
@@ -183,8 +183,8 @@ async fn a_closed_port_and_a_forbidden_one_look_the_same() {
     let (a, b, c, id) = three().await;
     let carol = me(&c, &id);
     let only = Allow::Only(HashSet::from([me(&a, &id)]));
-    let mut l = lock(&c).node.listen(&id, 22, only).unwrap();
-    assert!(lock(&c).node.listen(&id, 22, Allow::Everyone).is_none(), "taken");
+    let mut l = lock(&c).node.listen(&id, 22, "", only).unwrap();
+    assert!(lock(&c).node.listen(&id, 22, "", Allow::Everyone).is_none(), "taken");
     for port in [22, 23] {
         assert_eq!(connect(&b, &id, &carol, port).await.err(), Some(Gone::Refused));
     }
@@ -673,7 +673,7 @@ fn ports() -> Arc<Ports> {
 async fn an_end_that_breaks_the_rules_loses_the_tunnel() {
     let data = |stream, n| Frame::Data { stream, bytes: vec![0; n] };
     let ports = ports();
-    let mut l = ports.listen(5, Allow::Everyone).unwrap();
+    let mut l = ports.listen(5, "", Allow::Everyone).unwrap();
     // They opened the tunnel, so theirs are odd.
     let mux = |first: &[Frame]| {
         let m = Mux::new(false, [1; 32]);
@@ -705,7 +705,7 @@ async fn an_end_that_breaks_the_rules_loses_the_tunnel() {
     };
     async fn l_accept(ports: &Arc<Ports>, m: &Arc<Mux>) -> Stream {
         // Port 6 is only for this.
-        let mut l = ports.listen(6, Allow::Everyone).unwrap();
+        let mut l = ports.listen(6, "", Allow::Everyone).unwrap();
         m.on_frame(Frame::Open { stream: 3, port: 6 }, ports).unwrap();
         l.accept().await.unwrap()
     }
@@ -735,7 +735,7 @@ async fn an_end_that_breaks_the_rules_loses_the_tunnel() {
 async fn random_frames_never_panic_and_stay_within_bounds() {
     use rand::{rngs::StdRng, Rng, SeedableRng};
     let ports = ports();
-    echo(ports.listen(5, Allow::Everyone).unwrap());
+    echo(ports.listen(5, "", Allow::Everyone).unwrap());
     for seed in 0..300 {
         let rng = &mut StdRng::seed_from_u64(seed);
         let m = Mux::new(seed % 2 == 0, [1; 32]);

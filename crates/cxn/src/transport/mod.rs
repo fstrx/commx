@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::task::AbortHandle;
 use zeroize::Zeroizing;
 
 use crate::noise::{Handshake, Opener, Sealer, Session, MAX_NOISE_MSG, TAG_LEN};
@@ -80,12 +81,12 @@ impl Transport {
     /// tor dies, the slot is cleared (new rooms/joins report "not ready") and
     /// tor is relaunched with backoff. Rooms hosted on the dead instance lose
     /// their onions and end via the kill switch, as they should.
-    pub fn start_tor(self: &Arc<Self>, opts: tor::TorOpts, dir: PathBuf) {
+    pub fn start_tor(self: &Arc<Self>, opts: tor::TorOpts, dir: PathBuf) -> AbortHandle {
         let net = self.clone();
         crate::supervise::supervise("tor", move || {
             let (net, opts, dir) = (net.clone(), opts.clone(), dir.clone());
             async move { net.run_tor(&opts, &dir).await }
-        });
+        })
     }
 
     async fn run_tor(&self, opts: &tor::TorOpts, dir: &std::path::Path) {

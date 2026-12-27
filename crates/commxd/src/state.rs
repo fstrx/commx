@@ -14,9 +14,9 @@ use commx_core::secmem::Locked;
 use commx_core::timeline::Timeline;
 use commx_core::wire::WireMsg;
 use commx_core::{room_id_hex, RoomId};
-use cxn::supervise::contain;
-use cxn::transport::{Stream, Transport};
-use cxn::{App, Event, Network, Node, PeerKind};
+use cxn::engine::supervise::contain;
+use cxn::engine::transport::{Stream, Transport};
+use cxn::engine::{App, Event, Network, Node, PeerKind};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -30,8 +30,8 @@ use crate::files::FileEntry;
 use crate::power::Power;
 use crate::transfer::Incoming;
 
-pub use cxn::lock;
-pub type Shared = cxn::Shared<Daemon>;
+pub use cxn::engine::lock;
+pub type Shared = cxn::engine::Shared<Daemon>;
 
 /// Broadcast of events to every connected client. Events sit in the ring
 /// buffer until overwritten, so they're stored sealed under a locked key and
@@ -278,7 +278,7 @@ impl Room<'_> {
             }
             Event::WrongPassword { paused: true } => self.system(format!(
                 "⚠ wrong invite password ({} in 10 min): password invite paused",
-                cxn::PW_MAX_FAILS
+                cxn::engine::PW_MAX_FAILS
             )),
             Event::Knock { name, fingerprint } => {
                 self.system(format!(
@@ -464,14 +464,14 @@ impl Daemon {
     /// Change something about the networks, and let the chat catch up.
     pub fn change<T>(&mut self, f: impl FnOnce(&mut Node) -> T) -> T {
         let res = f(&mut self.node);
-        cxn::pump(self);
+        cxn::engine::pump(self);
         res
     }
 
     /// Do something in a room, if it exists, and let the chat catch up.
     pub fn room<T>(&mut self, id: &RoomId, f: impl FnOnce(&mut Room) -> T) -> Option<T> {
         let res = f(&mut self.split(id)?);
-        cxn::pump(self);
+        cxn::engine::pump(self);
         Some(res)
     }
 

@@ -12,6 +12,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::mpsc;
+use tokio::task::AbortHandle;
 
 use crate::admit::PendingInvite;
 use crate::app::{lock, pump, App, PeerKind, Shared, Step};
@@ -162,35 +163,53 @@ pub fn serve_onion<A: App>(shared: &Shared<A>, node: &mut Node, id: &RoomId, oni
     });
 }
 
+/// The loops of [`start`]. They go on until the process ends, or [`Self::stop`].
+pub struct Tasks(Vec<AbortHandle>);
+
+impl Tasks {
+    pub fn stop(&self) {
+        self.0.iter().for_each(|t| t.abort());
+    }
+}
+
 /// Start the node's service loops: taking in peers on `tcp` (none in Tor
 /// mode, where every network has its own listener), the UDP fast path for
 /// voice, getting back to hosts we lost, and the kill switch.
 ///
 /// They run supervised: if one dies it's restarted, and the node (with every
 /// network on it) keeps going. See `supervise.rs`.
-pub fn start<A: App>(shared: &Shared<A>, tcp: Option<TcpListener>, udp: Option<UdpSocket>) {
+pub fn start<A: App>(
+    shared: &Shared<A>,
+    tcp: Option<TcpListener>,
+    udp: Option<UdpSocket>,
+) -> Tasks {
+    let mut tasks = Vec::new();
     // Tor mode must never open UDP.
     let tor = lock(shared).node().transport.is_tor();
     if let (Some(sock), false) = (udp, tor) {
-        let out = udp::start(shared.clone(), sock);
+        let (out, loops) = udp::start(shared.clone(), sock);
+        tasks.extend(loops);
         lock(shared).node().udp_out = Some(out);
     }
     if let Some(tcp) = tcp {
         let shared = shared.clone();
         let tcp = Arc::new(tcp);
-        supervise("peer listener", move || join::accept_loop(shared.clone(), tcp.clone(), None));
+        tasks.push(supervise("peer listener", move || {
+            join::accept_loop(shared.clone(), tcp.clone(), None)
+        }));
     }
     let lost = lock(shared).node().lost_rx.take();
     if let Some(mut lost) = lost {
         let shared = shared.clone();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             while let Some(id) = lost.recv().await {
                 tokio::spawn(join::reconnect(shared.clone(), id));
             }
         });
+        tasks.push(task.abort_handle());
     }
     let shared = shared.clone();
-    supervise("kill-switch ticker", move || {
+    tasks.push(supervise("kill-switch ticker", move || {
         let shared = shared.clone();
         async move {
             let mut t = tokio::time::interval(std::time::Duration::from_secs(1));
@@ -203,5 +222,6 @@ pub fn start<A: App>(shared: &Shared<A>, tcp: Option<TcpListener>, udp: Option<U
                 pump(&mut *app);
             }
         }
-    });
+    }));
+    Tasks(tasks)
 }

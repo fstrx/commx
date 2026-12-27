@@ -10,7 +10,7 @@ use commx_core::{room_id_hex, MAX_TEXT_LEN};
 use std::time::Instant;
 use zeroize::Zeroizing;
 
-use cxn::{mono_ms, Presence};
+use cxn::engine::{mono_ms, Presence};
 
 use crate::state::Room;
 

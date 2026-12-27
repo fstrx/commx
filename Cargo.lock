@@ -919,6 +919,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "unicode-security",
+ "windows-sys 0.59.0",
  "x25519-dalek",
  "zeroize",
 ]

@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
-use cxn::PeerKind;
+use cxn::engine::PeerKind;
 
 use crate::state::Room;
 

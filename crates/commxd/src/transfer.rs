@@ -12,7 +12,7 @@ use commx_core::secmem::Locked;
 use commx_core::text::safe_file_name;
 use commx_core::wire::WireMsg;
 use commx_core::{photo, RoomId};
-use cxn::{relay, Outgoing, PeerKind, Targets};
+use cxn::engine::{relay, Outgoing, PeerKind, Targets};
 use rand::{rngs::OsRng, RngCore};
 use std::sync::Arc;
 use std::time::Duration;

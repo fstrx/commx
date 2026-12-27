@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::mpsc;
 
-use super::mux::Stream;
+use super::mux::{Stream, UNREACHABLE};
 
 /// Streams waiting for the program to take them.
 const BACKLOG: usize = 32;
@@ -20,9 +20,19 @@ pub enum Allow {
 }
 
 struct Open {
+    name: String,
     allow: Allow,
     tx: mpsc::Sender<Stream>,
     no: u64,
+}
+
+impl Open {
+    fn allows(&self, who: &[u8; 32]) -> bool {
+        match &self.allow {
+            Allow::Everyone => true,
+            Allow::Only(set) => set.contains(who),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -37,15 +47,20 @@ impl Ports {
     pub fn find(&self, port: u16, who: &[u8; 32]) -> Option<mpsc::Sender<Stream>> {
         let map = self.map();
         let open = map.get(&port)?;
-        let ok = match &open.allow {
-            Allow::Everyone => true,
-            Allow::Only(set) => set.contains(who),
-        };
-        ok.then(|| open.tx.clone())
+        open.allows(who).then(|| open.tx.clone())
+    }
+
+    /// What this member may use, by port. Port 0, where they ask, isn't listed.
+    pub fn list(&self, who: &[u8; 32]) -> Vec<(u16, String)> {
+        let map = self.map();
+        let theirs = map.iter().filter(|(p, o)| **p != 0 && o.allows(who));
+        let mut list: Vec<_> = theirs.map(|(p, o)| (*p, o.name.clone())).collect();
+        list.sort();
+        list
     }
 
     /// `None` if the port is taken.
-    pub fn listen(self: &Arc<Self>, port: u16, allow: Allow) -> Option<Listener> {
+    pub fn listen(self: &Arc<Self>, port: u16, name: &str, allow: Allow) -> Option<Listener> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let mut map = self.map();
         if map.contains_key(&port) {
@@ -53,7 +68,7 @@ impl Ports {
         }
         let (tx, rx) = mpsc::channel(BACKLOG);
         let no = NEXT.fetch_add(1, Ordering::Relaxed);
-        map.insert(port, Open { allow, tx, no });
+        map.insert(port, Open { name: name.to_string(), allow, tx, no });
         Some(Listener { ports: self.clone(), port, no, rx })
     }
 
@@ -81,12 +96,34 @@ impl Listener {
     /// network has ended.
     pub async fn accept(&mut self) -> Option<Stream> {
         loop {
-            let s = self.rx.recv().await?;
-            // They may have given up while it waited here.
-            if s.accept() {
+            if let Some(s) = self.offer().await?.accept() {
                 return Some(s);
             }
         }
+    }
+
+    /// Like [`Self::accept`], but look at it first.
+    pub async fn offer(&mut self) -> Option<Offer> {
+        self.rx.recv().await.map(Offer)
+    }
+}
+
+/// Someone wants a stream and waits for the answer. Dropping it refuses.
+pub struct Offer(Stream);
+
+impl Offer {
+    pub fn peer(&self) -> [u8; 32] {
+        self.0.peer()
+    }
+
+    /// `None` if they gave up while it waited here.
+    pub fn accept(self) -> Option<Stream> {
+        self.0.accept().then_some(self.0)
+    }
+
+    /// The program that should answer it isn't there.
+    pub fn nobody_home(self) {
+        self.0.refuse(UNREACHABLE);
     }
 }
 

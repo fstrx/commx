@@ -265,7 +265,7 @@ impl<A: App> End<A> {
         Ok(())
     }
 
-    fn with_net(&self, f: impl FnOnce(&mut crate::Network, [u8; 32])) {
+    fn with_net(&self, f: impl FnOnce(&mut crate::network::Network, [u8; 32])) {
         let mut app = lock(&self.shared);
         if let Some(net) = app.node().network_mut(&self.id) {
             f(net, self.mux.who);

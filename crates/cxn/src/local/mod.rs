@@ -1,0 +1,162 @@
+//! Ordinary programs, which know nothing of cxn, on both ends of a stream:
+//! exposing one here, and local ports that lead to one elsewhere (CXN.md §7,
+//! §8). Loopback only.
+
+mod guard;
+mod socks;
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::io;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+use tokio::io::copy_bidirectional;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::AbortHandle;
+
+use crate::supervise::io_backoff;
+use crate::tunnel::{Listener, Offer, Stream};
+pub(crate) use guard::is_ours;
+pub use socks::Socks;
+
+/// For a program on this machine to pick up.
+const LOCAL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Which program answers for an exposed port.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// One on this machine, by its port. It may listen on `127.0.0.1` or
+    /// `::1`.
+    Port(u16),
+    /// Somewhere else. That opens a piece of your own network to the members,
+    /// so be sure they mean it.
+    Elsewhere(SocketAddr),
+}
+
+impl Target {
+    async fn connect(self) -> io::Result<TcpStream> {
+        let dial = async {
+            let s = match self {
+                Target::Port(p) => match TcpStream::connect((Ipv4Addr::LOCALHOST, p)).await {
+                    Ok(s) => s,
+                    Err(_) => TcpStream::connect((Ipv6Addr::LOCALHOST, p)).await?,
+                },
+                Target::Elsewhere(a) => TcpStream::connect(a).await?,
+            };
+            s.set_nodelay(true)?;
+            Ok(s)
+        };
+        tokio::time::timeout(LOCAL_TIMEOUT, dial).await?
+    }
+}
+
+/// Stops what it stands for when dropped.
+pub(crate) struct Running(pub AbortHandle);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// To an exposed program every connection comes from this machine. This is who
+/// is really behind each, by the source port it sees.
+#[derive(Default)]
+pub(crate) struct Callers(Mutex<HashMap<u16, [u8; 32]>>);
+
+impl Callers {
+    fn map(&self) -> MutexGuard<'_, HashMap<u16, [u8; 32]>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn get(&self, port: u16) -> Option<[u8; 32]> {
+        self.map().get(&port).copied()
+    }
+
+    fn enter(self: &Arc<Self>, port: u16, who: [u8; 32]) -> Caller {
+        self.map().insert(port, who);
+        Caller { all: self.clone(), port }
+    }
+}
+
+struct Caller {
+    all: Arc<Callers>,
+    port: u16,
+}
+
+impl Drop for Caller {
+    fn drop(&mut self) {
+        self.all.map().remove(&self.port);
+    }
+}
+
+/// Move bytes both ways until both are done.
+pub(crate) async fn join(tcp: TcpStream, stream: Stream) {
+    let mut ends = Ends(Some((tcp, stream)));
+    if let Some((tcp, stream)) = &mut ends.0 {
+        if copy_bidirectional(tcp, stream).await.is_ok() {
+            ends.0 = None;
+        }
+    }
+}
+
+/// Unless everything got through, both close with an error: a program must
+/// never take a cut for the end. That includes us being stopped halfway.
+struct Ends(Option<(TcpStream, Stream)>);
+
+impl Drop for Ends {
+    fn drop(&mut self) {
+        if let Some((tcp, stream)) = self.0.take() {
+            let _ = tcp.set_zero_linger();
+            stream.cut();
+        }
+    }
+}
+
+/// Answer for a port with a local program, until the listener ends.
+pub(crate) fn expose(mut l: Listener, target: Target, callers: Arc<Callers>) -> Running {
+    let task = tokio::spawn(async move {
+        let mut open = tokio::task::JoinSet::new();
+        while let Some(offer) = l.offer().await {
+            open.spawn(answer(offer, target, callers.clone()));
+            while open.try_join_next().is_some() {}
+        }
+    });
+    Running(task.abort_handle())
+}
+
+async fn answer(offer: Offer, target: Target, callers: Arc<Callers>) {
+    let who = offer.peer();
+    let Ok(tcp) = target.connect().await else { return offer.nobody_home() };
+    let Ok(port) = tcp.local_addr().map(|a| a.port()) else { return };
+    // Before the program sees the first byte, so it can ask right away.
+    let _caller = callers.enter(port, who);
+    if let Some(stream) = offer.accept() {
+        join(tcp, stream).await;
+    }
+}
+
+/// Take in connections to a loopback port, until dropped with everything it
+/// took in. `each` handles one, and has to check whose it is.
+pub(crate) async fn serve<F>(l: TcpListener, each: impl Fn(TcpStream) -> F)
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let mut open = tokio::task::JoinSet::new();
+    loop {
+        match l.accept().await {
+            Ok((s, _)) => {
+                let _ = s.set_nodelay(true);
+                open.spawn(each(s));
+            }
+            Err(_) => io_backoff().await,
+        }
+        while open.try_join_next().is_some() {}
+    }
+}
+
+/// `127.0.0.1:port`; any free port for 0.
+pub(crate) async fn bind(port: u16) -> io::Result<TcpListener> {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await
+}

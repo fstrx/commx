@@ -21,7 +21,7 @@ use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
 use crate::state::{lock, Daemon, Shared};
-use cxn::supervise::contain;
+use cxn::engine::supervise::contain;
 
 /// `--radio` settings.
 #[derive(Clone, Debug)]

@@ -24,6 +24,7 @@
 use std::future::Future;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::time::{Duration, Instant};
+use tokio::task::{AbortHandle, JoinError, JoinHandle};
 
 use crate::log::warn;
 
@@ -50,9 +51,25 @@ pub fn contain<T>(f: impl FnOnce() -> T) -> Result<T, Panicked> {
     catch_unwind(AssertUnwindSafe(f)).map_err(|_| Panicked)
 }
 
+/// Without this, stopping the supervisor would leave its loop behind.
+struct AbortOnDrop(JoinHandle<()>);
+
+impl AbortOnDrop {
+    async fn finished(mut self) -> Result<(), JoinError> {
+        (&mut self.0).await
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Keep a long-lived service loop running: if it panics or returns, log and
 /// restart it with exponential backoff (reset after 30 s of healthy uptime).
-pub fn supervise<F, Fut>(name: &'static str, mut make: F)
+/// It ends with the runtime, or when the returned handle says so.
+pub fn supervise<F, Fut>(name: &'static str, mut make: F) -> AbortHandle
 where
     F: FnMut() -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
@@ -61,7 +78,7 @@ where
         let mut backoff = Duration::from_millis(100);
         loop {
             let started = Instant::now();
-            match tokio::spawn(make()).await {
+            match AbortOnDrop(tokio::spawn(make())).finished().await {
                 Ok(()) => warn(&format!("{name} stopped; restarting")),
                 Err(e) if e.is_panic() => warn(&format!("{name} crashed; restarting")),
                 Err(_) => return, // cancelled: runtime shutting down
@@ -72,7 +89,8 @@ where
             tokio::time::sleep(backoff).await;
             backoff = (backoff * 2).min(Duration::from_secs(10));
         }
-    });
+    })
+    .abort_handle()
 }
 
 /// Pause after an I/O error in an accept/recv loop, so a persistent error

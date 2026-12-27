@@ -8,8 +8,8 @@ use commx_core::pending::Kind;
 use commx_core::room::{KillMode, RoomConfig};
 use commx_core::wire::WireMsg;
 use commx_core::RoomId;
-use cxn::transport::Transport;
-use cxn::{lock, pump, App, Event, Node, PeerKind, Shared};
+use cxn::engine::transport::Transport;
+use cxn::engine::{lock, pump, App, Event, Node, PeerKind, Shared};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -82,7 +82,7 @@ async fn node() -> Shared<Notebook> {
     let addr = tcp.local_addr().unwrap().to_string();
     let node = Node::new(Arc::new(Transport::tcp(addr)));
     let shared = Arc::new(Mutex::new(Notebook { node, seen: Vec::new() }));
-    cxn::start(&shared, Some(tcp), None);
+    cxn::engine::start(&shared, Some(tcp), None);
     shared
 }
 
@@ -97,7 +97,7 @@ async fn enter(at: &Shared<Notebook>, id: &RoomId, name: &str) -> Shared<Noteboo
     let code = lock(at).node.make_invite(id, None, None).unwrap();
     let new = node().await;
     let me = Arc::new(Identity::generate(name));
-    cxn::join(&new, me, Invite::decode(&code).unwrap(), None, || ()).await.unwrap();
+    cxn::engine::join(&new, me, Invite::decode(&code).unwrap(), None, || ()).await.unwrap();
     new
 }
 

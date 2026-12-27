@@ -34,11 +34,11 @@ use crate::node::Node;
 use end::{End, In};
 use lane::{cost, Key, Payer};
 use mux::{Mux, Phase};
-use ports::Ports;
 
 pub(crate) use lane::Lane;
 pub use mux::Stream;
-pub use ports::{Allow, Listener};
+pub(crate) use ports::Ports;
+pub use ports::{Allow, Listener, Offer};
 
 /// Largest record. With what's around it, it fills a 16 KiB frame.
 pub(crate) const MAX_RECORD: usize = 16 * 1024 - 96;
@@ -205,7 +205,7 @@ pub(crate) struct Tunnels {
     /// Tunnels that end here, by who is at the other end.
     pub ends: HashMap<([u8; 32], [u8; 16]), EndHandle>,
     carried: HashMap<Pair, Carried>,
-    ports: Arc<Ports>,
+    pub ports: Arc<Ports>,
     /// The member list's hash, and since which block it has been that.
     lists: VecDeque<(u64, [u8; 32])>,
     /// When each member joined, for those who came after us.
@@ -665,10 +665,14 @@ impl Node {
         caps
     }
 
-    /// Take in streams on a port of a network. `None` if that port is taken,
-    /// or there's no such network.
-    pub fn listen(&mut self, id: &RoomId, port: u16, allow: Allow) -> Option<Listener> {
-        self.network(id)?.tunnels.ports.listen(port, allow)
+    /// Take in streams on a port of a network. `name` is what the others see
+    /// it called. `None` if that port is taken, or there's no such network.
+    pub fn listen(&mut self, id: &RoomId, port: u16, name: &str, allow: Allow) -> Option<Listener> {
+        self.network(id)?.tunnels.ports.listen(port, name, allow)
+    }
+
+    pub(crate) fn ports(&self, id: &RoomId) -> Option<Arc<Ports>> {
+        Some(self.network(id)?.tunnels.ports.clone())
     }
 }
 

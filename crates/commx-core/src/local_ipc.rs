@@ -53,7 +53,7 @@ mod imp {
                     return Err(io::Error::other(format!("{endpoint} exists and is not a socket")));
                 }
                 if std::os::unix::net::UnixStream::connect(path).is_ok() {
-                    return Err(io::Error::new(io::ErrorKind::AddrInUse, "commxd already running"));
+                    return Err(io::Error::new(io::ErrorKind::AddrInUse, "already running"));
                 }
                 std::fs::remove_file(path)?;
             }
@@ -173,6 +173,23 @@ mod imp {
         res
     }
 
+    /// Does this process run as the same user as we do?
+    pub fn same_user_as(pid: u32) -> bool {
+        let same = || -> io::Result<bool> {
+            unsafe {
+                let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                if proc.is_null() {
+                    return Err(io::Error::last_os_error());
+                }
+                let theirs = process_user(proc);
+                CloseHandle(proc);
+                let mine = process_user(GetCurrentProcess())?;
+                Ok(EqualSid(sid_of(&theirs?), sid_of(&mine)) != 0)
+            }
+        };
+        same().unwrap_or(false)
+    }
+
     pub async fn connect(endpoint: &str) -> io::Result<(Reader, Writer)> {
         let pipe = ClientOptions::new().open(endpoint)?;
         // Refuse a pipe served by anyone but us (name squatting).
@@ -182,14 +199,7 @@ mod imp {
             if GetNamedPipeServerProcessId(pipe.as_raw_handle() as HANDLE, &mut pid) == 0 {
                 return Err(io::Error::last_os_error());
             }
-            let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if proc.is_null() {
-                return Err(io::Error::last_os_error());
-            }
-            let theirs = process_user(proc);
-            CloseHandle(proc);
-            let mine = process_user(GetCurrentProcess())?;
-            if EqualSid(sid_of(&theirs?), sid_of(&mine)) == 0 {
+            if !same_user_as(pid) {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "pipe is owned by another user",
@@ -209,10 +219,7 @@ mod imp {
         pub fn bind(endpoint: &str) -> io::Result<Self> {
             let next = create(endpoint, true).map_err(|e| {
                 if e.kind() == io::ErrorKind::PermissionDenied {
-                    io::Error::new(
-                        io::ErrorKind::AddrInUse,
-                        "commxd already running (or pipe name taken)",
-                    )
+                    io::Error::new(io::ErrorKind::AddrInUse, "already running (or pipe name taken)")
                 } else {
                     e
                 }
@@ -231,4 +238,6 @@ mod imp {
     }
 }
 
+#[cfg(windows)]
+pub use imp::same_user_as;
 pub use imp::{connect, Listener};

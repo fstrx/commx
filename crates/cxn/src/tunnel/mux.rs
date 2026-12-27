@@ -586,6 +586,18 @@ impl Stream {
         self.mux.drop_stream(self.id, code);
     }
 
+    /// Stop here and now, so the other end can't take it for an ordinary end.
+    pub fn cut(self) {
+        let mut st = self.mux.st();
+        if let Some(s) = st.streams.get_mut(&self.id).filter(|s| !s.finished()) {
+            s.end(Gone::Cancelled);
+            st.answers.push_back(Frame::Reset { stream: self.id, code: CANCELLED });
+            st.queue(self.id);
+        }
+        drop(st);
+        self.mux.wake.notify_one();
+    }
+
     /// `f` also hears whether this stream may have more credit than at first.
     fn with<T>(
         &self,
