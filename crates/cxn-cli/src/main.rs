@@ -372,6 +372,25 @@ async fn command(cmd: Cmd, dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// On Windows a new process gets every handle that may be handed down, whatever
+/// its own output is. Ours may be a pipe, and whoever reads from it would wait
+/// for the node to end, not only for us.
+#[cfg(windows)]
+fn keep_our_output() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
+    let ours = [
+        std::io::stdin().as_raw_handle(),
+        std::io::stdout().as_raw_handle(),
+        std::io::stderr().as_raw_handle(),
+    ];
+    for h in ours {
+        // SAFETY: changes a flag of a handle we own. If there's none, it fails
+        // and nothing happens.
+        unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0) };
+    }
+}
+
 /// Run ourselves in the background, and wait until it answers.
 async fn launch(dir: &Path, args: &[String]) -> Result<()> {
     let mut c = std::process::Command::new(std::env::current_exe()?);
@@ -395,6 +414,7 @@ async fn launch(dir: &Path, args: &[String]) -> Result<()> {
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         c.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+        keep_our_output();
     }
     let mut child = c.spawn().context("start the node")?;
     let started = Instant::now();
