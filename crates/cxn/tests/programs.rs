@@ -96,6 +96,40 @@ async fn streams_by_name() {
 }
 
 #[tokio::test]
+async fn direct_links_need_both() {
+    let (host, nets) = lounge(&["alice", "mika"]).await;
+    let (alice, mika) = (&nets[0], &nets[1]);
+    let _shared = mika.expose(7000, "echo", Target::Port(echo().await), Allow::Everyone).unwrap();
+    let who = alice.find("mika").unwrap();
+    let is_direct = |n: &Net| {
+        let link = |m: cxn::Member| (m.name, m.direct);
+        n.members().into_iter().map(link).collect::<Vec<_>>()
+    };
+    let known = |a, m| [("bob".to_string(), true), ("alice".into(), a), ("mika".into(), m)];
+
+    assert!(!alice.direct_allowed());
+    alice.allow_direct(true);
+    soon(alice.connect_key(&who, 7000)).await.unwrap();
+    assert_eq!(is_direct(alice), known(false, false));
+
+    mika.allow_direct(true);
+    alice.allow_direct(true);
+    while !is_direct(alice)[2].1 {
+        soon(alice.connect_key(&who, 7000)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(is_direct(alice), known(false, true));
+    assert_eq!(is_direct(mika), known(true, false));
+    assert!(is_direct(&host)[1].1 && !is_direct(&host)[0].1, "the host's links all are");
+
+    // It ends like any other when the network does.
+    let mut s = soon(alice.connect_key(&who, 7000)).await.unwrap();
+    host.leave();
+    let mut all = Vec::new();
+    assert!(soon(s.read_to_end(&mut all)).await.is_err());
+}
+
+#[tokio::test]
 async fn an_exposed_program_through_a_local_port() {
     let (host, nets) = lounge(&["alice", "mika"]).await;
     let (alice, mika) = (&nets[0], &nets[1]);

@@ -111,6 +111,35 @@ fn until(what: &str, f: impl Fn() -> bool) {
 }
 
 #[test]
+fn two_members_without_the_host_in_between() {
+    let bob = Person::new("dl", "bob", DIRECT);
+    let alice = Person::new("dl", "alice", DIRECT);
+    let mika = Person::new("dl", "mika", DIRECT);
+    let site = website().to_string();
+    let net = bob.ok(&["new", "lounge"]);
+    alice.ok(&["join", &net, "--direct"]);
+    mika.ok(&["join", &bob.ok(&["invite", "lounge"])]);
+    until("alice should see mika", || alice.ok(&["ls"]).contains("mika.lounge"));
+    mika.ok(&["expose", &site, "--port", "80"]);
+
+    let (map, at) = alice.map("mika.lounge:80");
+    get(at).unwrap();
+    assert!(!alice.ok(&["ls"]).contains("direct link"), "mika never agreed");
+    mika.ok(&["direct"]);
+    // Ask again now, not in half a minute.
+    alice.ok(&["direct", "lounge"]);
+    until("there should be a direct link", || {
+        get(at).unwrap();
+        alice.ok(&["ls"]).lines().any(|l| l.contains("mika") && l.contains("direct link"))
+    });
+    assert!(!bob.ok(&["ls"]).contains("direct link"));
+    alice.ok(&["direct", "--off"]);
+    assert!(!alice.ok(&["ls"]).contains("direct link"));
+    assert!(get(at).unwrap().contains("GET /hello"), "through the host again");
+    drop(map);
+}
+
+#[test]
 fn bob_shows_alice_his_website() {
     let bob = Person::new("ex", "bob", DIRECT);
     let alice = Person::new("ex", "alice", DIRECT);
@@ -277,4 +306,39 @@ fn the_same_over_tor() {
     let started = Instant::now();
     assert!(get(at).unwrap().contains("GET /hello"));
     eprintln!("second page after {:?}", started.elapsed());
+}
+
+/// The same, and nobody asks for a direct link: over Tor there's one anyway,
+/// since it shows nobody's address.
+#[test]
+#[ignore]
+fn a_direct_link_over_tor() {
+    let people = ["bob", "alice", "mika"];
+    let [bob, alice, mika] = std::thread::scope(|s| {
+        let start = |name| s.spawn(move || Person::new("tord", name, &["--tor"]));
+        people.map(start).map(|t| t.join().unwrap())
+    });
+    let site = website().to_string();
+    let first = bob.ok(&["new", "lounge"]);
+    let second = bob.ok(&["invite", "lounge"]);
+    std::thread::scope(|s| {
+        s.spawn(|| alice.ok(&["join", &first]));
+        s.spawn(|| mika.ok(&["join", &second]));
+    });
+    until("alice should see mika", || alice.ok(&["ls"]).contains("mika.lounge"));
+    mika.ok(&["expose", &site, "--port", "80"]);
+    let (_map, at) = alice.map("mika.lounge:80");
+    let started = Instant::now();
+    get(at).unwrap();
+    eprintln!("first page, through bob, after {:?}", started.elapsed());
+    while !alice.ok(&["ls"]).contains("direct link") {
+        assert!(started.elapsed() < Duration::from_secs(240), "no direct link");
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    eprintln!("direct link after {:?}", started.elapsed());
+    for _ in 0..3 {
+        let started = Instant::now();
+        assert!(get(at).unwrap().contains("GET /hello"));
+        eprintln!("a page over it takes {:?}", started.elapsed());
+    }
 }

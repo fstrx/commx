@@ -177,11 +177,12 @@ impl Builder {
             }
             None => {
                 let tcp = bind(self.listen.as_deref().unwrap_or("[::]:0")).await?;
-                let addr = match self.advertise {
-                    Some(a) => a,
-                    None => reachable_at(&tcp)?,
+                let (addr, also) = match self.advertise {
+                    Some(a) => (a, None),
+                    None => (reachable_at(&tcp)?, reachable_by_v6(&tcp)),
                 };
-                (Arc::new(Transport::tcp(addr)), Some(tcp), None)
+                let t = Transport::tcp(addr).also_at(also.into_iter().collect());
+                (Arc::new(t), Some(tcp), None)
             }
         };
         let mut node = node::Node::new(transport.clone());
@@ -223,6 +224,21 @@ pub fn reachable_at(tcp: &TcpListener) -> Result<String> {
     let at = tcp.local_addr()?;
     let ip = if at.ip().is_unspecified() { guess_ip() } else { at.ip() };
     Ok(SocketAddr::new(ip, at.port()).to_string())
+}
+
+/// Our IPv6 address, if we have a public one and listen there. No sign of a
+/// router in between that would have to know about us, so it's a good one for
+/// direct links.
+fn reachable_by_v6(tcp: &TcpListener) -> Option<SocketAddr> {
+    let at = tcp.local_addr().ok()?;
+    if !at.ip().is_unspecified() || !at.is_ipv6() {
+        return None;
+    }
+    let s = std::net::UdpSocket::bind("[::]:0").ok()?;
+    s.connect("[2001:db8::1]:9").ok()?;
+    let ip = s.local_addr().ok()?.ip();
+    let public = matches!(ip, IpAddr::V6(v6) if v6.segments()[0] & 0xe000 == 0x2000);
+    public.then_some(SocketAddr::new(ip, at.port()))
 }
 
 /// What a new network is like.
@@ -465,6 +481,9 @@ pub struct Member {
     pub confirmed_by: Vec<String>,
     /// You compared safety numbers; see [`Net::set_verified`].
     pub verified: bool,
+    /// What we send each other doesn't go through the host right now; see
+    /// [`Net::allow_direct`].
+    pub direct: bool,
 }
 
 /// A port another member lets us use.
@@ -589,10 +608,27 @@ impl Net {
                 is_me: m.id.sign_pk == me,
                 confirmed_by: n.confirmed_by(&m.id.sign_pk),
                 verified: verified.is_some_and(|v| v.contains(&m.id.sign_pk)),
+                direct: n.is_direct(&m.id.sign_pk),
             };
             n.members().iter().map(one).collect::<Vec<_>>()
         });
         list.unwrap_or_default()
+    }
+
+    /// Connect directly to members who allow it too, so that not everything has
+    /// to go through the host. It's faster, and the host no longer sees how
+    /// much you say to each other, or when.
+    ///
+    /// Without Tor this is off at first, because those members then learn your
+    /// IP address, and you learn theirs. Over Tor nobody learns anybody's, and
+    /// it's on. Turning it off cuts the direct links there are, and what's
+    /// open on them.
+    pub fn allow_direct(&self, yes: bool) {
+        lock(&self.node.0.shared).node.allow_direct(&self.id, yes);
+    }
+
+    pub fn direct_allowed(&self) -> bool {
+        self.view(|n| n.direct_allowed()).unwrap_or(false)
     }
 
     /// Compare this with what the member sees, in person or on a call. If it's

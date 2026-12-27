@@ -6,13 +6,14 @@ use std::net::SocketAddr;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Ask {
-    New { name: String, alias: String, approve: bool, any_member_ends_it: bool },
-    Join { invite: String, alias: String, call: Option<String> },
+    New { name: String, alias: String, approve: bool, any_member_ends_it: bool, direct: bool },
+    Join { invite: String, alias: String, call: Option<String>, direct: bool },
     Invite { net: Option<String>, uses: Option<u32>, secs: Option<u64> },
     Let { name: String, net: Option<String>, yes: bool },
     Remove { who: String, ban: bool },
     Leave { net: String },
     Rename { net: String, to: String },
+    Direct { net: Option<String>, yes: bool },
     List { who: Option<String>, long: bool },
     Verify { who: String, matches: Option<bool> },
     Expose(Expose),

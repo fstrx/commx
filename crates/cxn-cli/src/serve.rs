@@ -324,17 +324,20 @@ impl Served {
 
     async fn answer(self: &Arc<Self>, ask: Ask, out: &mut Out) -> Result<()> {
         match ask {
-            Ask::New { name, alias, approve, any_member_ends_it } => {
+            Ask::New { name, alias, approve, any_member_ends_it, direct } => {
                 let mut o = Options::new(name);
                 o.approve = approve;
                 o.any_member_ends_it = any_member_ends_it;
                 self.ready(out).await?;
                 let net = self.node.create(Identity::generate(alias), o).await?;
+                if direct {
+                    net.allow_direct(true);
+                }
                 self.follow(net.clone());
                 out.note(format!("{} is up, at {}", net.label(), self.node.status())).await?;
                 self.invite(&net, None, None, out).await
             }
-            Ask::Join { invite, alias, call } => {
+            Ask::Join { invite, alias, call, direct } => {
                 self.ready(out).await?;
                 let (tx, mut waiting) = tokio::sync::mpsc::unbounded_channel();
                 let me = Identity::generate(alias);
@@ -350,6 +353,9 @@ impl Served {
                         }
                     }
                 };
+                if direct {
+                    net.allow_direct(true);
+                }
                 self.follow(net.clone());
                 if let Some(call) = call {
                     if let Err(e) = net.rename(&call) {
@@ -371,6 +377,10 @@ impl Served {
                 Ok(())
             }
             Ask::Rename { net, to } => self.net(Some(&net))?.rename(&to),
+            Ask::Direct { net, yes } => {
+                self.net(net.as_deref())?.allow_direct(yes);
+                Ok(())
+            }
             Ask::List { who: Some(who), .. } => {
                 let (net, who) = self.node.resolve(&who)?;
                 let them = member(&net, &who)?;
@@ -526,6 +536,9 @@ impl Served {
                     _ if net.is_host() => "connected to you".into(),
                     _ => "unconfirmed: only the host says so".into(),
                 });
+            }
+            if m.direct && !m.is_host && !net.is_host() {
+                about.push("direct link".into());
             }
             let host = if m.host == m.address { clean(&m.name) } else { m.host.clone() };
             out.say(format!("  {host}  ({})", about.join(", "))).await?;
