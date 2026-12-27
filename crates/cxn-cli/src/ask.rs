@@ -1,0 +1,44 @@
+//! What the commands say to the node running in the background: one request
+//! per connection, a line of JSON each way.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum Ask {
+    New { name: String, alias: String, approve: bool, any_member_ends_it: bool },
+    Join { invite: String, alias: String, call: Option<String> },
+    Invite { net: Option<String>, uses: Option<u32>, secs: Option<u64> },
+    Let { name: String, net: Option<String>, yes: bool },
+    Remove { who: String, ban: bool },
+    Leave { net: String },
+    Rename { net: String, to: String },
+    List { who: Option<String>, long: bool },
+    Verify { who: String, matches: Option<bool> },
+    Expose(Expose),
+    Unexpose { port: u16, net: Option<String> },
+    Map { target: String, local: Option<u16> },
+    Who { port: u16 },
+    Env,
+    Watch,
+    Stop,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Expose {
+    pub port: u16,
+    pub name: Option<String>,
+    pub remote: Option<u16>,
+    pub to: Vec<String>,
+    pub net: Option<String>,
+    pub elsewhere: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum Answer {
+    /// The result, for stdout.
+    Say(String),
+    /// By the way, for stderr.
+    Note(String),
+    Fail(String),
+    Done,
+}

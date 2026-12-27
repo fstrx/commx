@@ -446,6 +446,9 @@ pub struct Member {
     pub key: [u8; 32],
     /// The address made from their keys, which can't be faked.
     pub address: String,
+    /// What to type to reach them: `bob.lounge`, or the address if their name
+    /// can't be part of one or somebody else's is the same but for case.
+    pub host: String,
     pub is_host: bool,
     pub is_me: bool,
     /// Others who were told the same key for this name.
@@ -469,6 +472,13 @@ pub struct Net {
     node: Node,
     id: RoomId,
     ended: watch::Receiver<Option<String>>,
+}
+
+/// The same network, whatever it's called by now.
+impl PartialEq for Net {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
 }
 
 impl Net {
@@ -550,7 +560,18 @@ impl Net {
         let list = app.node.network(&self.id).map(|n| {
             let me = n.my_pk();
             let verified = app.nets.get(&self.id).map(|e| &e.verified);
+            let label = app.nets.get(&self.id).map(|e| e.label.as_str()).unwrap_or_default();
+            let host = |m: &commx_core::room::MemberInfo| {
+                let same = |o: &&commx_core::room::MemberInfo| o.name.eq_ignore_ascii_case(&m.name);
+                match names::label(&m.name) {
+                    Some(l) if n.members().iter().filter(same).count() == 1 => {
+                        format!("{l}.{label}")
+                    }
+                    _ => names::key_address(&m.id),
+                }
+            };
             let one = |m: &commx_core::room::MemberInfo| Member {
+                host: host(m),
                 name: m.name.clone(),
                 key: m.id.sign_pk,
                 address: names::key_address(&m.id),
@@ -559,7 +580,7 @@ impl Net {
                 confirmed_by: n.confirmed_by(&m.id.sign_pk),
                 verified: verified.is_some_and(|v| v.contains(&m.id.sign_pk)),
             };
-            n.members().iter().map(one).collect()
+            n.members().iter().map(one).collect::<Vec<_>>()
         });
         list.unwrap_or_default()
     }

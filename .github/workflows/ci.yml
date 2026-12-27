@@ -36,6 +36,11 @@ jobs:
       - if: ${{ !cancelled() }}
         run: bash .github/run.sh cargo test --locked --workspace --no-fail-fast
         shell: bash
+      # Ports for programs on this machine are for one user of it. That takes
+      # a second user to test.
+      - name: Another user gets nothing
+        if: runner.os != 'Windows' && !cancelled()
+        run: cargo test --locked -p cxn-cli --test example -- --ignored another_user
       - name: Windows installer (with Tor, upgrade, uninstall)
         if: runner.os == 'Windows'
         shell: powershell

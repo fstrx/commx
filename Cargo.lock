@@ -925,6 +925,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "cxn-cli"
+version = "0.8.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "clap",
+ "commx-core",
+ "cxn",
+ "directories",
+ "libc",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "darling"
 version = "0.24.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
