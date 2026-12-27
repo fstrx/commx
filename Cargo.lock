@@ -643,6 +643,7 @@ dependencies = [
  "clap",
  "commx-core",
  "commx-radio",
+ "cxn",
  "data-encoding",
  "hex",
  "libc",
@@ -902,6 +903,27 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "cxn"
+version = "0.8.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "commx-core",
+ "data-encoding",
+ "hex",
+ "libc",
+ "postcard",
+ "rand 0.8.8",
+ "serde",
+ "snow",
+ "thiserror 2.0.21",
+ "tokio",
+ "unicode-security",
+ "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]

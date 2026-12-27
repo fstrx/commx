@@ -1,0 +1,25 @@
+[package]
+name = "cxn"
+description = "Small private networks between people who trust each other: peer to peer, end-to-end encrypted, gone when they end."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+commx-core = { workspace = true, features = ["native"] }
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+postcard.workspace = true
+rand.workspace = true
+snow.workspace = true
+tokio.workspace = true
+hex.workspace = true
+blake3.workspace = true
+data-encoding.workspace = true
+zeroize.workspace = true
+unicode-security = "0.1.4"
+x25519-dalek = { workspace = true, features = ["static_secrets"] }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

@@ -12,7 +12,7 @@ use crate::files::FileState;
 use crate::state::{
     mono_ms, Daemon, Events, Followup, Peer, PeerKind, Role, Room, KEY_MAX_AGE, KEY_MAX_MSGS,
 };
-use crate::supervise::contain;
+use cxn::supervise::contain;
 
 const FILE_STALL: Duration = Duration::from_secs(90);
 
@@ -286,7 +286,7 @@ impl Daemon {
             panic!("injected fault: tick task");
         }
 
-        let slept = self.power.tick();
+        let slept = self.sleep.tick();
         if !slept.is_zero() {
             let ids: Vec<RoomId> = self
                 .rooms

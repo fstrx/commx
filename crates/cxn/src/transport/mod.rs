@@ -2,7 +2,7 @@
 //!
 //! Every connection runs a Noise XX handshake with a key made for that
 //! connection alone, then carries length-prefixed Noise transport messages. Underneath is either a
-//! direct TCP stream or a Tor circuit; nothing above [`Net`] knows which.
+//! direct TCP stream or a Tor circuit; nothing above [`Transport`] knows which.
 
 pub mod tor;
 
@@ -40,9 +40,9 @@ enum Mode {
     Tor { tor: std::sync::RwLock<Option<Arc<tor::Tor>>>, status: std::sync::Mutex<String> },
 }
 
-/// The daemon's network: dialing peers, accepting them, and giving each room
+/// How this node reaches others: dialing peers, accepting them, and giving each room
 /// an address to put in invites.
-pub struct Net {
+pub struct Transport {
     mode: Mode,
 }
 
@@ -63,7 +63,7 @@ pub struct Onion {
     pub listener: TcpListener,
 }
 
-impl Net {
+impl Transport {
     pub fn tcp(advertise: String) -> Self {
         Self { mode: Mode::Tcp { advertise } }
     }
@@ -134,7 +134,7 @@ impl Net {
                     anyhow!("not ready yet: {}", status.lock().unwrap_or_else(|e| e.into_inner()))
                 })
             }
-            Mode::Tcp { .. } => bail!("tor is off (start commxd with --tor)"),
+            Mode::Tcp { .. } => bail!("tor is off"),
         }
     }
 
@@ -193,7 +193,7 @@ impl Net {
         match &self.mode {
             Mode::Tcp { .. } => {
                 if onion {
-                    bail!("that invite is an onion address; start commxd with --tor");
+                    bail!(crate::Problem::NeedsTor);
                 }
                 let stream = tokio::time::timeout(TCP_TIMEOUT, TcpStream::connect(addr))
                     .await
@@ -365,10 +365,10 @@ pub async fn handshake(stream: Box<dyn Stream>, initiator: bool) -> Result<Conn>
     let kem_ss = kem_ss.ok_or_else(unexpected)?;
     let keys = pq::channel_keys(&handshake_hash, &resp[..], &init[..], &kem_ss);
     let secret = Locked::from_bytes(&keys.secret);
-    let mut transport = hs.into_stateless_transport_mode()?;
+    let mut cipher = hs.into_stateless_transport_mode()?;
     // Replace Noise's X25519-only keys with the hybrid ones.
-    transport.rekey_manually(Some(&keys.i2r[..]), Some(&keys.r2i[..]));
-    let noise: Noise = Arc::new(std::sync::Mutex::new(transport));
+    cipher.rekey_manually(Some(&keys.i2r[..]), Some(&keys.r2i[..]));
+    let noise: Noise = Arc::new(std::sync::Mutex::new(cipher));
     Ok(Conn {
         reader: SecureReader { io: r, noise: noise.clone(), nonce: 0 },
         writer: SecureWriter { io: w, noise, nonce: 0 },

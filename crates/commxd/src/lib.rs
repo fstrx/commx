@@ -6,7 +6,6 @@
 
 mod admit;
 mod call;
-mod door;
 mod files;
 mod ipc_server;
 mod killswitch;
@@ -15,8 +14,6 @@ mod net;
 mod power;
 mod radio;
 mod state;
-mod supervise;
-mod transport;
 mod udp;
 mod web;
 
@@ -24,7 +21,6 @@ pub use files::hand_over;
 
 pub use commx_core::local_ipc::{Reader, Writer};
 pub use radio::RadioOpts;
-pub use supervise::install_panic_hook;
 
 use anyhow::{Context, Result};
 use commx_core::local_ipc;
@@ -36,8 +32,9 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
+use cxn::supervise;
+use cxn::transport::{tor::TorOpts, Transport};
 use state::{lock, Daemon, Shared};
-use transport::{tor::TorOpts, Net};
 
 /// Every address, IPv4 and IPv6. (On Windows an IPv6 socket is only that.)
 pub const DEFAULT_LISTEN: &str = if cfg!(windows) { "0.0.0.0:4700" } else { "[::]:4700" };
@@ -78,6 +75,16 @@ pub enum Control {
     InProcess(mpsc::UnboundedReceiver<(Reader, Writer)>),
 }
 
+fn log(msg: &str) {
+    eprintln!("commxd: {msg}");
+}
+
+/// Report a panic by where it happened and nothing else. See `cxn::supervise`.
+pub fn install_panic_hook() {
+    cxn::set_log(log);
+    supervise::install_panic_hook();
+}
+
 /// Create a directory only we can read. On Windows and Android the
 /// user/app-private location's inherited permissions already restrict it.
 pub fn private_dir(p: &Path) -> Result<()> {
@@ -112,6 +119,7 @@ fn guess_ip() -> IpAddr {
 /// Run the node until `shutdown` resolves, then nuke every room (going down
 /// is a node drop) and return.
 pub async fn run(cfg: Config, control: Control, shutdown: impl Future<Output = ()>) -> Result<()> {
+    cxn::set_log(log);
     let data_dir = cfg.data_dir.clone();
     private_dir(&data_dir)?;
     // First of all: a second daemon here would delete the first one's files.
@@ -151,7 +159,7 @@ pub async fn run(cfg: Config, control: Control, shutdown: impl Future<Output = (
     let bound: Option<SocketAddr> = tcp.as_ref().map(|t| t.local_addr()).transpose()?;
     let transport = match bound {
         None => {
-            let net = Arc::new(Net::tor());
+            let net = Arc::new(Transport::tor());
             let tor_dir = data_dir.join("tor");
             private_dir(&tor_dir)?;
             let opts = TorOpts {
@@ -167,7 +175,7 @@ pub async fn run(cfg: Config, control: Control, shutdown: impl Future<Output = (
                 let ip = if bound.ip().is_unspecified() { guess_ip() } else { bound.ip() };
                 SocketAddr::new(ip, bound.port()).to_string()
             });
-            Arc::new(Net::tcp(advertise))
+            Arc::new(Transport::tcp(advertise))
         }
     };
 

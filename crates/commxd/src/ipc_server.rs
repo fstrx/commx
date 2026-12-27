@@ -19,8 +19,8 @@ use zeroize::Zeroizing;
 use crate::files::{take_handed, FileState};
 use crate::net;
 use crate::state::{lock, Events, Room, Shared};
-use crate::supervise::io_backoff;
-use crate::transport::{Endpoint, Net};
+use cxn::supervise::io_backoff;
+use cxn::transport::{Endpoint, Transport};
 
 const MAX_LINE: usize = 64 * 1024;
 /// Requests one client may have waiting (a second of voice is 50).
@@ -35,7 +35,7 @@ pub enum ControlSource {
 }
 
 /// Accept loop for control clients.
-pub async fn serve(shared: Shared, transport: Arc<Net>, source: ControlSource) {
+pub async fn serve(shared: Shared, transport: Arc<Transport>, source: ControlSource) {
     match source {
         ControlSource::Listener(listener) => {
             let mut listener = listener.lock().await;
@@ -94,7 +94,7 @@ fn request_room(req: &IpcRequest) -> Option<RoomId> {
     parse_room_id(id)
 }
 
-async fn client(shared: Shared, transport: Arc<Net>, r: Reader, mut w: Writer) {
+async fn client(shared: Shared, transport: Arc<Transport>, r: Reader, mut w: Writer) {
     let (tx, mut rx) = mpsc::unbounded_channel::<IpcEvent>();
     let mut sub = lock(&shared).events.subscribe();
 
@@ -148,10 +148,20 @@ async fn client(shared: Shared, transport: Arc<Net>, r: Reader, mut w: Writer) {
     writer.abort();
 }
 
+/// What went wrong, and what to do about it where we know.
+fn explain(e: &anyhow::Error) -> String {
+    match e.downcast_ref::<cxn::Problem>() {
+        Some(cxn::Problem::NeedsTor) => {
+            "that invite is an onion address; start commxd with --tor".into()
+        }
+        None => format!("{e:#}"),
+    }
+}
+
 /// Handle one request and report what went wrong.
 async fn run(
     shared: &Shared,
-    transport: &Arc<Net>,
+    transport: &Arc<Transport>,
     req: IpcRequest,
     tx: &mpsc::UnboundedSender<IpcEvent>,
 ) {
@@ -169,7 +179,7 @@ async fn run(
         }
     };
     if let Err(e) = reply {
-        let _ = tx.send(IpcEvent::Error { msg: format!("{e:#}") });
+        let _ = tx.send(IpcEvent::Error { msg: explain(&e) });
     }
 }
 
@@ -241,7 +251,7 @@ fn in_room<T>(
 }
 
 /// `/doctor`: what might be wrong here. Asks nobody outside this machine.
-async fn doctor(shared: &Shared, transport: &Net) -> Vec<(bool, String)> {
+async fn doctor(shared: &Shared, transport: &Transport) -> Vec<(bool, String)> {
     let mut out = Vec::new();
     let mut say = |ok: bool, s: String| out.push((ok, s));
     let label = transport.label();
@@ -296,7 +306,7 @@ async fn doctor(shared: &Shared, transport: &Net) -> Vec<(bool, String)> {
 
 async fn handle(
     shared: &Shared,
-    transport: &Arc<Net>,
+    transport: &Arc<Transport>,
     req: IpcRequest,
     tx: &mpsc::UnboundedSender<IpcEvent>,
 ) -> Result<()> {

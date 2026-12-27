@@ -1,7 +1,7 @@
 //! Fault containment.
 //!
 //! **Invariant: no single peer, room, transfer, or UI operation may be
-//! capable of terminating the daemon.** The only ways commxd exits are a
+//! capable of terminating the daemon.** The only ways a node exits are a
 //! shutdown signal or a failure during startup.
 //!
 //! Fault domains and what a fault costs:
@@ -25,6 +25,8 @@ use std::future::Future;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::time::{Duration, Instant};
 
+use crate::log::warn;
+
 /// Panic payloads can contain arbitrary strings; never print them. Location
 /// only, so a contained panic is debuggable without leaking content.
 pub fn install_panic_hook() {
@@ -33,7 +35,7 @@ pub fn install_panic_hook() {
             .location()
             .map(|l| format!("{}:{}", l.file(), l.line()))
             .unwrap_or_else(|| "?".into());
-        eprintln!("commxd: contained panic at {at}");
+        warn(&format!("contained panic at {at}"));
     }));
 }
 
@@ -55,8 +57,8 @@ where
         loop {
             let started = Instant::now();
             match tokio::spawn(make()).await {
-                Ok(()) => eprintln!("commxd: {name} stopped; restarting"),
-                Err(e) if e.is_panic() => eprintln!("commxd: {name} crashed; restarting"),
+                Ok(()) => warn(&format!("{name} stopped; restarting")),
+                Err(e) if e.is_panic() => warn(&format!("{name} crashed; restarting")),
                 Err(_) => return, // cancelled: runtime shutting down
             }
             if started.elapsed() > Duration::from_secs(30) {

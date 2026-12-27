@@ -26,8 +26,9 @@ use crate::admit::{PendingInvite, PwInvite, Waiting};
 use crate::call::Call;
 use crate::files::{BlobReader, Chunk, FileEntry, FileState, StoreJob};
 use crate::power::Power;
-use crate::transport::Net;
 use crate::udp::{Outbox, UdpPath};
+use cxn::sleep::SleepWatch;
+use cxn::transport::Transport;
 
 pub type Shared = Arc<Mutex<Daemon>>;
 
@@ -894,7 +895,7 @@ pub struct Daemon {
     /// Bumped by every "nuke everything": a join still in flight is part of
     /// everything.
     pub nukes: u64,
-    pub net: Arc<Net>,
+    pub net: Arc<Transport>,
     pub aliases: Vec<AliasEntry>,
     pub active: Option<usize>,
     pub rooms: HashMap<RoomId, Room>,
@@ -908,7 +909,7 @@ pub struct Daemon {
     /// What inbound connections need: the browser client's files, and the
     /// limit on strangers.
     pub web_files: Arc<Option<crate::web::WebServe>>,
-    pub door: crate::door::Door,
+    pub door: cxn::door::Door,
     /// Radio link (`--radio`), for rooms moved off IP.
     pub radio: Option<crate::radio::RadioHw>,
     /// Rooms whose host connection broke, for the reconnect task.
@@ -918,12 +919,13 @@ pub struct Daemon {
     pub fault: Option<String>,
     pub events: Events,
     pub power: Power,
+    pub sleep: SleepWatch,
 }
 
 impl Daemon {
     pub fn new(
         data_dir: PathBuf,
-        net: Arc<Net>,
+        net: Arc<Transport>,
         keep_awake: bool,
         lost_tx: mpsc::UnboundedSender<RoomId>,
     ) -> Self {
@@ -945,6 +947,7 @@ impl Daemon {
             fault: None,
             events: Events::new(),
             power: Power::new(keep_awake),
+            sleep: SleepWatch::default(),
         }
     }
 
@@ -1020,7 +1023,7 @@ impl Daemon {
         self.power.set_active(active);
     }
 
-    /// `addr` comes from [`Net::room_endpoint`]; the caller adds the onion.
+    /// `addr` comes from [`Transport::room_endpoint`]; the caller adds the onion.
     pub fn create_room(
         &mut self,
         name: &str,

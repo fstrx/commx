@@ -1,8 +1,8 @@
-//! Tor transport: a private tor process owned by commxd, one ephemeral onion
+//! Tor transport: a private tor process owned by this node, one ephemeral onion
 //! service per room, and outbound connections through SOCKS5 with per-connection
 //! circuit isolation.
 //!
-//! The tor process exits when commxd does (`__OwningControllerProcess`), and
+//! The tor process exits when the node does (`__OwningControllerProcess`), and
 //! onion keys are discarded at creation (`Flags=DiscardPK`), so a room's
 //! address can never come back after it's nuked.
 

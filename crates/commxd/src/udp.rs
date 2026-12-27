@@ -41,7 +41,7 @@ use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
 use crate::state::{lock, PeerKind, Role, Shared};
-use crate::supervise::{contain, io_backoff, supervise};
+use cxn::supervise::{contain, io_backoff, supervise};
 
 /// A path is used for voice only if we heard from the other end this recently.
 pub const FRESH: Duration = Duration::from_secs(3);

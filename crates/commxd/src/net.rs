@@ -22,16 +22,16 @@ use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroizing;
 
 use crate::admit::JoinAuth;
-use crate::door::{Door, Pass};
 use crate::files::{hash_file, FileState};
 use crate::state::{
     human_size, lock, Followup, Lanes, Outgoing, Peer, PeerKind, Role, Room, RoomBase, Shared,
     BULK_QUEUE, MEDIA_QUEUE, PEER_QUEUE,
 };
-use crate::supervise::contain;
-use crate::transport::{Conn, Net, SecureReader, SecureWriter, SendError};
 use crate::udp::UdpPath;
 use crate::web::WebServe;
+use cxn::door::{Door, Pass};
+use cxn::supervise::contain;
+use cxn::transport::{Conn, SecureReader, SecureWriter, SendError, Transport};
 
 const JOIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// A connection must say something this soon. Nobody has a reason to wait:
@@ -180,7 +180,7 @@ async fn reader_loop(
 /// Take in connections on one listener. `only`: see [`handle_inbound`].
 pub async fn accept_loop(
     shared: Shared,
-    transport: Arc<Net>,
+    transport: Arc<Transport>,
     listener: Arc<tokio::net::TcpListener>,
     only: Option<RoomId>,
 ) {
@@ -189,8 +189,8 @@ pub async fn accept_loop(
         (d.door.clone(), d.web_files.clone())
     };
     loop {
-        let Ok((stream, from)) = Net::accept(&listener).await else {
-            crate::supervise::io_backoff().await;
+        let Ok((stream, from)) = Transport::accept(&listener).await else {
+            cxn::supervise::io_backoff().await;
             continue;
         };
         tokio::spawn(handle_inbound(
@@ -219,7 +219,7 @@ struct Admitted {
 /// `only`: the one room this address belongs to (Tor), if any.
 pub async fn handle_inbound(
     shared: Shared,
-    transport: Arc<Net>,
+    transport: Arc<Transport>,
     stream: TcpStream,
     from: IpAddr,
     door: Door,
@@ -257,7 +257,7 @@ async fn recv(r: &mut SecureReader) -> Option<WireMsg> {
 /// Everything from the first byte to membership.
 async fn greet(
     shared: &Shared,
-    transport: &Arc<Net>,
+    transport: &Arc<Transport>,
     stream: TcpStream,
     pass: Pass,
     web: Arc<Option<WebServe>>,
@@ -413,7 +413,7 @@ async fn host_udp_addr(shared: &Shared, addr: &str) -> Option<std::net::SocketAd
 /// gets a line for the user if this takes someone else's decision.
 pub async fn join(
     shared: Shared,
-    transport: Arc<Net>,
+    transport: Arc<Transport>,
     code: &str,
     password: Option<&str>,
     notify: impl Fn(&str),
@@ -557,7 +557,7 @@ pub async fn join(
 
 /// Member: keep trying to get back to the host until it works or the room is
 /// gone. The ticker ends the room when the grace window is over.
-pub async fn reconnect(shared: Shared, transport: Arc<Net>, room_id: RoomId) {
+pub async fn reconnect(shared: Shared, transport: Arc<Transport>, room_id: RoomId) {
     let mut pause = Duration::from_millis(500);
     while let Ok(false) = try_resume(&shared, &transport, room_id).await.or(Ok::<_, ()>(false)) {
         let waiting = lock(&shared).rooms.get(&room_id).is_some_and(|r| r.lost.is_some());
@@ -570,7 +570,7 @@ pub async fn reconnect(shared: Shared, transport: Arc<Net>, room_id: RoomId) {
 }
 
 /// One attempt. `Ok(true)` when there's nothing left to do.
-async fn try_resume(shared: &Shared, transport: &Net, room_id: RoomId) -> Result<bool> {
+async fn try_resume(shared: &Shared, transport: &Transport, room_id: RoomId) -> Result<bool> {
     let (addr, onion_key, me, host_pk, next_seq) = {
         let d = lock(shared);
         let Some(room) = d.rooms.get(&room_id).filter(|r| r.lost.is_some()) else {

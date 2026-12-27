@@ -20,7 +20,7 @@ use commx_radio::{Event, LoRa, Member, Radio, Setup, MAX_TEXT};
 use tokio::sync::mpsc;
 
 use crate::state::{lock, Daemon, Role, Shared};
-use crate::supervise::contain;
+use cxn::supervise::contain;
 
 /// `--radio` settings.
 #[derive(Clone, Debug)]
