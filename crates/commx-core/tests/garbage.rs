@@ -44,6 +44,8 @@ fn damaged_messages_never_panic() {
         WireMsg::Submit(p.clone()),
         WireMsg::Block(chain.append(&me, p)),
         WireMsg::HostProof { host: member, sig: vec![0; 64] },
+        WireMsg::TunnelOpen { room_id: [1; 16], tunnel: [2; 16], peer: [3; 32], data: vec![4; 50] },
+        WireMsg::TunnelCredit { room_id: [1; 16], tunnel: [2; 16], peer: [3; 32], bytes: 70_000 },
     ];
     for m in &msgs {
         let good = encode(m);

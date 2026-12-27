@@ -20,6 +20,7 @@ use zeroize::Zeroizing;
 use crate::admit::{PwInvite, Waiting};
 use crate::app::{Event, PeerKind, Step, Submission};
 use crate::link::{Outgoing, Peer, Targets};
+use crate::tunnel::{Gone, Tunnels};
 
 pub(crate) enum Role {
     Host { peers: HashMap<[u8; 32], Peer> },
@@ -90,6 +91,7 @@ pub struct Network {
     pub(crate) lost: Option<Instant>,
     /// Ends the network's own listener (Tor mode) when this is dropped.
     pub(crate) listener: Option<oneshot::Sender<()>>,
+    pub(crate) tunnels: Tunnels,
     /// What the program on top hasn't been told yet.
     pub(crate) steps: VecDeque<Step>,
     /// Test-only fault injection point ("wire" / "tick" / "drop").
@@ -130,6 +132,7 @@ impl Network {
     pub(crate) fn new(b: Base) -> Self {
         let now = Instant::now();
         Self {
+            tunnels: Tunnels::new(b.chain.next_seq, &b.members),
             id: b.chain.room_id,
             cfg: b.cfg,
             me: b.me,
@@ -464,6 +467,7 @@ impl Network {
         if let Role::Host { peers } = &mut self.role {
             peers.clear();
         }
+        self.tunnels.end(Gone::Network(format!("it moved to {place}")));
         self.pending.clear()
     }
 
@@ -524,6 +528,7 @@ impl Network {
                 if !self.members.iter().any(|m| m.id == member.id) {
                     self.members.push(member.clone());
                 }
+                self.note_members(Some(member.id.sign_pk));
                 self.tell(Event::Joined(member));
                 return Ok(());
             }
@@ -534,6 +539,8 @@ impl Network {
                 let name = self.name_of(sign_pk).unwrap_or_else(|| "?".into());
                 self.members.retain(|m| &m.id.sign_pk != sign_pk);
                 self.seen_by.remove(sign_pk);
+                self.note_members(None);
+                self.sweep_tunnels();
                 self.tell(Event::Left { pk: *sign_pk, name });
                 return Ok(());
             }

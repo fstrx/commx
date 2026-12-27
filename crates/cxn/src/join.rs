@@ -102,7 +102,7 @@ async fn handle_inbound<A: App>(
 
 /// How someone wants in.
 enum Hello {
-    Join { auth: JoinAuth, member: MemberInfo, sig: Vec<u8> },
+    Join { auth: JoinAuth, member: MemberInfo, sig: Vec<u8>, caps: Caps },
     Resume { member: [u8; 32], next_seq: u64, sig: Vec<u8> },
 }
 
@@ -131,8 +131,8 @@ async fn greet<A: App>(
     let deny = |reason: &str| WireMsg::JoinDenied { reason: reason.to_string() };
     let internal = |Panicked| "internal error".to_string();
     let (id, hello) = match recv(&mut reader).await? {
-        WireMsg::JoinReq { room_id, token, member, sig, .. } => {
-            (room_id, Hello::Join { auth: JoinAuth::Token(token), member, sig })
+        WireMsg::JoinReq { caps, room_id, token, member, sig } => {
+            (room_id, Hello::Join { auth: JoinAuth::Token(token), member, sig, caps })
         }
         WireMsg::Resume { room_id, member, next_seq, sig } => {
             (room_id, Hello::Resume { member, next_seq, sig })
@@ -149,11 +149,11 @@ async fn greet<A: App>(
                 return None;
             }
             match recv(&mut reader).await? {
-                WireMsg::JoinReqPw { room_id: r, token: t, member, sig, proof, .. }
+                WireMsg::JoinReqPw { caps, room_id: r, token: t, member, sig, proof }
                     if r == room_id && t == token =>
                 {
                     let auth = JoinAuth::Password { token, proof };
-                    (room_id, Hello::Join { auth, member, sig })
+                    (room_id, Hello::Join { auth, member, sig, caps })
                 }
                 _ => return None,
             }
@@ -169,7 +169,7 @@ async fn greet<A: App>(
 
     // Networks that let people in by hand.
     let mut pass = Some(pass);
-    if let Hello::Join { auth, member, sig } = &hello {
+    if let Hello::Join { auth, member, sig, .. } = &hello {
         let asked = with(shared, None, |a| {
             a.node().check_join(&id, auth, member, sig, &handshake_hash)?;
             a.node().ask_approval(&id, member)
@@ -210,10 +210,11 @@ async fn greet<A: App>(
         let node = a.node();
         let udp = node.udp_out.clone().map(|out| UdpPath::new(secret.bytes(), false, None, out));
         let udp_id = udp.as_ref().map(|u| u.id);
-        let peer = Peer::new(lanes, cancel_tx, udp);
+        let mut peer = Peer::new(lanes, cancel_tx, udp);
         let conn = peer.conn;
         match hello {
-            Hello::Join { auth, member, sig } => {
+            Hello::Join { auth, member, sig, caps } => {
+                peer.features = caps.features;
                 node.admit(&id, &auth, member, &sig, &handshake_hash, peer)?
             }
             Hello::Resume { member, next_seq, sig } => {
@@ -266,13 +267,13 @@ pub async fn join<A: App>(
     on_wait: impl Fn(),
 ) -> Result<RoomId> {
     let id = invite.room_id;
-    let (transport, wipes) = {
+    let (transport, wipes, caps) = {
         let mut app = lock(shared);
         let node = app.node();
         if node.nets.contains_key(&id) {
             bail!("already in that room");
         }
-        (node.transport.clone(), node.wipes)
+        (node.transport.clone(), node.wipes, node.caps())
     };
     if invite.host == me.public() {
         bail!("that's your own invite");
@@ -292,7 +293,7 @@ pub async fn join<A: App>(
     let hash = conn.handshake_hash;
     let member = MemberInfo { name: me.name.clone(), id: me.public() };
     let sig = me.sign(&channel_binding(&hash, "member"));
-    let (caps, token, room_id) = (Caps::OURS, invite.token, id);
+    let (token, room_id) = (invite.token, id);
     let first = match &pw_key {
         None => WireMsg::JoinReq { caps, room_id, token, member, sig },
         Some(key) => {
@@ -320,10 +321,18 @@ pub async fn join<A: App>(
             .await
             .context("the host didn't answer the request")??;
     }
-    let (mut cfg, host, host_sig, epoch, sealed_key, members, next_seq, head) = match reply {
+    let (caps, mut cfg, host, host_sig, epoch, sealed_key, members, next_seq, head) = match reply {
         WireMsg::JoinOk {
-            cfg, host, host_sig, epoch, sealed_key, members, next_seq, head, ..
-        } => (cfg, host, host_sig, epoch, sealed_key, members, next_seq, head),
+            caps,
+            cfg,
+            host,
+            host_sig,
+            epoch,
+            sealed_key,
+            members,
+            next_seq,
+            head,
+        } => (caps, cfg, host, host_sig, epoch, sealed_key, members, next_seq, head),
         WireMsg::JoinDenied { reason } => bail!("join denied: {}", clean(&reason)),
         _ => bail!("unexpected reply from host"),
     };
@@ -384,6 +393,7 @@ pub async fn join<A: App>(
             addr: String::new(),
             over_tor: transport.is_tor(),
         });
+        net.tunnels.features.insert(net.host.id.sign_pk, caps.features);
         if net.cfg.resume {
             let key = invite.onion_key.map(|k| Locked::from_bytes(&k));
             net.dial = Some((invite.addr.clone(), key));
@@ -452,6 +462,7 @@ async fn try_resume<A: App>(shared: &Shared<A>, id: RoomId) -> Result<bool> {
         let conn_id = peer.conn;
         net.role = Role::Member { host: peer };
         net.lost = None;
+        net.sweep_tunnels();
         net.tell(Event::Reconnected);
         if let Some(path) = udp_id {
             node.udp_index.insert(path, (id, PeerKind::Host));

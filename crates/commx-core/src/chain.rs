@@ -302,6 +302,14 @@ impl Chain {
         }
     }
 
+    /// The head we had when `seq` was next, if we were there and it isn't too
+    /// long ago.
+    pub fn head_at(&self, seq: u64) -> Option<[u8; 32]> {
+        let back = usize::try_from(self.next_seq.checked_sub(seq)?).ok()?;
+        let i = self.heads.len().checked_sub(1)?.checked_sub(back)?;
+        self.heads.get(i).copied()
+    }
+
     fn sig_id(p: &Payload) -> [u8; 32] {
         *blake3::hash(&p.author_sig).as_bytes()
     }

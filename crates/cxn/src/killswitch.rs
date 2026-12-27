@@ -7,10 +7,11 @@ use commx_core::RoomId;
 use std::time::{Duration, Instant};
 
 use crate::app::{Event, PeerKind, Step};
-use crate::link::Peer;
+use crate::link::{Passed, Peer};
 use crate::network::{mono_ms, Network, Role};
 use crate::node::Node;
 use crate::supervise::{contain, Panicked};
+use crate::tunnel::Gone;
 
 /// Longest reason a host may show us.
 fn short(reason: &str) -> String {
@@ -18,9 +19,10 @@ fn short(reason: &str) -> String {
 }
 
 impl Node {
-    /// A message arrived on one of a network's connections. Returns it if
-    /// it's not for us but for the program on top.
-    pub(crate) fn on_wire(&mut self, id: RoomId, from: PeerKind, msg: WireMsg) -> Option<WireMsg> {
+    /// A message arrived on one of a network's connections. Returns what's
+    /// not ours to finish.
+    pub(crate) fn on_wire(&mut self, id: RoomId, from: PeerKind, msg: WireMsg) -> Option<Passed> {
+        let tunnels = self.tunnels;
         let net = self.nets.get_mut(&id)?;
         #[cfg(debug_assertions)]
         if net.fault_armed == Some("wire") {
@@ -68,7 +70,14 @@ impl Node {
                 | WireMsg::CallPresence { .. }
                 | WireMsg::CallInfo { .. }
                 | WireMsg::RadioGo { .. }),
-            ) => return Some(m),
+            ) => return Some(Passed::Program(m)),
+            (
+                _,
+                m @ (WireMsg::TunnelOpen { .. }
+                | WireMsg::TunnelData { .. }
+                | WireMsg::TunnelCredit { .. }
+                | WireMsg::TunnelClose { .. }),
+            ) if tunnels => return net.on_tunnel(from, m).map(Passed::Tunnel),
             _ => {}
         }
         None
@@ -113,6 +122,7 @@ impl Node {
             }
             _ => {}
         }
+        net.sweep_tunnels();
     }
 
     /// A member or the host is gone for good.
@@ -138,6 +148,7 @@ impl Node {
                         let name = net.name_of(&pk).unwrap_or_else(|| "?".into());
                         net.tell(Event::Unlinked(pk));
                         net.steps.push_back(Step::End(format!("{name} dropped ({why})")));
+                        net.sweep_tunnels();
                     }
                     // Members only receive blocks, never the key itself, so
                     // removing them + rotating locks them out going forward.
@@ -151,7 +162,8 @@ impl Node {
     /// keys and chain from memory. The program wipes what it has on
     /// [`Event::Ended`].
     pub fn end(&mut self, id: &RoomId, reason: &str, tell: bool) {
-        let Some(net) = self.nets.remove(id) else { return };
+        let Some(mut net) = self.nets.remove(id) else { return };
+        net.tunnels.end(Gone::Network(reason.to_string()));
         // Whatever happens below, the program must hear of it.
         self.steps.push_back((
             *id,
@@ -276,6 +288,7 @@ fn tick_one(net: &mut Network, now: Instant) -> Vec<Due> {
         // Heartbeats and liveness are done over there.
         return Vec::new();
     }
+    net.sweep_tunnels();
     let grace = Duration::from_secs(net.cfg.grace_secs);
     if now.duration_since(net.last_hb) >= Duration::from_secs(net.cfg.heartbeat_secs()) {
         net.send_all(WireMsg::Heartbeat);

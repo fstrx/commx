@@ -269,6 +269,10 @@ impl Room<'_> {
             }
             Event::KeyChanged { epoch } => self.system(format!("room key rotated (epoch {epoch})")),
 
+            Event::ListsDiffer { name, .. } => self.system(format!(
+                "⚠ {name} was told something else about who is in this room; the host may be lying"
+            )),
+
             Event::WrongPassword { paused: false } => {
                 self.system("⚠ someone tried the password invite with a wrong password")
             }

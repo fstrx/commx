@@ -43,6 +43,8 @@ pub struct Node {
     /// Last words of networks that are gone.
     pub(crate) steps: VecDeque<(RoomId, Step)>,
     pub(crate) pumping: bool,
+    /// See [`Node::allow_tunnels`].
+    pub(crate) tunnels: bool,
     /// Test-only: panic in the next tick, outside any network.
     #[cfg(debug_assertions)]
     pub tick_fault: bool,
@@ -64,6 +66,7 @@ impl Node {
             sleep: SleepWatch::default(),
             steps: VecDeque::new(),
             pumping: false,
+            tunnels: false,
             #[cfg(debug_assertions)]
             tick_fault: false,
         }

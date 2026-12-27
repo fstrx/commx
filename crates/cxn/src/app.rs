@@ -111,6 +111,15 @@ pub enum Event {
         epoch: u32,
     },
 
+    /// Comparing notes with this member (which happens in every new tunnel)
+    /// showed that the host told us different things about who is in the
+    /// network, or that this member's client is lying. The tunnel is closed;
+    /// tell the user.
+    ListsDiffer {
+        pk: [u8; 32],
+        name: String,
+    },
+
     /// Host: someone used the password invite with a wrong password.
     /// `paused`: once too often, so it stops answering for a while.
     WrongPassword {

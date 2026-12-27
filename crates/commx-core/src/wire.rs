@@ -24,7 +24,11 @@ pub struct Caps {
 
 pub const PROTO: u16 = 4;
 
+/// Feature bit: carries or answers tunnels (CXN.md §5).
+pub const TUNNELS: u64 = 1;
+
 impl Caps {
+    /// What every commx speaks. Features come on top.
     pub const OURS: Caps = Caps { proto: PROTO, features: 0 };
 
     /// Features both ends have.
@@ -167,6 +171,35 @@ pub enum WireMsg {
     /// signs `channel_binding(hash, "host")`.
     ResumeOk {
         host_sig: Vec<u8>,
+    },
+    // Tunnels between two members (CXN.md §5), only ever sent to an end that
+    // has the `TUNNELS` feature: others can't decode them. `peer` is the
+    // member at the far end: where it goes on the way to the host, where it's
+    // from on the way back.
+    TunnelOpen {
+        room_id: RoomId,
+        tunnel: [u8; 16],
+        peer: [u8; 32],
+        data: Vec<u8>,
+    },
+    TunnelData {
+        room_id: RoomId,
+        tunnel: [u8; 16],
+        peer: [u8; 32],
+        data: Vec<u8>,
+    },
+    /// Host → member: that much of what you sent has moved on.
+    TunnelCredit {
+        room_id: RoomId,
+        tunnel: [u8; 16],
+        peer: [u8; 32],
+        bytes: u32,
+    },
+    TunnelClose {
+        room_id: RoomId,
+        tunnel: [u8; 16],
+        peer: [u8; 32],
+        reason: u8,
     },
 }
 

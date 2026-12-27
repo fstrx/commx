@@ -8,7 +8,7 @@ use commx_core::identity::verify;
 use commx_core::invite::{check_password_proof, Invite};
 use commx_core::room::{MemberInfo, MAX_MEMBERS};
 use commx_core::text::valid_alias;
-use commx_core::wire::{channel_binding, resume_bytes, Caps, WireMsg};
+use commx_core::wire::{channel_binding, resume_bytes, WireMsg};
 use commx_core::RoomId;
 use rand::{rngs::OsRng, RngCore};
 use std::collections::VecDeque;
@@ -292,6 +292,7 @@ impl Node {
         peer: Peer,
     ) -> std::result::Result<(), String> {
         self.check_join(id, auth, &member, sig, handshake_hash)?;
+        let caps = self.caps();
         let net = self.nets.get_mut(id).ok_or("room is gone")?;
         let key = net.key().ok_or("internal error")?;
         let epoch = net.epoch();
@@ -299,7 +300,7 @@ impl Node {
             .map_err(|_| "internal error")?;
         net.host_body(Body::Join { member: member.clone() }).map_err(|_| "internal error")?;
         peer.send(WireMsg::JoinOk {
-            caps: Caps::OURS,
+            caps,
             cfg: net.cfg.clone(),
             host: net.host.clone(),
             host_sig: net.me.sign(&channel_binding(handshake_hash, "host")),
@@ -309,6 +310,7 @@ impl Node {
             next_seq: net.chain.next_seq,
             head: net.chain.head,
         });
+        net.tunnels.features.insert(member.id.sign_pk, peer.features);
         if let Role::Host { peers } = &mut net.role {
             peers.insert(member.id.sign_pk, peer);
         }
@@ -360,6 +362,7 @@ impl Node {
             // noticed it was dead.
             peers.insert(member, peer);
         }
+        net.sweep_tunnels();
         net.tell(Event::Back { pk: member, name });
         Ok(())
     }
@@ -444,6 +447,7 @@ impl Node {
             peers.remove(&pk);
         }
         net.away.remove(&pk);
+        net.sweep_tunnels();
         net.tell(Event::Unlinked(pk));
         net.steps.push_back(Step::Remove(pk));
     }

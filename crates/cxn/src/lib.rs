@@ -19,6 +19,7 @@ mod noise;
 mod sleep;
 pub mod supervise;
 pub mod transport;
+mod tunnel;
 mod udp;
 
 pub use admit::PW_MAX_FAILS;
@@ -28,6 +29,7 @@ pub use link::{relay, Outgoing, Targets};
 pub use log::set_log;
 pub use network::{mono_ms, Network, Presence};
 pub use node::{serve_onion, start, Node};
+pub use tunnel::{connect, Allow, Gone, Listener, Stream};
 
 /// Failures a program may want to put in its own words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]

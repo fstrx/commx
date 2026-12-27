@@ -11,6 +11,7 @@ use crate::app::{with, App, PeerKind, Shared};
 use crate::log::warn;
 use crate::supervise::Panicked;
 use crate::transport::{SecureReader, SecureWriter, SendError};
+use crate::tunnel::{self, Lane, Todo};
 use crate::udp::UdpPath;
 
 /// Outbound frames queued per connection before the peer counts as dead.
@@ -34,11 +35,12 @@ pub type Outgoing = Arc<WireMsg>;
 /// Who to send something to, and the queue that leads there.
 pub type Targets = Vec<([u8; 32], mpsc::Sender<Outgoing>)>;
 
-/// Sending halves of a connection's three priority lanes.
+/// Sending halves of a connection's priority lanes.
 pub(crate) struct Lanes {
     ctl: mpsc::Sender<Outgoing>,
     bulk: mpsc::Sender<Outgoing>,
     media: mpsc::Sender<Outgoing>,
+    tunnels: Lane,
 }
 
 impl Lanes {
@@ -47,16 +49,17 @@ impl Lanes {
     }
 }
 
-/// Receiving halves for the writer: (control, media, bulk).
+/// Receiving halves for the writer: (control, media, bulk, tunnels).
 pub(crate) type LaneRx =
-    (mpsc::Receiver<Outgoing>, mpsc::Receiver<Outgoing>, mpsc::Receiver<Outgoing>);
+    (mpsc::Receiver<Outgoing>, mpsc::Receiver<Outgoing>, mpsc::Receiver<Outgoing>, Lane);
 
-/// The three lanes of one connection: senders for the Peer, receivers for the writer.
+/// The lanes of one connection: senders for the Peer, receivers for the writer.
 pub(crate) fn lanes() -> (Lanes, LaneRx) {
     let (ctl, ctl_rx) = mpsc::channel(PEER_QUEUE);
     let (bulk, bulk_rx) = mpsc::channel(BULK_QUEUE);
     let (media, media_rx) = mpsc::channel(MEDIA_QUEUE);
-    (Lanes { ctl, bulk, media }, (ctl_rx, media_rx, bulk_rx))
+    let tunnels = Lane::default();
+    (Lanes { ctl, bulk, media, tunnels: tunnels.clone() }, (ctl_rx, media_rx, bulk_rx, tunnels))
 }
 
 /// One live connection. Dropping it closes the channel: the writer drains and
@@ -69,10 +72,16 @@ pub(crate) struct Peer {
     bulk: mpsc::Sender<Outgoing>,
     /// Voice: try_send, and a full queue just drops the frame (it'd be late).
     media: mpsc::Sender<Outgoing>,
+    /// Tunnels: each has its own line, and they take turns.
+    pub tunnels: Lane,
     pub last_seen: Instant,
     overflowed: AtomicBool,
     pub submits: Bucket,
     pub notices: Bucket,
+    /// Tunnels they may open.
+    pub opens: Bucket,
+    /// What the other end can do, as it said when joining.
+    pub features: u64,
     /// UDP fast path for voice (direct-TCP mode only).
     pub udp: Option<Box<UdpPath>>,
     _cancel: oneshot::Sender<()>,
@@ -81,16 +90,19 @@ pub(crate) struct Peer {
 impl Peer {
     pub fn new(lanes: Lanes, cancel: oneshot::Sender<()>, udp: Option<UdpPath>) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        let Lanes { ctl: tx, bulk, media } = lanes;
+        let Lanes { ctl: tx, bulk, media, tunnels } = lanes;
         Self {
             conn: NEXT.fetch_add(1, Ordering::Relaxed),
             tx,
             bulk,
             media,
+            tunnels,
             last_seen: Instant::now(),
             overflowed: AtomicBool::new(false),
             submits: Bucket::new(SUBMIT_RATE, SUBMIT_BURST),
             notices: Bucket::new(NOTICE_RATE, NOTICE_BURST),
+            opens: Bucket::new(tunnel::OPEN_RATE, tunnel::OPEN_BURST),
+            features: 0,
             udp: udp.map(Box::new),
             _cancel: cancel,
         }
@@ -99,7 +111,7 @@ impl Peer {
     /// Stands in while there's no connection: whatever is sent goes nowhere.
     pub fn dead(last_seen: Instant) -> Self {
         let lane = || mpsc::channel(1).0;
-        let lanes = Lanes { ctl: lane(), bulk: lane(), media: lane() };
+        let lanes = Lanes { ctl: lane(), bulk: lane(), media: lane(), tunnels: Lane::default() };
         let mut p = Self::new(lanes, oneshot::channel().0, None);
         p.last_seen = last_seen;
         p
@@ -143,6 +155,12 @@ impl Peer {
     }
 }
 
+impl Drop for Peer {
+    fn drop(&mut self) {
+        self.tunnels.shut();
+    }
+}
+
 /// Token bucket for what members may ask of the host.
 pub(crate) struct Bucket {
     rate: f64,
@@ -152,7 +170,7 @@ pub(crate) struct Bucket {
 }
 
 impl Bucket {
-    fn new(rate: f64, burst: f64) -> Self {
+    pub fn new(rate: f64, burst: f64) -> Self {
         Self { rate, burst, tokens: burst, refilled: Instant::now() }
     }
 
@@ -170,9 +188,23 @@ impl Bucket {
     }
 }
 
-/// Control frames first, then voice, then file chunks.
-pub(crate) async fn writer_task((mut ctl, mut media, mut bulk): LaneRx, mut w: SecureWriter) {
+/// Control frames first, then voice, then file chunks and tunnels, which take
+/// turns.
+pub(crate) async fn writer_task(
+    (mut ctl, mut media, mut bulk, tunnels): LaneRx,
+    mut w: SecureWriter,
+) {
+    let mut tunnels_first = false;
     loop {
+        tunnels_first = !tunnels_first;
+        let rest = async {
+            // Never both closed: the tunnels' lane just goes quiet.
+            if tunnels_first {
+                tokio::select! { biased; m = tunnels.next() => m, Some(m) = bulk.recv() => m }
+            } else {
+                tokio::select! { biased; Some(m) = bulk.recv() => m, m = tunnels.next() => m }
+            }
+        };
         let msg = tokio::select! {
             biased;
             m = ctl.recv() => match m {
@@ -180,7 +212,7 @@ pub(crate) async fn writer_task((mut ctl, mut media, mut bulk): LaneRx, mut w: S
                 None => break,
             },
             Some(m) = media.recv() => m,
-            Some(m) = bulk.recv() => m,
+            m = rest => m,
         };
         match tokio::time::timeout(WRITE_TIMEOUT, w.send(&msg)).await {
             Ok(Ok(())) => {}
@@ -191,6 +223,21 @@ pub(crate) async fn writer_task((mut ctl, mut media, mut bulk): LaneRx, mut w: S
         }
     }
     w.close().await;
+}
+
+/// What a message leaves to be done by somebody other than the node.
+/// Short-lived, so its size doesn't matter.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum Passed {
+    /// Only the program understands it.
+    Program(WireMsg),
+    Tunnel(Todo),
+}
+
+/// The same, once the program has had its say.
+enum Next<W> {
+    Program(W),
+    Tunnel(Todo),
 }
 
 pub(crate) async fn reader_loop<A: App>(
@@ -211,12 +258,13 @@ pub(crate) async fn reader_loop<A: App>(
                 Ok(msg) => {
                     // Fault boundary: whatever a peer sends, a panic while
                     // handling it costs at most this network, never the node.
-                    let work = with(&shared, Some(&id), |a| {
-                        let theirs = a.node().on_wire(id, from, msg)?;
-                        a.on_message(id, from, theirs)
+                    let next = with(&shared, Some(&id), |a| match a.node().on_wire(id, from, msg)? {
+                        Passed::Tunnel(t) => Some(Next::Tunnel(t)),
+                        Passed::Program(m) => a.on_message(id, from, m).map(Next::Program),
                     });
-                    match work {
-                        Ok(Some(w)) => A::work(&shared, id, from, w).await,
+                    match next {
+                        Ok(Some(Next::Program(w))) => A::work(&shared, id, from, w).await,
+                        Ok(Some(Next::Tunnel(t))) => t.run(&shared, id).await,
                         Ok(None) => {}
                         Err(Panicked) => return,
                     }
