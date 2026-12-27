@@ -7,13 +7,9 @@
 pub mod tor;
 
 use anyhow::{anyhow, bail, Context, Result};
-use commx_core::pq::{self, KemKeyPair, KEM_CT_LEN};
+use commx_core::pq;
 use commx_core::secmem::Locked;
-use commx_core::wire::{
-    self, WireMsg, HANDSHAKE_MSG1_PAYLOAD, HANDSHAKE_MSG2_PAYLOAD, HANDSHAKE_MSG3_PAYLOAD,
-    HANDSHAKE_SECRET_LEN, NOISE_PROLOGUE, REKEY_EVERY,
-};
-use rand::{rngs::OsRng, RngCore};
+use commx_core::wire::{self, WireMsg, NOISE_PROLOGUE};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -22,9 +18,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, Wr
 use tokio::net::{TcpListener, TcpStream};
 use zeroize::Zeroizing;
 
-const NOISE_PARAMS: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
-const MAX_NOISE_MSG: usize = 65535;
-const TAG_LEN: usize = 16;
+use crate::noise::{Handshake, Opener, Sealer, Session, MAX_NOISE_MSG, TAG_LEN};
 
 pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> Stream for T {}
@@ -253,28 +247,18 @@ pub struct Conn {
     /// Public: anyone who saw the handshake can compute it.
     pub handshake_hash: Vec<u8>,
     /// Known only to the two ends: derived from the hybrid X25519 + ML-KEM
-    /// handshake (see `pq::channel_keys`).
+    /// handshake (see `pq::derive_keys`).
     pub secret: Locked<32>,
-}
-
-/// Both halves of a connection share the cipher states; each re-keys only
-/// its own direction.
-type Noise = Arc<std::sync::Mutex<snow::StatelessTransportState>>;
-
-fn noise(n: &Noise) -> std::sync::MutexGuard<'_, snow::StatelessTransportState> {
-    n.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub struct SecureReader {
     io: ReadHalf<Box<dyn Stream>>,
-    noise: Noise,
-    nonce: u64,
+    opener: Opener,
 }
 
 pub struct SecureWriter {
     io: WriteHalf<Box<dyn Stream>>,
-    noise: Noise,
-    nonce: u64,
+    sealer: Sealer,
 }
 
 async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Vec<u8>> {
@@ -295,80 +279,20 @@ async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, bytes: &[u8]) -> Result<(
 }
 
 pub async fn handshake(stream: Box<dyn Stream>, initiator: bool) -> Result<Conn> {
-    // A new key every time. Nobody relies on it (identities are proven by
-    // signing the handshake hash), and one that stayed the same would let
-    // anyone who meets us twice, under two aliases, tell we're one person.
-    let key = Zeroizing::new(snow::Builder::new(NOISE_PARAMS.parse()?).generate_keypair()?.private);
-    let builder =
-        snow::Builder::new(NOISE_PARAMS.parse()?).prologue(NOISE_PROLOGUE).local_private_key(&key);
-    let mut hs = if initiator { builder.build_initiator()? } else { builder.build_responder()? };
+    let mut hs = Handshake::new(initiator, NOISE_PROLOGUE)?;
     let (mut r, mut w) = tokio::io::split(stream);
-    let mut buf = Zeroizing::new(vec![0u8; MAX_NOISE_MSG]);
-    let mut mine = Zeroizing::new([0u8; HANDSHAKE_SECRET_LEN]);
-    OsRng.fill_bytes(&mut mine[..]);
-    let mut theirs = Zeroizing::new([0u8; HANDSHAKE_SECRET_LEN]);
-    // Initiator: an ephemeral ML-KEM key pair for this handshake only.
-    let kem = initiator.then(KemKeyPair::generate);
-    // Responder: the ciphertext it sends back in message 2.
-    let mut kem_ct: Option<[u8; KEM_CT_LEN]> = None;
-    let mut kem_ss: Option<Zeroizing<[u8; 32]>> = None;
-    let unexpected = || anyhow!("unexpected handshake payload (peer runs another commx version?)");
-
-    // XX: -> e ; <- e, ee, s, es ; -> s, se
-    // 1: the initiator's ML-KEM public key, in the clear but bound into the
-    //    transcript. 2: the responder's 32 random bytes + ML-KEM ciphertext,
-    //    encrypted. 3: the initiator's 32 random bytes, encrypted.
-    for step in 0..3 {
-        let we_send = (step % 2 == 0) == initiator;
-        if we_send {
-            let mut payload = Zeroizing::new(Vec::new());
-            match step {
-                0 => payload.extend_from_slice(kem.as_ref().ok_or_else(unexpected)?.public_bytes()),
-                1 => {
-                    payload.extend_from_slice(&mine[..]);
-                    payload.extend_from_slice(&kem_ct.ok_or_else(unexpected)?);
-                }
-                _ => payload.extend_from_slice(&mine[..]),
-            }
-            let n = hs.write_message(&payload, &mut buf)?;
-            write_frame(&mut w, &buf[..n]).await?;
+    while !hs.finished() {
+        if hs.our_turn() {
+            write_frame(&mut w, &hs.write()?).await?;
         } else {
-            let msg = read_frame(&mut r).await?;
-            let n = hs.read_message(&msg, &mut buf)?;
-            match (step, n) {
-                (0, HANDSHAKE_MSG1_PAYLOAD) => {
-                    let (ct, ss) = pq::encapsulate(&buf[..n])
-                        .ok_or_else(|| anyhow!("peer sent a bad ML-KEM key"))?;
-                    kem_ct = Some(ct);
-                    kem_ss = Some(ss);
-                }
-                (1, HANDSHAKE_MSG2_PAYLOAD) => {
-                    theirs.copy_from_slice(&buf[..HANDSHAKE_SECRET_LEN]);
-                    let kp = kem.as_ref().ok_or_else(unexpected)?;
-                    kem_ss =
-                        Some(kp.decapsulate(&buf[HANDSHAKE_SECRET_LEN..n]).ok_or_else(unexpected)?);
-                }
-                (2, HANDSHAKE_MSG3_PAYLOAD) => theirs.copy_from_slice(&buf[..n]),
-                _ => return Err(unexpected()),
-            }
+            hs.read(&read_frame(&mut r).await?)?;
         }
     }
-    if !hs.is_handshake_finished() {
-        bail!("noise handshake incomplete");
-    }
-    let handshake_hash = hs.get_handshake_hash().to_vec();
-    let (resp, init) = if initiator { (&theirs, &mine) } else { (&mine, &theirs) };
-    let kem_ss = kem_ss.ok_or_else(unexpected)?;
-    let keys = pq::channel_keys(&handshake_hash, &resp[..], &init[..], &kem_ss);
-    let secret = Locked::from_bytes(&keys.secret);
-    let mut cipher = hs.into_stateless_transport_mode()?;
-    // Replace Noise's X25519-only keys with the hybrid ones.
-    cipher.rekey_manually(Some(&keys.i2r[..]), Some(&keys.r2i[..]));
-    let noise: Noise = Arc::new(std::sync::Mutex::new(cipher));
+    let Session { sealer, opener, hash, secret } = hs.finish(&pq::LINK)?;
     Ok(Conn {
-        reader: SecureReader { io: r, noise: noise.clone(), nonce: 0 },
-        writer: SecureWriter { io: w, noise, nonce: 0 },
-        handshake_hash,
+        reader: SecureReader { io: r, opener },
+        writer: SecureWriter { io: w, sealer },
+        handshake_hash: hash,
         secret,
     })
 }
@@ -400,19 +324,8 @@ impl SecureWriter {
             return Err(SendError::TooLarge);
         }
         wire::pad(&mut plain, MAX_NOISE_MSG - TAG_LEN);
-        let mut out = vec![0u8; plain.len() + TAG_LEN];
-        let n = {
-            let mut nz = noise(&self.noise);
-            let n = nz
-                .write_message(self.nonce, &plain, &mut out)
-                .map_err(|e| SendError::Broken(e.into()))?;
-            self.nonce += 1;
-            if self.nonce.is_multiple_of(REKEY_EVERY) {
-                nz.rekey_outgoing();
-            }
-            n
-        };
-        write_frame(&mut self.io, &out[..n]).await.map_err(SendError::Broken)
+        let out = self.sealer.seal(&plain).map_err(SendError::Broken)?;
+        write_frame(&mut self.io, &out).await.map_err(SendError::Broken)
     }
 
     /// Nothing more to say. The other direction stays open.
@@ -432,23 +345,16 @@ impl SecureReader {
 
     pub async fn recv(&mut self) -> Result<WireMsg> {
         let frame = read_frame(&mut self.io).await?;
-        let mut plain = Zeroizing::new(vec![0u8; frame.len()]);
-        let n = {
-            let mut nz = noise(&self.noise);
-            let n = nz.read_message(self.nonce, &frame, &mut plain)?;
-            self.nonce += 1;
-            if self.nonce.is_multiple_of(REKEY_EVERY) {
-                nz.rekey_incoming();
-            }
-            n
-        };
-        wire::decode(&plain[..n])
+        wire::decode(&self.opener.open(&frame)?)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use commx_core::wire::REKEY_EVERY;
+
+    const PARAMS: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
 
     async fn pair() -> (Conn, Conn) {
         let (a, b) = tokio::io::duplex(1 << 20);
@@ -494,9 +400,9 @@ mod tests {
         // Right prologue, but message 1 carries no ML-KEM key: no downgrade
         // to an X25519-only channel.
         let (a, b) = tokio::io::duplex(1 << 16);
-        let ka = snow::Builder::new(NOISE_PARAMS.parse().unwrap()).generate_keypair().unwrap();
+        let ka = snow::Builder::new(PARAMS.parse().unwrap()).generate_keypair().unwrap();
         let classic = async move {
-            let mut hs = snow::Builder::new(NOISE_PARAMS.parse().unwrap())
+            let mut hs = snow::Builder::new(PARAMS.parse().unwrap())
                 .prologue(NOISE_PROLOGUE)
                 .local_private_key(&ka.private)
                 .build_initiator()
@@ -514,10 +420,10 @@ mod tests {
     #[tokio::test]
     async fn other_protocol_versions_fail_the_handshake() {
         let (a, b) = tokio::io::duplex(1 << 16);
-        let ka = snow::Builder::new(NOISE_PARAMS.parse().unwrap()).generate_keypair().unwrap();
+        let ka = snow::Builder::new(PARAMS.parse().unwrap()).generate_keypair().unwrap();
         // An old peer: no prologue, empty payloads.
         let old = async move {
-            let mut hs = snow::Builder::new(NOISE_PARAMS.parse().unwrap())
+            let mut hs = snow::Builder::new(PARAMS.parse().unwrap())
                 .local_private_key(&ka.private)
                 .build_initiator()
                 .unwrap();

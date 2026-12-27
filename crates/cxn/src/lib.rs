@@ -15,6 +15,7 @@ mod link;
 mod log;
 mod network;
 mod node;
+mod noise;
 mod sleep;
 pub mod supervise;
 pub mod transport;

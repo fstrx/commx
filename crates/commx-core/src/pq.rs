@@ -64,25 +64,50 @@ pub struct ChannelKeys {
     pub r2i: Zeroizing<[u8; 32]>,
 }
 
+/// What sets the keys of one kind of channel apart from another's.
+pub struct Labels {
+    pub secret: &'static str,
+    pub i2r: &'static str,
+    pub r2i: &'static str,
+}
+
+/// A connection between two nodes.
+pub const LINK: Labels = Labels {
+    secret: "commx channel secret v3",
+    i2r: "commx channel i2r v3",
+    r2i: "commx channel r2i v3",
+};
+
 /// `h` is the Noise handshake hash (public: it binds the transcript, which
 /// includes the ML-KEM public key and ciphertext). `responder_rand` and
 /// `initiator_rand` travelled encrypted under X25519-derived keys; `kem_ss`
 /// never travelled at all.
+pub fn derive_keys(
+    labels: &Labels,
+    h: &[u8],
+    responder_rand: &[u8],
+    initiator_rand: &[u8],
+    kem_ss: &[u8; 32],
+) -> ChannelKeys {
+    let mut hasher = blake3::Hasher::new_derive_key(labels.secret);
+    hasher.update(h);
+    hasher.update(responder_rand);
+    hasher.update(initiator_rand);
+    hasher.update(kem_ss);
+    let secret = Zeroizing::new(*hasher.finalize().as_bytes());
+    let i2r = Zeroizing::new(blake3::derive_key(labels.i2r, &secret[..]));
+    let r2i = Zeroizing::new(blake3::derive_key(labels.r2i, &secret[..]));
+    ChannelKeys { secret, i2r, r2i }
+}
+
+/// [`derive_keys`] for a connection between two nodes.
 pub fn channel_keys(
     h: &[u8],
     responder_rand: &[u8],
     initiator_rand: &[u8],
     kem_ss: &[u8; 32],
 ) -> ChannelKeys {
-    let mut hasher = blake3::Hasher::new_derive_key("commx channel secret v3");
-    hasher.update(h);
-    hasher.update(responder_rand);
-    hasher.update(initiator_rand);
-    hasher.update(kem_ss);
-    let secret = Zeroizing::new(*hasher.finalize().as_bytes());
-    let i2r = Zeroizing::new(blake3::derive_key("commx channel i2r v3", &secret[..]));
-    let r2i = Zeroizing::new(blake3::derive_key("commx channel r2i v3", &secret[..]));
-    ChannelKeys { secret, i2r, r2i }
+    derive_keys(&LINK, h, responder_rand, initiator_rand, kem_ss)
 }
 
 #[cfg(test)]
