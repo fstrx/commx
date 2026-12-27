@@ -86,8 +86,9 @@ mod imp {
 mod imp {
     use super::*;
     use std::ffi::c_void;
+    use std::time::{Duration, Instant};
     use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
-    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, ERROR_PIPE_BUSY, HANDLE};
     use windows_sys::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
         SDDL_REVISION_1,
@@ -99,6 +100,9 @@ mod imp {
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
     };
+
+    /// How long to wait for a pipe that's busy with others.
+    const BUSY: Duration = Duration::from_secs(5);
 
     /// TOKEN_USER buffer of a process (its owning account's SID inside).
     fn process_user(process: HANDLE) -> io::Result<Vec<u8>> {
@@ -191,7 +195,20 @@ mod imp {
     }
 
     pub async fn connect(endpoint: &str) -> io::Result<(Reader, Writer)> {
-        let pipe = ClientOptions::new().open(endpoint)?;
+        // One instance of the pipe waits at a time. Between one client and the
+        // next there's a moment without, and that doesn't mean nobody's there.
+        let give_up = Instant::now() + BUSY;
+        let pipe = loop {
+            match ClientOptions::new().open(endpoint) {
+                Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                    if Instant::now() > give_up {
+                        return Err(e);
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                res => break res?,
+            }
+        };
         // Refuse a pipe served by anyone but us (name squatting).
         unsafe {
             use std::os::windows::io::AsRawHandle;
@@ -229,9 +246,11 @@ mod imp {
 
         /// The DACL already limits clients to the current user.
         pub async fn accept(&mut self) -> io::Result<(Reader, Writer)> {
-            self.next.connect().await?;
+            let res = self.next.connect().await;
+            // Also after an error, so the next client gets a pipe that works.
             let fresh = create(&self.name, false)?;
             let connected = std::mem::replace(&mut self.next, fresh);
+            res?;
             let (r, w) = tokio::io::split(connected);
             Ok((Box::new(r), Box::new(w)))
         }
@@ -241,3 +260,46 @@ mod imp {
 #[cfg(windows)]
 pub use imp::same_user_as;
 pub use imp::{connect, Listener};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn everyone_gets_through_even_next_to_those_who_hang_up() {
+        let dir = std::env::temp_dir().join(format!("commx-ipc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let endpoint = default_endpoint(&dir);
+        assert!(connect(&endpoint).await.is_err(), "nobody is there yet");
+        let mut listener = Listener::bind(&endpoint).unwrap();
+        assert!(Listener::bind(&endpoint).is_err(), "one at a time");
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut r, mut w) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    if let Ok(b) = r.read_u8().await {
+                        let _ = w.write_u8(b + 1).await;
+                    }
+                });
+            }
+        });
+        let mut all = Vec::new();
+        for i in 0..40u8 {
+            let endpoint = endpoint.clone();
+            all.push(tokio::spawn(async move {
+                // "Is anyone there?", and then for real right away.
+                drop(connect(&endpoint).await.unwrap());
+                let (mut r, mut w) = connect(&endpoint).await.unwrap();
+                w.write_u8(i).await.unwrap();
+                assert_eq!(r.read_u8().await.unwrap(), i + 1);
+            }));
+        }
+        for t in all {
+            t.await.unwrap();
+        }
+        server.abort();
+        let _ = server.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
