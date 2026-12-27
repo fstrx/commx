@@ -187,9 +187,10 @@ pub(crate) async fn writer_task((mut ctl, mut media, mut bulk): LaneRx, mut w: S
             // Our own limits should have caught this one long before. Losing
             // it is better than losing everyone it was meant for.
             Ok(Err(SendError::TooLarge)) => warn("dropped a message too large to send"),
-            Ok(Err(SendError::Broken(_))) | Err(_) => break,
+            Ok(Err(SendError::Broken(_))) | Err(_) => return,
         }
     }
+    w.close().await;
 }
 
 pub(crate) async fn reader_loop<A: App>(
@@ -203,7 +204,9 @@ pub(crate) async fn reader_loop<A: App>(
     loop {
         tokio::select! {
             // Fires when the Peer is dropped (network ended / member removed).
-            _ = &mut cancel => return,
+            // Closing with something unread resets the connection, and the
+            // last thing we said could be lost with it. So hear them out.
+            _ = &mut cancel => return r.drain().await,
             res = r.recv() => match res {
                 Ok(msg) => {
                     // Fault boundary: whatever a peer sends, a panic while
@@ -245,4 +248,41 @@ pub async fn relay(targets: Targets, msg: Outgoing, wait: Duration) -> Vec<[u8; 
         out.extend(r.ok().flatten());
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::handshake;
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[tokio::test]
+    async fn the_last_message_survives_unread_traffic() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (a, b) = tokio::join!(TcpStream::connect(l.local_addr().unwrap()), l.accept());
+        let (a, b) = (a.unwrap(), b.unwrap().0);
+        let (a, b) = tokio::join!(handshake(Box::new(a), true), handshake(Box::new(b), false));
+        let (mut a, b) = (a.unwrap(), b.unwrap());
+        let (lanes, rxs) = lanes();
+        let (stop, mut stopped) = oneshot::channel();
+        let peer = Peer::new(lanes, stop, None);
+        // Things b never gets to read, arriving before and after it leaves.
+        for _ in 0..50 {
+            a.writer.send(&WireMsg::Heartbeat).await.unwrap();
+        }
+        peer.send(WireMsg::Leave { room_id: [7; 16] });
+        drop(peer);
+        let _ = (&mut stopped).await;
+        tokio::spawn(b.reader.drain());
+        tokio::spawn(writer_task(rxs, b.writer));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for _ in 0..50 {
+            a.writer.send(&WireMsg::Heartbeat).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(matches!(a.reader.recv().await.unwrap(), WireMsg::Leave { .. }));
+        // And then it does close.
+        drop(a.writer);
+        assert!(a.reader.recv().await.is_err());
+    }
 }

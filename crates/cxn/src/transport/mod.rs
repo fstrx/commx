@@ -34,6 +34,8 @@ const TCP_TIMEOUT: Duration = Duration::from_secs(10);
 /// publish its descriptor, so keep retrying for this long.
 const TOR_DIAL_WINDOW: Duration = Duration::from_secs(180);
 const TOR_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a connection we're done with may take to close.
+const LINGER: Duration = Duration::from_secs(2);
 
 enum Mode {
     Tcp { advertise: String },
@@ -412,9 +414,22 @@ impl SecureWriter {
         };
         write_frame(&mut self.io, &out[..n]).await.map_err(SendError::Broken)
     }
+
+    /// Nothing more to say. The other direction stays open.
+    pub async fn close(mut self) {
+        let _ = tokio::time::timeout(LINGER, self.io.shutdown()).await;
+    }
 }
 
 impl SecureReader {
+    /// Throw away what still comes in, until the other end closes too or
+    /// takes too long.
+    pub async fn drain(mut self) {
+        let mut scrap = [0u8; 4096];
+        let all = async { while matches!(self.io.read(&mut scrap).await, Ok(n) if n > 0) {} };
+        let _ = tokio::time::timeout(LINGER, all).await;
+    }
+
     pub async fn recv(&mut self) -> Result<WireMsg> {
         let frame = read_frame(&mut self.io).await?;
         let mut plain = Zeroizing::new(vec![0u8; frame.len()]);
