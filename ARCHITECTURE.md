@@ -41,6 +41,7 @@ Functions are named rather than given line numbers, so search for them
 |---|---|---|
 | [`commx-core`](crates/commx-core/src) | Formats, crypto, identities, the chain, memory hygiene. No I/O; also builds to WebAssembly. | `lib.rs`, then `wire.rs` |
 | [`cxn`](crates/cxn/src) | The network under a room: encrypted links over TCP or Tor, joining, members, keys, the chain, the kill switch. Meant to be useful without commx one day ([CXN.md](CXN.md)). | `app.rs`, then `node.rs` |
+| [`cxn-cli`](crates/cxn-cli/src) | The `cxn` program: a node in the background, commands that talk to it, and the locked browser. | `main.rs`, then `serve.rs` |
 | [`commxd`](crates/commxd/src) | The daemon: messages, files, calls, browser serving, radio handover, the control socket. A library plus a thin `main.rs`. | `lib.rs::run` |
 | [`commx`](crates/commx/src) | Terminal UI (ratatui). Talks to commxd over the control socket. | `main.rs::main` |
 | [`commx-voice`](crates/commx-voice/src) | Audio: mic → Opus → daemon, daemon → jitter buffer → speakers. Shared by the TUI and Android. | `engine.rs` |
@@ -82,13 +83,16 @@ Dependencies point one way: `commx-core` ← everything; `cxn`, `commx-radio` �
    that the host carries and can't read ([CXN.md](CXN.md) §5, §6). `mod.rs` is the
    network's side and the relay, `end.rs` the task at each end, `mux.rs` the
    streams. Not switched on in commx yet.
-10. Pick a feature: messages (`lines.rs`), calls (`call.rs`, `cxn/udp.rs`), files
+10. **[`cxn/src/api.rs`](crates/cxn/src/api.rs)** and
+   [`cxn/src/local/`](crates/cxn/src/local): the API for programs, and the ways in
+   for programs that don't know cxn. commx uses neither.
+11. Pick a feature: messages (`lines.rs`), calls (`call.rs`, `cxn/udp.rs`), files
    (`transfer.rs`, `files.rs`), Tor (`cxn/transport/tor.rs`), browsers (`web.rs` +
    `commx-web`), radio (`radio.rs` + `commx-radio`).
 
 ## Where the two layers meet
 
-`Daemon` (commxd) holds a `cxn::Node`, all behind one lock. cxn owns the tasks
+`Daemon` (commxd) holds a `cxn::engine::Node`, all behind one lock. cxn owns the tasks
 that read from peers. When a message comes in, cxn takes the lock and changes the
 network, and queues an `Event` for everything the chat should know. `pump` then
 hands those to `Daemon::on_event`, in order, before the lock is released. So:
@@ -181,13 +185,14 @@ Read in this order:
 
 ## Trust boundaries (where to look hardest)
 
-Untrusted bytes enter at these points. Each is wrapped in `cxn::supervise::contain`, so
+Untrusted bytes enter at these points. Each is wrapped in `cxn::engine::supervise::contain`, so
 a panic costs at most one room, never the daemon.
 
 | boundary | entry point | what guards it |
 |---|---|---|
 | Network, before auth | `cxn/join.rs::handle_inbound`, `web.rs::sniff` / `read_head` | `cxn/door.rs` (64 connections, 8 per address), handshake timeouts, frame size limits |
 | Tunnels (off in commx) | `cxn/tunnel/mod.rs::on_tunnel` (host), `end.rs` and `mux.rs::on_frame` (ends) | credit and tunnel limits per member, sender's key taken from the link; between the ends: own handshake, signatures, compared member lists |
+| Local ports (not in commx) | `cxn/local/guard.rs`, then `socks.rs`, `web.rs` | the operating system says who owns the other end; only cxn names lead anywhere |
 | Noise channel | `cxn/noise.rs`, `cxn/transport/mod.rs::handshake` | prologue `commx-noise-v4`, exact payload lengths, ML-KEM key validation |
 | Peer messages | `cxn/killswitch.rs::on_wire`, then `Daemon::on_message` | per-member rate limit (`Network::submitted`), signature and chain checks, bounded queues (`Peer::send`) |
 | UDP datagrams | `cxn/udp.rs::on_datagram` → `UdpPath::open` | path id lookup, AEAD, ratchet window |
@@ -201,6 +206,8 @@ a panic costs at most one room, never the daemon.
 |---|---|
 | [`crates/cxn/src/tunnel/tests.rs`](crates/cxn/src/tunnel/tests.rs) | Tunnels: a host that drops, repeats, reorders, replays, forges, impersonates or lies about members; members that ignore limits; random frames. |
 | [`crates/cxn/tests/network.rs`](crates/cxn/tests/network.rs) | Networks with no chat on them, several nodes in one process: one order for all, the kill modes, and the order things are said in when someone leaves. |
+| [`crates/cxn/tests/programs.rs`](crates/cxn/tests/programs.rs) | The API, and ordinary programs on both ends: what gets through, what's refused, and that a cut never looks like the end. |
+| [`crates/cxn-cli/tests/`](crates/cxn-cli/tests) | The real program: the example from CXN.md, over Tor (ignored), as another user (ignored, in CI), and a hostile website in a real browser (ignored, in CI). |
 | [`crates/commxd/tests/rooms.rs`](crates/commxd/tests/rooms.rs) | End to end with real `commxd` processes: kill modes, SIGKILL/SIGSTOP drops, files, calls (UDP and TCP), Tor, IPv6, fault containment, password invites, radio handover. |
 | [`crates/commxd/tests/features.rs`](crates/commxd/tests/features.rs) | Kicks, approval, replies and edits, expiry, reconnecting, photos, aliases. |
 | [`crates/commxd/tests/hostile.rs`](crates/commxd/tests/hostile.rs) | A member who skips every local check (debug-only requests), and strangers at the door. |

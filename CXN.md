@@ -18,12 +18,13 @@ The key words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
 Bob shares the website he's building:
 
 ```
-bob$   cxn new lounge
-       invite: cx1:...
+bob$   cxn new lounge --as bob
+       cx1:...
 bob$   cxn expose 8080 --as web
        web is open to everyone in lounge
 
-alice$ cxn join cx1:...
+alice$ cxn join --as alice
+       Invite: cx1:...
 alice$ cxn open bob.lounge:8080
        (a browser window opens with Bob's site)
 ```
@@ -364,8 +365,10 @@ doesn't send at a constant rate, so when someone plays is visible.
 **Nothing is reachable by default.** A service exists after
 
 ```
-cxn expose <local port> [--udp] [--as <name>] [--port <n>] [--to <alias>]... [--in <network>]
+cxn expose <local port> [--as <name>] [--port <n>] [--to <alias>]... [--in <network>]
 ```
+
+(`--udp` comes with step 5.)
 
 - The target is `127.0.0.1:<local port>`. Pointing it at another machine MUST
   need a separate, explicit flag, since it opens part of the user's LAN.
@@ -407,38 +410,23 @@ Installing a certificate authority of our own would fix that and be able to
 fake every website, so cxn MUST NOT.
 
 It isn't needed. Browsers trust `http://` on names ending in `.localhost`,
-because that traffic never leaves the machine. So a small gateway listens
-there and puts requests into the tunnel, which does the encrypting:
+because that traffic never leaves the machine. So `cxn open` starts a browser
+that sends everything to a small proxy in the node, which puts requests for such
+names into the tunnel, where they're encrypted:
 
 ```
-bob.lounge port 80      http://bob--lounge.localhost:4781/
-bob.lounge port 8080    http://8080.bob--lounge.localhost:4781/
+bob.lounge port 80      http://bob--lounge.localhost/
+bob.lounge port 8080    http://bob--lounge.localhost:8080/
 ```
 
-It's an honest use of that rule: browser to gateway stays on the machine, and
+It's an honest use of that rule: browser to proxy stays on the machine, and
 from there it's encrypted to Bob's node.
 
 **Names.** `<alias>--<network>` is one label on purpose. Browsers let sites
 under a common parent share cookies, and `bob.lounge` and `alice.lounge` have
-one: Alice's page could plant cookies in Bob's. A network label used here MUST
-NOT contain `--`; the split is at the last one. If the result is over 63
-characters, the member's key address is the label.
-
-**Getting in.** The gateway answers only a browser that `cxn open` started:
-
-1. `cxn open` writes a page to a private file and opens that. The page leads to
-   the site with a code that works once, within 30 s. The code MUST NOT be on
-   a command line, where other users of the machine could see it.
-2. The gateway trades it for a cookie: random, `HttpOnly`, `SameSite=Strict`,
-   for that one name, and dead when the network ends. It answers with a page
-   that moves on by itself; a redirect could arrive without the cookie.
-3. Requests without the cookie are refused, and so is any `Host` that isn't a
-   name of the form above.
-4. The gateway MUST strip its cookie before passing a request on, and drop any
-   attempt by the site to set one of that name.
-
-This keeps out other users of the machine, and pages from other sites that try
-to send requests to Bob's.
+one: Alice's page could plant cookies in Bob's. A network's local name MUST NOT
+contain `--`; the split is at the last one. A member without a name (§4) has the
+label of their key address instead.
 
 **The locked browser.** Bob's page now counts as local, and local pages may
 talk to other things on Alice's machine: her own development servers, a
@@ -446,26 +434,44 @@ database's admin page. Browsers ask before a page from the internet does that,
 but not before one from `localhost`. So `cxn open` MUST start a browser
 
 - with a temporary profile, deleted afterwards with its cache and history,
-- that sends **everything**, `localhost` included, through a cxn proxy which
-  refuses all but the gateway's names,
-- with WebRTC unable to go around that proxy.
+- that sends **everything**, `localhost` included, through the proxy, which
+  refuses all but members' names,
+- with WebRTC and QUIC unable to go around that proxy.
 
 The page then reaches cxn sites and nothing else: not Alice's machine, not her
 LAN, and not the internet, where it could have reported her IP address. Sites
-that load fonts or scripts from elsewhere will break. `--allow-internet` lifts
-that, with a warning. Nothing lifts the ban on the rest of `localhost`.
+that load fonts or scripts from elsewhere will break. Letting the internet in
+(`--allow-internet`) isn't built yet; it MUST NOT lift the ban on the rest of
+`localhost` or on the LAN, nor go around Tor.
 
-If no browser can be started that way, `cxn open` MUST fail and say so.
+If no browser can be started that way, `cxn open` MUST fail and say so. A
+browser that ignores the settings shows nothing, since members' sites exist only
+behind the proxy.
 
-The gateway listens on `127.0.0.1` and `::1`, since systems differ in which
-one they try. If something else has port 4781, it takes another one.
+**The proxy.**
+
+- It lets in only programs of the same user (§8.4), without exceptions.
+- It MUST refuse requests that aren't written for a proxy. A page in Alice's
+  ordinary browser can guess the port, but can only send the ordinary kind.
+- One connection is for one request. Nothing the browser sends after it may
+  reach that site, and the browser MUST be told to close: otherwise a site could
+  read what's meant for another one, or answer for it.
+- Heads that could be read in more than one way (stray line ends, folded lines,
+  two lengths) MUST be refused.
+- `CONNECT` leads to the same names, for WebSockets.
+- The site's name SHOULD NOT be on the browser's command line, where other users
+  of the machine see it. The browser starts at `http://cxn.localhost/`, which
+  leads there.
+
+Until 2026-12-27 this section had a gateway on a fixed port, with a one-time
+code and a cookie to keep other pages out. With a browser that uses a proxy
+anyway, both are unnecessary.
 
 ### 8.2 Any other program
 
 `cxn map` opens a local port that leads to one service of one member. It works
 for anything that lets you type an address: a game, an SSH client, a database
-tool. With `--udp` it carries datagrams. It ends with the network, or with
-Ctrl-C.
+tool. It ends with the network, or with Ctrl-C. (`--udp` comes with step 5.)
 
 ### 8.3 SOCKS5
 
@@ -488,7 +494,7 @@ notice, because the check needs nothing from them:
 1. When a connection comes in, the node asks the operating system who owns the
    other end: `/proc/net/tcp` and `/proc/net/udp` on Linux, the user's own
    process list on macOS, the TCP and UDP tables on Windows. The same user is
-   let in.
+   let in. A socket whose program is gone has no owner, whatever the table says.
 2. Otherwise a SOCKS5 user name and password (RFC 1929) is accepted; `cxn env`
    prints one, fresh for each run.
 3. Anyone else is refused. If the owner can't be determined, that's a refusal
@@ -504,32 +510,30 @@ socket.
 The crate is `cxn`. The aim is that a small program needs only this much:
 
 ```rust
-let node = cxn::Node::builder().identity(id).tor(false).start().await?;
-let net = node.join("cx1:...").await?;
+let node = Node::builder().start().await?;
+let net = node.join(Identity::generate("alice"), "cx1:...").await?;
 
 // call someone
 let mut s = net.connect("bob", 8080).await?;      // AsyncRead + AsyncWrite
 
 // be called
-let mut l = net.listen(7000).await?;
-while let Some((stream, who)) = l.accept().await { /* who: a verified key */ }
-
-// fast and lossy: a game, a call
-let mut d = net.datagrams(27015, Life::Ms100).await?;
-d.send_to("bob", 27015, &position).await?;
+let mut l = net.listen(7000)?;
+while let Some(stream) = l.accept().await { /* stream.peer(): a verified key */ }
 
 // the network is gone, and why
 let reason = net.ended().await;
 ```
 
-- `who` is always the key from §5.2, never something the peer merely said.
+`expose`, `forward`, `socks` and `web` do what the commands of §7 and §8 do.
+Datagrams (`net.datagrams(27015, Life::Ms100)`) come with step 5.
+
+- `peer()` is always the key from §5.2, never something the peer merely said.
 - When a network ends, every stream of it fails at once with that reason.
 - Keys stay in locked memory (`secmem`, **[exists]**).
 - The library MUST NOT write to disk unless asked to.
 
-commx then becomes a user of `cxn`: it keeps messages, files, calls and the
-interface, and loses its networking code. That's the test of whether the API is
-any good.
+commx uses the same crate one level down, through `cxn::engine`: its messages
+are part of the network's log, so it has to share a lock with it.
 
 ### 9.1 From C, and so from everything else
 
@@ -571,7 +575,7 @@ and not require callers to implement traits.
 | A member | reach what others exposed to them; attack those programs | reach anything else, or learn that it exists |
 | A removed member | keep what they already received | open or keep tunnels: they end with the membership |
 | A member's website, in the locked browser | talk to its own server and other cxn sites | reach the viewer's machine, LAN or the internet |
-| A website in your normal browser | try to send requests to the local ports | get past the cookie (§8.1) |
+| A website in your normal browser | try to send requests to the local ports | get an answer from the browser's proxy (§8.1) or SOCKS5; what you `cxn map` is an ordinary local port to it |
 | Another user of the machine | see that cxn is running | use its ports (§8.4) |
 
 - **Over Tor**, members and host don't learn each other's IP address. The
@@ -626,11 +630,14 @@ Each step is useful if the next one never happens.
 2. **Tunnels and streams. Done.** §5 and §6, with a hostile-host test: a host
    that reorders, drops, replays, swaps `peer`, sits in the middle or lies about
    the member list gets nothing but a closed tunnel and a warning
-   (`crates/cxn/src/tunnel/tests.rs`). `cxn::connect` and `Node::listen` open
+   (`crates/cxn/src/tunnel/tests.rs`). `engine::connect` and `Node::listen` open
    and take streams. They're off until a program calls `Node::allow_tunnels`,
    and commx doesn't, since it has no use for them before step 3.
-3. **Getting programs in** (§7, §8). Done when the example in §1 works on two
-   machines, also over Tor, and a second user on one of them can't use it.
+3. **Getting programs in. Built** (§7, §8, §9), in `crates/cxn/src/local/` and
+   `crates/cxn-cli`. Tested with the real program: the example in §1 between two
+   nodes on one machine, also over the real Tor network, and a hostile website
+   in Chrome and Firefox on macOS, which got nowhere. Done when it has also
+   run between two machines, and CI has seen a second user being refused.
 4. **Direct links.** Two members connect without the host. Part of 1.0: without
    it, every byte costs the host twice.
    - On a direct network, both have to agree, since it shows them each other's
@@ -658,7 +665,7 @@ Decided on 2026-12-27:
 | id | question | decision |
 |---|---|---|
 | C1 | `.cxn` or `.cxn.alt` | Both (§4). |
-| C2 | HTTPS | Not needed: a gateway on `.localhost` gets the same browser features without a certificate (§8.1). |
+| C2 | HTTPS | Not needed: names in `.localhost` get the same browser features without a certificate (§8.1). |
 | C3 | Other users of the machine | Privacy first: refused by default, with a check most programs don't notice (§8.4). |
 | C4 | The host as bottleneck | Direct links are part of 1.0 (step 4). The host stays a single point of failure; see C8. |
 | C5 | The host's word on names | Members compare lists in every new tunnel (§5.4). |
@@ -681,7 +688,7 @@ Still open:
 |---|---|
 | OPEN-C8 | **When the host leaves, the network ends.** Direct links don't change that: the host still does the joining, the ordering and the kill switch. For commx that's the point. A network might want `cxn handover bob`: the host signs its role over to a member who is present and agrees. Automatic takeover stays out, since "the host vanished" must keep meaning something. |
 | OPEN-C9 | **Who lied?** When two member lists differ (§5.4), nothing proves whose is false. Signed greetings might. |
-| OPEN-C10 | **Browsers.** The gateway idea is tested by hand in Chrome 159 and Firefox 160 on macOS, and the locked profile in Chrome only. Safari is said to find `*.localhost` names from macOS 26 on. Keeping WebRTC inside the proxy is untested everywhere. |
+| OPEN-C10 | **Browsers.** The lock is tested in Chrome 159 and Firefox 160 on macOS (`crates/cxn-cli/tests/locked.rs`): HTTP, WebSockets, WebRTC and QUIC to this machine and its LAN address all stay inside. Other browsers built on Chrome should behave the same, untested. Safari can't be locked. Browsers installed as snaps can't read the profile, and so show nothing. |
 
 ## 14. Prior art
 
