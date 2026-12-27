@@ -39,10 +39,15 @@ pub fn install_panic_hook() {
     }));
 }
 
+/// It panicked. That's all anyone gets to know: the payload could hold
+/// anything.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Panicked;
+
 /// Run `f`, converting a panic into `Err`. The caller decides what fault
 /// domain to sacrifice (usually: nuke the room `f` was working on).
-pub fn contain<T>(f: impl FnOnce() -> T) -> Result<T, ()> {
-    catch_unwind(AssertUnwindSafe(f)).map_err(|_| ())
+pub fn contain<T>(f: impl FnOnce() -> T) -> Result<T, Panicked> {
+    catch_unwind(AssertUnwindSafe(f)).map_err(|_| Panicked)
 }
 
 /// Keep a long-lived service loop running: if it panics or returns, log and

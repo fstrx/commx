@@ -6,17 +6,35 @@
 //! nothing about chat. See `CXN.md` for where it's going: nothing here is
 //! stable yet.
 
-pub mod door;
+mod admit;
+mod app;
+mod door;
+mod join;
+mod killswitch;
+mod link;
 mod log;
-pub mod sleep;
+mod network;
+mod node;
+mod sleep;
 pub mod supervise;
 pub mod transport;
+mod udp;
 
+pub use admit::PW_MAX_FAILS;
+pub use app::{lock, pump, App, Event, PeerKind, Shared, Submission};
+pub use join::join;
+pub use link::{relay, Outgoing, Targets};
 pub use log::set_log;
+pub use network::{mono_ms, Network, Presence};
+pub use node::{serve_onion, start, Node};
 
 /// Failures a program may want to put in its own words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Problem {
     #[error("that's an onion address, and Tor is off")]
     NeedsTor,
+    #[error("the network is locked")]
+    Locked,
+    #[error("that's you")]
+    Yourself,
 }

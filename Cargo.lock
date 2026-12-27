@@ -651,16 +651,13 @@ dependencies = [
  "rand 0.8.8",
  "rcgen",
  "rustls",
- "serde",
  "serde_json",
  "sha1",
  "sha2 0.11.0",
- "snow",
  "tokio",
  "tokio-rustls",
  "unicode-security",
  "windows-sys 0.59.0",
- "x25519-dalek",
  "zeroize",
 ]
 

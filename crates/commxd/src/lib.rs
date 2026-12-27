@@ -4,17 +4,14 @@
 //! difference is how the UI connects ([`Control`]): a private unix socket /
 //! named pipe on desktop, an in-process pipe on Android.
 
-mod admit;
 mod call;
 mod files;
 mod ipc_server;
-mod killswitch;
 mod lines;
-mod net;
 mod power;
 mod radio;
 mod state;
-mod udp;
+mod transfer;
 mod web;
 
 pub use files::hand_over;
@@ -179,9 +176,8 @@ pub async fn run(cfg: Config, control: Control, shutdown: impl Future<Output = (
         }
     };
 
-    let (lost_tx, mut lost_rx) = mpsc::unbounded_channel();
     let shared: Shared =
-        Arc::new(Mutex::new(Daemon::new(data_dir, transport.clone(), cfg.keep_awake, lost_tx)));
+        Arc::new(Mutex::new(Daemon::new(data_dir, transport.clone(), cfg.keep_awake)));
     let web = match cfg.web_dir.clone() {
         Some(dir) => {
             let tls =
@@ -200,9 +196,10 @@ pub async fn run(cfg: Config, control: Control, shutdown: impl Future<Output = (
     };
     lock(&shared).web_files = Arc::new(web);
     // Voice fast path, direct mode only: Tor mode must never open UDP.
+    let mut udp = None;
     if let (Some(bound), false) = (bound, cfg.no_udp) {
         match tokio::net::UdpSocket::bind(bound).await {
-            Ok(sock) => lock(&shared).udp_out = Some(udp::start(shared.clone(), sock)),
+            Ok(sock) => udp = Some(sock),
             Err(e) => eprintln!("udp {bound} unavailable ({e}); voice will use tcp"),
         }
     }
@@ -212,46 +209,18 @@ pub async fn run(cfg: Config, control: Control, shutdown: impl Future<Output = (
     }
     eprintln!("commxd up: {}", transport.label());
 
-    // Core service loops run supervised: if one dies it's restarted, and the
-    // daemon (with every room on it) keeps going. See supervise.rs.
-    if let Some(tcp) = tcp {
-        let (shared, transport) = (shared.clone(), transport.clone());
-        let tcp = Arc::new(tcp);
-        supervise::supervise("peer listener", move || {
-            net::accept_loop(shared.clone(), transport.clone(), tcp.clone(), None)
-        });
-    }
-    {
-        let (shared, transport) = (shared.clone(), transport.clone());
-        tokio::spawn(async move {
-            while let Some(id) = lost_rx.recv().await {
-                tokio::spawn(net::reconnect(shared.clone(), transport.clone(), id));
-            }
-        });
-    }
-    {
-        let (shared, transport) = (shared.clone(), transport.clone());
-        supervise::supervise("control channel", move || {
-            ipc_server::serve(shared.clone(), transport.clone(), control.clone())
-        });
-    }
+    // Peers, reconnecting and the kill switch; then the clients.
+    cxn::start(&shared, tcp, udp);
     {
         let shared = shared.clone();
-        supervise::supervise("kill-switch ticker", move || {
-            let shared = shared.clone();
-            async move {
-                let mut t = tokio::time::interval(Duration::from_secs(1));
-                loop {
-                    t.tick().await;
-                    lock(&shared).tick();
-                }
-            }
+        supervise::supervise("control channel", move || {
+            ipc_server::serve(shared.clone(), transport.clone(), control.clone())
         });
     }
 
     shutdown.await;
     // Going down is a node drop: take our rooms with us, loudly.
-    lock(&shared).nuke_all("node shut down");
+    lock(&shared).change(|n| n.end_all("node shut down"));
     tokio::time::sleep(Duration::from_millis(300)).await;
     Ok(())
 }

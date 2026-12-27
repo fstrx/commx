@@ -1,0 +1,248 @@
+//! One live link to a peer: its queues, and the tasks that move its frames.
+
+use commx_core::wire::WireMsg;
+use commx_core::RoomId;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::app::{with, App, PeerKind, Shared};
+use crate::log::warn;
+use crate::supervise::Panicked;
+use crate::transport::{SecureReader, SecureWriter, SendError};
+use crate::udp::UdpPath;
+
+/// Outbound frames queued per connection before the peer counts as dead.
+const PEER_QUEUE: usize = 512;
+/// Bulk frames (file chunks) queued per connection (~2 MiB).
+const BULK_QUEUE: usize = 64;
+/// Voice frames queued per connection (~320 ms); late ones are dropped.
+const MEDIA_QUEUE: usize = 16;
+/// Member message rate limit: sustained per second, and burst.
+const SUBMIT_RATE: f64 = 5.0;
+const SUBMIT_BURST: f64 = 20.0;
+/// Same for the small messages outside the log (joining and leaving calls).
+const NOTICE_RATE: f64 = 1.0;
+const NOTICE_BURST: f64 = 10.0;
+/// Longest one frame may take to leave. A peer that stopped reading is gone.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A message on its way out. Shared, so sending one block to fifty members
+/// doesn't copy it fifty times.
+pub type Outgoing = Arc<WireMsg>;
+/// Who to send something to, and the queue that leads there.
+pub type Targets = Vec<([u8; 32], mpsc::Sender<Outgoing>)>;
+
+/// Sending halves of a connection's three priority lanes.
+pub(crate) struct Lanes {
+    ctl: mpsc::Sender<Outgoing>,
+    bulk: mpsc::Sender<Outgoing>,
+    media: mpsc::Sender<Outgoing>,
+}
+
+impl Lanes {
+    pub(crate) fn ctl(&self) -> mpsc::Sender<Outgoing> {
+        self.ctl.clone()
+    }
+}
+
+/// Receiving halves for the writer: (control, media, bulk).
+pub(crate) type LaneRx =
+    (mpsc::Receiver<Outgoing>, mpsc::Receiver<Outgoing>, mpsc::Receiver<Outgoing>);
+
+/// The three lanes of one connection: senders for the Peer, receivers for the writer.
+pub(crate) fn lanes() -> (Lanes, LaneRx) {
+    let (ctl, ctl_rx) = mpsc::channel(PEER_QUEUE);
+    let (bulk, bulk_rx) = mpsc::channel(BULK_QUEUE);
+    let (media, media_rx) = mpsc::channel(MEDIA_QUEUE);
+    (Lanes { ctl, bulk, media }, (ctl_rx, media_rx, bulk_rx))
+}
+
+/// One live connection. Dropping it closes the channel: the writer drains and
+/// exits, and the dropped cancel sender stops the reader.
+pub(crate) struct Peer {
+    /// Tells this connection from an earlier one of the same member.
+    pub conn: u64,
+    tx: mpsc::Sender<Outgoing>,
+    /// File chunks: awaited (backpressure) instead of try_send.
+    bulk: mpsc::Sender<Outgoing>,
+    /// Voice: try_send, and a full queue just drops the frame (it'd be late).
+    media: mpsc::Sender<Outgoing>,
+    pub last_seen: Instant,
+    overflowed: AtomicBool,
+    pub submits: Bucket,
+    pub notices: Bucket,
+    /// UDP fast path for voice (direct-TCP mode only).
+    pub udp: Option<Box<UdpPath>>,
+    _cancel: oneshot::Sender<()>,
+}
+
+impl Peer {
+    pub fn new(lanes: Lanes, cancel: oneshot::Sender<()>, udp: Option<UdpPath>) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let Lanes { ctl: tx, bulk, media } = lanes;
+        Self {
+            conn: NEXT.fetch_add(1, Ordering::Relaxed),
+            tx,
+            bulk,
+            media,
+            last_seen: Instant::now(),
+            overflowed: AtomicBool::new(false),
+            submits: Bucket::new(SUBMIT_RATE, SUBMIT_BURST),
+            notices: Bucket::new(NOTICE_RATE, NOTICE_BURST),
+            udp: udp.map(Box::new),
+            _cancel: cancel,
+        }
+    }
+
+    /// Stands in while there's no connection: whatever is sent goes nowhere.
+    pub fn dead(last_seen: Instant) -> Self {
+        let lane = || mpsc::channel(1).0;
+        let lanes = Lanes { ctl: lane(), bulk: lane(), media: lane() };
+        let mut p = Self::new(lanes, oneshot::channel().0, None);
+        p.last_seen = last_seen;
+        p
+    }
+
+    /// Never blocks. A peer that can't keep up is flagged and dropped on the
+    /// next tick instead of growing memory without bound.
+    pub fn send(&self, msg: impl Into<Outgoing>) {
+        if self.tx.try_send(msg.into()).is_err() {
+            self.overflowed.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Voice: UDP when that path is live, else the TCP media lane.
+    pub fn send_media(&self, msg: Outgoing) {
+        if self.udp.as_ref().is_some_and(|u| u.send_voice(&msg)) {
+            return;
+        }
+        let _ = self.media.try_send(msg);
+    }
+
+    /// Voice path in use: "udp" when the fast path is live, else "tcp".
+    pub fn link(&self) -> &'static str {
+        match &self.udp {
+            Some(u) if u.fresh() => "udp",
+            _ => "tcp",
+        }
+    }
+
+    pub fn bulk(&self) -> mpsc::Sender<Outgoing> {
+        self.bulk.clone()
+    }
+
+    /// The control lane itself, to use after this peer is gone.
+    pub fn sender(&self) -> mpsc::Sender<Outgoing> {
+        self.tx.clone()
+    }
+
+    pub fn overflowed(&self) -> bool {
+        self.overflowed.load(Ordering::Relaxed)
+    }
+}
+
+/// Token bucket for what members may ask of the host.
+pub(crate) struct Bucket {
+    rate: f64,
+    burst: f64,
+    tokens: f64,
+    refilled: Instant,
+}
+
+impl Bucket {
+    fn new(rate: f64, burst: f64) -> Self {
+        Self { rate, burst, tokens: burst, refilled: Instant::now() }
+    }
+
+    pub fn take(&mut self) -> bool {
+        let now = Instant::now();
+        let refill = now.duration_since(self.refilled).as_secs_f64() * self.rate;
+        self.tokens = (self.tokens + refill).min(self.burst);
+        self.refilled = now;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Control frames first, then voice, then file chunks.
+pub(crate) async fn writer_task((mut ctl, mut media, mut bulk): LaneRx, mut w: SecureWriter) {
+    loop {
+        let msg = tokio::select! {
+            biased;
+            m = ctl.recv() => match m {
+                Some(m) => m,
+                None => break,
+            },
+            Some(m) = media.recv() => m,
+            Some(m) = bulk.recv() => m,
+        };
+        match tokio::time::timeout(WRITE_TIMEOUT, w.send(&msg)).await {
+            Ok(Ok(())) => {}
+            // Our own limits should have caught this one long before. Losing
+            // it is better than losing everyone it was meant for.
+            Ok(Err(SendError::TooLarge)) => warn("dropped a message too large to send"),
+            Ok(Err(SendError::Broken(_))) | Err(_) => break,
+        }
+    }
+}
+
+pub(crate) async fn reader_loop<A: App>(
+    shared: Shared<A>,
+    mut r: SecureReader,
+    mut cancel: oneshot::Receiver<()>,
+    id: RoomId,
+    from: PeerKind,
+    conn: u64,
+) {
+    loop {
+        tokio::select! {
+            // Fires when the Peer is dropped (network ended / member removed).
+            _ = &mut cancel => return,
+            res = r.recv() => match res {
+                Ok(msg) => {
+                    // Fault boundary: whatever a peer sends, a panic while
+                    // handling it costs at most this network, never the node.
+                    let work = with(&shared, Some(&id), |a| {
+                        let theirs = a.node().on_wire(id, from, msg)?;
+                        a.on_message(id, from, theirs)
+                    });
+                    match work {
+                        Ok(Some(w)) => A::work(&shared, id, from, w).await,
+                        Ok(None) => {}
+                        Err(Panicked) => return,
+                    }
+                }
+                Err(_) => {
+                    let _ = with(&shared, Some(&id), |a| a.node().connection_lost(id, from, conn));
+                    return;
+                }
+            },
+        }
+    }
+}
+
+/// Hand a bulk message to everyone at once. Returns who couldn't take it in
+/// time.
+pub async fn relay(targets: Targets, msg: Outgoing, wait: Duration) -> Vec<[u8; 32]> {
+    let mut slow = tokio::task::JoinSet::new();
+    for (pk, tx) in targets {
+        // Usually there's room; only wait for those without.
+        if let Err(mpsc::error::TrySendError::Full(m)) = tx.try_send(msg.clone()) {
+            slow.spawn(async move {
+                let late = tokio::time::timeout(wait, tx.send(m)).await.is_err();
+                late.then_some(pk)
+            });
+        }
+    }
+    let mut out = Vec::new();
+    while let Some(r) = slow.join_next().await {
+        out.extend(r.ok().flatten());
+    }
+    out
+}

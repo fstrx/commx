@@ -2,7 +2,7 @@
 
 use anyhow::{anyhow, bail, Result};
 use commx_core::identity::Identity;
-use commx_core::invite::{password_key, MIN_PASSWORD_CHARS};
+use commx_core::invite::{password_key, Invite, MIN_PASSWORD_CHARS};
 use commx_core::ipc::{history_pages, IpcEvent, IpcRequest};
 use commx_core::local_ipc::{Listener, Reader, Writer};
 use commx_core::secmem::ZLines;
@@ -17,8 +17,8 @@ use unicode_security::MixedScript;
 use zeroize::Zeroizing;
 
 use crate::files::{take_handed, FileState};
-use crate::net;
-use crate::state::{lock, Events, Room, Shared};
+use crate::state::{lock, Room, Shared};
+use crate::transfer::send_file;
 use cxn::supervise::io_backoff;
 use cxn::transport::{Endpoint, Transport};
 
@@ -154,6 +154,8 @@ fn explain(e: &anyhow::Error) -> String {
         Some(cxn::Problem::NeedsTor) => {
             "that invite is an onion address; start commxd with --tor".into()
         }
+        Some(cxn::Problem::Locked) => "the room is locked (/room open first)".into(),
+        Some(cxn::Problem::Yourself) => "that's you; /nuke ends the room".into(),
         None => format!("{e:#}"),
     }
 }
@@ -173,7 +175,7 @@ async fn run(
         Ok(r) => r,
         Err(_) => {
             if let Some(id) = room {
-                lock(shared).contained_fault(&id);
+                lock(shared).change(|n| n.fault(&id));
             }
             Err(anyhow!("internal error (contained)"))
         }
@@ -221,9 +223,9 @@ fn save_path(dest: &std::path::Path, name: &str) -> Result<std::path::PathBuf> {
 /// `http://<room addr>/#<invite>`: the invite rides in the fragment, which
 /// browsers never send to any server.
 fn web_link(d: &crate::state::Daemon, id: &RoomId, code: &str) -> Option<String> {
-    let room = d.rooms.get(id)?;
+    let net = d.node().network(id)?;
     let web = d.web.as_ref()?;
-    Some(format!("{}://{}/#{code}", if web.https { "https" } else { "http" }, room.addr))
+    Some(format!("{}://{}/#{code}", if web.https { "https" } else { "http" }, net.addr()))
 }
 
 fn web_cert(d: &crate::state::Daemon) -> Option<String> {
@@ -239,15 +241,27 @@ fn ok(tx: &mpsc::UnboundedSender<IpcEvent>, msg: impl Into<String>) {
 }
 
 /// Do something in a room.
-fn in_room<T>(
-    shared: &Shared,
-    room_id: &str,
-    f: impl FnOnce(&mut Room, &Events) -> Result<T>,
-) -> Result<T> {
+fn in_room<T>(shared: &Shared, room_id: &str, f: impl FnOnce(&mut Room) -> Result<T>) -> Result<T> {
     let id = room_arg(room_id)?;
-    let mut d = lock(shared);
-    let ev = d.events.clone();
-    f(d.rooms.get_mut(&id).ok_or_else(|| anyhow!("no such room"))?, &ev)
+    lock(shared).in_room(&id, f)
+}
+
+/// Hand someone the invite they asked for.
+fn show_invite(
+    d: &crate::state::Daemon,
+    id: &RoomId,
+    code: String,
+    reusable: bool,
+    tx: &mpsc::UnboundedSender<IpcEvent>,
+) {
+    let _ = tx.send(IpcEvent::InviteCode {
+        room_id: room_id_hex(id),
+        name: d.node().network(id).map(|n| n.config().name.clone()).unwrap_or_default(),
+        web_link: web_link(d, id, &code),
+        code,
+        web_cert: web_cert(d),
+        reusable,
+    });
 }
 
 /// `/doctor`: what might be wrong here. Asks nobody outside this machine.
@@ -271,7 +285,7 @@ async fn doctor(shared: &Shared, transport: &Transport) -> Vec<(bool, String)> {
                 format!("invites point at {addr}, but it doesn't answer even from here (--advertise wrong, or a firewall?)")
             },
         );
-        let udp = lock(shared).udp_out.is_some();
+        let udp = lock(shared).node().has_udp();
         say(udp, if udp { "voice can use udp" } else { "no udp: voice uses tcp" }.into());
     }
     let locked = !commx_core::secmem::memory_lock_failed();
@@ -288,8 +302,8 @@ async fn doctor(shared: &Shared, transport: &Transport) -> Vec<(bool, String)> {
     let disk = std::fs::write(&probe, b"").and_then(|()| std::fs::remove_file(&probe));
     say(disk.is_ok(), format!("data folder {} is writable", d.data_dir.display()));
     // Without asking a time server, other people's clocks are the only hint.
-    let odd = d.rooms.values().map(|r| r.lines.odd_clocks()).max().unwrap_or(0);
-    let all = d.rooms.values().map(|r| r.members.len().saturating_sub(1)).max().unwrap_or(0);
+    let odd = d.rooms().map(|(_, c)| c.lines.odd_clocks()).max().unwrap_or(0);
+    let all = d.rooms().map(|(n, _)| n.members().len().saturating_sub(1)).max().unwrap_or(0);
     let clock_ok = odd == 0 || odd * 2 < all;
     say(
         clock_ok,
@@ -435,74 +449,57 @@ async fn handle(
                     return Err(e);
                 }
             };
-            if let (Some(o), Some(room)) = (onion, d.rooms.get_mut(&id)) {
-                room.onion = Some(o.id);
-                room.onion_key = o.client_key;
-                // The listener lives exactly as long as the room.
-                let (alive, gone) = tokio::sync::oneshot::channel::<()>();
-                room.listener = Some(alive);
-                let accept = net::accept_loop(
-                    shared.clone(),
-                    transport.clone(),
-                    Arc::new(o.listener),
-                    Some(id),
-                );
-                tokio::spawn(async move {
-                    tokio::select! {
-                        _ = accept => {}
-                        _ = gone => {}
-                    }
-                });
+            if let Some(onion) = onion {
+                d.change(|n| cxn::serve_onion(shared, n, &id, onion));
             }
             if transport.is_tor() {
                 ok(tx, "onion address publishing; friends may need ~1 min before /join connects");
             }
-            let code = d.make_invite(&id, None, None)?;
-            let web_link = web_link(&d, &id, &code);
-            let _ = tx.send(IpcEvent::InviteCode {
-                room_id: room_id_hex(&id),
-                name,
-                code,
-                web_link,
-                web_cert: web_cert(&d),
-                reusable: false,
-            });
+            let code = d.change(|n| n.make_invite(&id, None, None))?;
+            show_invite(&d, &id, code, false, tx);
         }
         IpcRequest::Kick { room_id, name, ban } => {
-            lock(shared).kick(&room_arg(&room_id)?, &name, ban)?;
+            let id = room_arg(&room_id)?;
+            lock(shared).change(|n| n.kick(&id, &name, ban))?;
             ok(tx, format!("{name} is out{}", if ban { " and can't come back" } else { "" }));
         }
         IpcRequest::Lock { room_id, locked } => {
-            lock(shared).set_locked(&room_arg(&room_id)?, locked)?;
+            let id = room_arg(&room_id)?;
+            let mut d = lock(shared);
+            d.change(|n| n.set_locked(&id, locked))?;
+            d.room(&id, |r| {
+                r.system(if locked { "🔒 no more joins" } else { "🔓 joins are open again" });
+                r.emit();
+            });
         }
         IpcRequest::Approve { room_id, name, allow } => {
-            let msg = lock(shared).approve(&room_arg(&room_id)?, &name, allow)?;
-            ok(tx, msg);
+            let id = room_arg(&room_id)?;
+            let fp = lock(shared).change(|n| n.answer(&id, &name, allow))?;
+            ok(tx, format!("{} {name} [{fp}]", if allow { "let in" } else { "turned away" }));
         }
         IpcRequest::Who { room_id } => {
-            let id = room_arg(&room_id)?;
-            let list = lock(shared).rooms.get(&id).ok_or_else(|| anyhow!("no such room"))?.who();
+            let list = in_room(shared, &room_id, |r| Ok(r.who()))?;
             let _ = tx.send(IpcEvent::Who { room_id, list });
         }
         IpcRequest::Verify { room_id, name, confirm } => {
-            let id = room_arg(&room_id)?;
-            let mut d = lock(shared);
-            let room = d.rooms.get_mut(&id).ok_or_else(|| anyhow!("no such room"))?;
-            let m = room
-                .members
-                .iter()
-                .find(|m| m.name == name)
-                .ok_or_else(|| anyhow!("no member called '{name}'"))?;
-            let me = room.me.public();
-            if m.id == me {
-                bail!("that's you");
-            }
-            let number = commx_core::safety::safety_number(&me, &m.id);
-            let pk = m.id.sign_pk;
-            if confirm {
-                room.verified.insert(pk);
-            }
-            let verified = room.verified.contains(&pk);
+            let (number, verified) = in_room(shared, &room_id, |r| {
+                let m = r
+                    .net
+                    .members()
+                    .iter()
+                    .find(|m| m.name == name)
+                    .ok_or_else(|| anyhow!("no member called '{name}'"))?;
+                let me = r.net.me().public();
+                if m.id == me {
+                    bail!("that's you");
+                }
+                let number = commx_core::safety::safety_number(&me, &m.id);
+                let pk = m.id.sign_pk;
+                if confirm {
+                    r.chat.verified.insert(pk);
+                }
+                Ok((number, r.chat.verified.contains(&pk)))
+            })?;
             let _ = tx.send(IpcEvent::Verify { room_id, name, number, verified });
         }
         IpcRequest::Doctor => {
@@ -512,17 +509,9 @@ async fn handle(
         IpcRequest::Invite { room_id, ttl_secs, uses } => {
             let id = room_arg(&room_id)?;
             let mut d = lock(shared);
-            let code = d.make_invite(&id, ttl_secs.map(Duration::from_secs), uses)?;
-            let name = d.rooms[&id].cfg.name.clone();
-            let web_link = web_link(&d, &id, &code);
-            let _ = tx.send(IpcEvent::InviteCode {
-                room_id,
-                name,
-                code,
-                web_link,
-                web_cert: web_cert(&d),
-                reusable: false,
-            });
+            let ttl = ttl_secs.map(Duration::from_secs);
+            let code = d.change(|n| n.make_invite(&id, ttl, uses))?;
+            show_invite(&d, &id, code, false, tx);
         }
         IpcRequest::InvitePassword { room_id, password } => {
             let id = room_arg(&room_id)?;
@@ -530,71 +519,74 @@ async fn handle(
             if password.chars().count() < MIN_PASSWORD_CHARS {
                 bail!("invite password must be at least {MIN_PASSWORD_CHARS} characters");
             }
-            lock(shared).can_pw_invite(&id)?;
+            lock(shared).node().can_pw_invite(&id)?;
             let mut token = [0u8; 16];
             OsRng.fill_bytes(&mut token);
             let key =
                 tokio::task::spawn_blocking(move || password_key(&password, &id, &token)).await??;
             let mut d = lock(shared);
-            let code = d.install_pw_invite(&id, token, key)?;
-            let name = d.rooms[&id].cfg.name.clone();
-            let web_link = web_link(&d, &id, &code);
-            let _ = tx.send(IpcEvent::InviteCode {
-                room_id,
-                name,
-                code,
-                web_link,
-                web_cert: web_cert(&d),
-                reusable: true,
+            let (code, replaced) = d.change(|n| n.install_pw_invite(&id, token, key))?;
+            d.room(&id, |r| {
+                r.system(if replaced {
+                    "password invite replaced; the old one no longer works"
+                } else {
+                    "password invite created"
+                })
             });
+            show_invite(&d, &id, code, true, tx);
         }
         IpcRequest::InviteRevoke { room_id } => {
             let id = room_arg(&room_id)?;
-            lock(shared).revoke_pw_invite(&id)?;
+            let mut d = lock(shared);
+            d.change(|n| n.revoke_pw_invite(&id))?;
+            d.room(&id, |r| r.system("password invite revoked"));
             ok(tx, "password invite revoked");
         }
         IpcRequest::Join { code, password } => {
             let password = password.map(Zeroizing::new);
-            let id = net::join(
-                shared.clone(),
-                transport.clone(),
-                &code,
-                password.as_deref().map(|p| p.as_str()),
-                |msg| ok(tx, msg),
-            )
-            .await?;
+            let invite = Invite::decode(&code)?;
+            let me = {
+                let d = lock(shared);
+                if d.node().network(&invite.room_id).is_some() {
+                    bail!("already in that room");
+                }
+                d.active_identity()?
+            };
+            let password = password.as_deref().map(|p| p.as_str());
+            let waiting = || ok(tx, "waiting for the host to let you in");
+            let id = cxn::join(shared, me, invite, password, waiting).await?;
             ok(tx, format!("joined {}", &room_id_hex(&id)[..8]));
         }
         IpcRequest::Send { room_id, text, reply_to, ttl_secs } => {
-            in_room(shared, &room_id, |r, ev| r.send_text(ev, &text, reply_to, ttl_secs))?;
+            in_room(shared, &room_id, |r| r.send_text(&text, reply_to, ttl_secs))?;
         }
         IpcRequest::React { room_id, id, emoji } => {
-            in_room(shared, &room_id, |r, ev| r.react(ev, id, &emoji))?;
+            in_room(shared, &room_id, |r| r.react(id, &emoji))?;
         }
         IpcRequest::Edit { room_id, id, text } => {
-            in_room(shared, &room_id, |r, ev| r.edit(ev, id, &text))?;
+            in_room(shared, &room_id, |r| r.edit(id, &text))?;
         }
         IpcRequest::Delete { room_id, id } => {
-            in_room(shared, &room_id, |r, ev| r.delete(ev, id))?;
+            in_room(shared, &room_id, |r| r.delete(id))?;
         }
         IpcRequest::CancelFile { room_id, no } => {
-            in_room(shared, &room_id, |r, ev| r.cancel_file(ev, no))?;
+            in_room(shared, &room_id, |r| r.cancel_file(no))?;
         }
         IpcRequest::History { room_id } => {
-            let id = room_arg(&room_id)?;
-            let d = lock(shared);
-            let lines = d.rooms.get(&id).ok_or_else(|| anyhow!("no such room"))?.lines.all();
-            for page in history_pages(&room_id, lines) {
-                let _ = tx.send(page);
-            }
+            in_room(shared, &room_id, |r| {
+                for page in history_pages(&room_id, r.chat.lines.all()) {
+                    let _ = tx.send(page);
+                }
+                Ok(())
+            })?;
         }
         IpcRequest::Nuke { room_id: Some(room_id) } => {
             let id = room_arg(&room_id)?;
             let mut d = lock(shared);
-            if !d.rooms.contains_key(&id) {
+            if d.node().network(&id).is_none() {
                 return Err(anyhow!("no such room"));
             }
-            d.nuke(&id, "nuked by you", true);
+            d.change(|n| n.end(&id, "nuked by you", true));
         }
         IpcRequest::SendFile { room_id, path } => {
             let id = room_arg(&room_id)?;
@@ -603,23 +595,19 @@ async fn handle(
             let (shared, tx) = (shared.clone(), tx.clone());
             // Big files take a while; don't block this client's other requests.
             tokio::spawn(async move {
-                if let Err(e) = net::send_file(shared, id, file, &name, None).await {
+                if let Err(e) = send_file(shared, id, file, &name, None).await {
                     let _ = tx.send(IpcEvent::Error { msg: format!("send failed: {e:#}") });
                 }
             });
         }
         IpcRequest::Files { room_id } => {
-            let id = room_arg(&room_id)?;
-            let list =
-                lock(shared).rooms.get(&id).ok_or_else(|| anyhow!("no such room"))?.file_list();
+            let list = in_room(shared, &room_id, |r| Ok(r.file_list()))?;
             let _ = tx.send(IpcEvent::Files { room_id, list });
         }
         IpcRequest::SaveFile { room_id, no, dest } => {
-            let id = room_arg(&room_id)?;
-            let (reader, name) = {
-                let d = lock(shared);
-                let room = d.rooms.get(&id).ok_or_else(|| anyhow!("no such room"))?;
-                let e = room
+            let (reader, name) = in_room(shared, &room_id, |r| {
+                let e = r
+                    .chat
                     .files
                     .values()
                     .find(|e| e.no == no)
@@ -627,8 +615,9 @@ async fn handle(
                 if !matches!(e.state, FileState::Ready) {
                     return Err(anyhow!("file #{no} isn't ready ({})", e.info().state));
                 }
-                (e.reader().ok_or_else(|| anyhow!("file #{no} has no local copy"))?, e.name.clone())
-            };
+                let reader = e.reader().ok_or_else(|| anyhow!("file #{no} has no local copy"))?;
+                Ok((reader, e.name.clone()))
+            })?;
             if let Some((mut out, name)) = take_handed(&dest) {
                 tokio::task::spawn_blocking(move || reader.write_to(&mut out)).await??;
                 ok(tx, format!("saved #{no} as {name} (decrypted copy — commx can't nuke it)"));
@@ -643,54 +632,44 @@ async fn handle(
             );
         }
         IpcRequest::Call { room_id } => {
-            let id = room_arg(&room_id)?;
-            let mut d = lock(shared);
-            let ev = d.events.clone();
-            let room = d.rooms.get_mut(&id).ok_or_else(|| anyhow!("no such room"))?;
-            match room.call_info() {
-                Some(c) if c.joined => return Err(anyhow!("you're already in the call")),
-                Some(_) => room.set_my_presence(&ev, true)?,
-                None => room.start_call(&ev)?,
-            }
+            in_room(shared, &room_id, |r| match r.call_info() {
+                Some(c) if c.joined => Err(anyhow!("you're already in the call")),
+                Some(_) => r.set_my_presence(true),
+                None => r.start_call(),
+            })?;
         }
         IpcRequest::Radio { room_id } => {
             let id = room_arg(&room_id)?;
             lock(shared).radio_handover(&id)?;
         }
         IpcRequest::Hangup { room_id } => {
-            let id = room_arg(&room_id)?;
-            let mut d = lock(shared);
-            let ev = d.events.clone();
-            let room = d.rooms.get_mut(&id).ok_or_else(|| anyhow!("no such room"))?;
-            room.set_my_presence(&ev, false)?;
+            in_room(shared, &room_id, |r| r.set_my_presence(false))?;
         }
         IpcRequest::VoiceOut { room_id, opus } => {
             let id = room_arg(&room_id)?;
             let opus = Zeroizing::new(hex::decode(opus).map_err(|_| anyhow!("bad voice frame"))?);
-            if let Some(room) = lock(shared).rooms.get_mut(&id) {
-                room.send_voice(&opus)?;
-            }
+            lock(shared).room(&id, |r| r.send_voice(&opus)).transpose()?;
         }
         #[cfg(debug_assertions)]
         IpcRequest::DebugSendFileAs { room_id, path, name } => {
             let id = room_arg(&room_id)?;
             let (file, real) = open_to_send(&path)?;
-            net::send_file(shared.clone(), id, file, &real, Some(name)).await?;
+            send_file(shared.clone(), id, file, &real, Some(name)).await?;
             ok(tx, "sent");
         }
         #[cfg(debug_assertions)]
         IpcRequest::DebugRaw { room_id, hex, times } => {
             let msg = commx_core::wire::decode(&hex::decode(hex)?)?;
             let msg = Arc::new(msg);
-            in_room(shared, &room_id, |r, _| {
-                (0..times.unwrap_or(1)).for_each(|_| r.send_all(msg.clone()));
+            in_room(shared, &room_id, |r| {
+                (0..times.unwrap_or(1)).for_each(|_| r.net.send_all(msg.clone()));
                 Ok(())
             })?;
             ok(tx, "sent raw");
         }
         #[cfg(debug_assertions)]
         IpcRequest::DebugSubmit { room_id, kind, size } => {
-            in_room(shared, &room_id, |r, _| r.debug_submit(&kind, size))?;
+            in_room(shared, &room_id, |r| r.debug_submit(&kind, size))?;
             ok(tx, "submitted");
         }
         #[cfg(debug_assertions)]
@@ -698,21 +677,24 @@ async fn handle(
             let mut d = lock(shared);
             match (scope.as_str(), room_id.as_deref().and_then(parse_room_id)) {
                 ("ipc", _) => panic!("injected fault: ipc handler"),
-                ("tick-task", _) => d.fault = Some(scope),
+                ("tick-task", _) => d.change(|n| n.tick_fault = true),
                 (s @ ("wire" | "tick" | "drop"), Some(id)) => {
-                    let room = d.rooms.get_mut(&id).ok_or_else(|| anyhow!("no such room"))?;
-                    room.fault_armed = Some(match s {
+                    let s = match s {
                         "wire" => "wire",
                         "tick" => "tick",
                         _ => "drop",
-                    });
+                    };
+                    d.in_room(&id, |r| {
+                        r.net.fault_armed = Some(s);
+                        Ok(())
+                    })?;
                 }
                 _ => return Err(anyhow!("unknown fault scope")),
             }
             ok(tx, "fault armed");
         }
         IpcRequest::Nuke { room_id: None } => {
-            lock(shared).nuke_all("nuked by you");
+            lock(shared).change(|n| n.end_all("nuked by you"));
             ok(tx, "everything nuked");
         }
     }

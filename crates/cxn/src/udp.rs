@@ -40,8 +40,10 @@ use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
-use crate::state::{lock, PeerKind, Role, Shared};
-use cxn::supervise::{contain, io_backoff, supervise};
+use crate::app::{lock, pump, App, PeerKind, Shared};
+use crate::network::Role;
+use crate::node::Node;
+use crate::supervise::{contain, io_backoff, supervise};
 
 /// A path is used for voice only if we heard from the other end this recently.
 pub const FRESH: Duration = Duration::from_secs(3);
@@ -252,7 +254,7 @@ impl UdpPath {
 
 /// Bind the UDP socket and start the send/receive tasks. Returns the outbox
 /// connections use to send.
-pub fn start(shared: Shared, socket: UdpSocket) -> Outbox {
+pub fn start<A: App>(shared: Shared<A>, socket: UdpSocket) -> Outbox {
     let socket = Arc::new(socket);
     let (out, rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(OUT_QUEUE);
     // Shared so a restarted sender loop picks up the same queue.
@@ -294,57 +296,61 @@ pub fn start(shared: Shared, socket: UdpSocket) -> Outbox {
     out
 }
 
-fn on_datagram(shared: &Shared, d: &[u8], from: SocketAddr) {
-    let id: [u8; 8] = d[..8].try_into().unwrap();
-    let mut daemon = lock(shared);
-    let Some((room_id, kind)) = daemon.udp_index.get(&id).copied() else { return };
-    // Fault boundary: a datagram can cost at most its room.
-    if contain(|| handle_datagram(&mut daemon, room_id, kind, id, d, from)).is_err() {
-        daemon.contained_fault(&room_id);
+fn on_datagram<A: App>(shared: &Shared<A>, d: &[u8], from: SocketAddr) {
+    let path: [u8; 8] = d[..8].try_into().unwrap();
+    let mut app = lock(shared);
+    let Some((id, kind)) = app.node().udp_index.get(&path).copied() else { return };
+    // Fault boundary: a datagram can cost at most its network.
+    let done = contain(|| {
+        if let Some(voice) = app.node().datagram(id, kind, path, d, from) {
+            app.on_message(id, kind, voice);
+        }
+    });
+    if done.is_err() {
+        app.node().fault(&id);
     }
+    pump(&mut *app);
 }
 
-fn handle_datagram(
-    daemon: &mut crate::state::Daemon,
-    room_id: commx_core::RoomId,
-    kind: PeerKind,
-    id: [u8; 8],
-    d: &[u8],
-    from: SocketAddr,
-) {
-    let ev = daemon.events.clone();
-    let Some(room) = daemon.rooms.get_mut(&room_id) else {
-        daemon.udp_index.remove(&id);
-        return;
-    };
-    let path = match (&mut room.role, kind) {
-        (Role::Host { peers }, PeerKind::Member(pk)) => {
-            peers.get_mut(&pk).and_then(|p| p.udp.as_mut())
-        }
-        (Role::Member { host }, PeerKind::Host) => host.udp.as_mut(),
-        _ => None,
-    };
-    let Some(path) = path else {
-        daemon.udp_index.remove(&id);
-        return;
-    };
-    // Unauthenticated datagrams are dropped without any reply.
-    let Some((msg, newest)) = path.open(d) else { return };
-    path.last_rx = Some(Instant::now());
-    match msg {
-        UdpMsg::Ping => {
-            // Host side: this is how we learn (and track NAT changes of) the member's address.
-            if newest {
-                path.remote = Some(from);
-                path.send_to(from, &UdpMsg::Pong);
+impl Node {
+    /// Returns the voice frame in it, if that's what it was.
+    fn datagram(
+        &mut self,
+        id: commx_core::RoomId,
+        kind: PeerKind,
+        path_id: [u8; 8],
+        d: &[u8],
+        from: SocketAddr,
+    ) -> Option<WireMsg> {
+        let path = self.nets.get_mut(&id).and_then(|net| match (&mut net.role, kind) {
+            (Role::Host { peers }, PeerKind::Member(pk)) => {
+                peers.get_mut(&pk).and_then(|p| p.udp.as_mut())
             }
-        }
-        UdpMsg::Pong => {}
-        UdpMsg::Voice(v) => {
-            if matches!(*v, WireMsg::Voice { room_id: r, .. } if r == room_id) {
-                room.touch(kind);
-                room.on_voice(&ev, kind, *v);
+            (Role::Member { host }, PeerKind::Host) => host.udp.as_mut(),
+            _ => None,
+        });
+        let Some(path) = path else {
+            self.udp_index.remove(&path_id);
+            return None;
+        };
+        // Unauthenticated datagrams are dropped without any reply.
+        let (msg, newest) = path.open(d)?;
+        path.last_rx = Some(Instant::now());
+        match msg {
+            UdpMsg::Ping => {
+                // Host side: this is how we learn (and track NAT changes of) the member's address.
+                if newest {
+                    path.remote = Some(from);
+                    path.send_to(from, &UdpMsg::Pong);
+                }
+                None
             }
+            UdpMsg::Pong => None,
+            UdpMsg::Voice(v) if matches!(*v, WireMsg::Voice { room_id, .. } if room_id == id) => {
+                self.nets.get_mut(&id)?.touch(kind);
+                Some(*v)
+            }
+            UdpMsg::Voice(_) => None,
         }
     }
 }

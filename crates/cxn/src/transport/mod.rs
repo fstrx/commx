@@ -234,17 +234,11 @@ impl Transport {
         Ok((stream, from.ip().to_canonical()))
     }
 
-    /// Responder side over any byte stream (e.g. a bridged WebSocket).
-    pub async fn respond_boxed(&self, stream: Box<dyn Stream>) -> Result<Conn> {
+    /// The answering side, over any byte stream (a socket, a bridged
+    /// WebSocket).
+    pub async fn respond(&self, stream: Box<dyn Stream>) -> Result<Conn> {
         let limit = if self.is_tor() { TOR_HANDSHAKE_TIMEOUT } else { TCP_TIMEOUT };
         tokio::time::timeout(limit, handshake(stream, false))
-            .await
-            .context("handshake timed out")?
-    }
-
-    pub async fn respond(&self, stream: TcpStream) -> Result<Conn> {
-        let limit = if self.is_tor() { TOR_HANDSHAKE_TIMEOUT } else { TCP_TIMEOUT };
-        tokio::time::timeout(limit, handshake(Box::new(stream), false))
             .await
             .context("handshake timed out")?
     }
