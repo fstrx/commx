@@ -182,6 +182,16 @@ fn only_for_some() {
     let (_m, at) = mika.map("bob.lounge:80");
     assert!(get(at).is_err());
 
+    // Nothing runs there yet, which is better heard now than from Alice.
+    let idle = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port().to_string();
+    for (port, up) in [(&site, true), (&idle, false)] {
+        let o = bob.run(&["expose", port, "--port", "82"]);
+        assert!(o.status.success());
+        let said = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert_eq!(said.contains("Nothing answers"), !up, "{said}");
+        bob.ok(&["unexpose", "82"]);
+    }
+
     // A database draws a warning.
     let o = bob.run(&["expose", "6379"]);
     assert!(String::from_utf8_lossy(&o.stderr).contains("Redis"));

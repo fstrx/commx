@@ -38,6 +38,11 @@ pub enum Target {
 }
 
 impl Target {
+    /// Does anything answer there right now?
+    pub async fn is_up(self) -> bool {
+        self.connect().await.is_ok()
+    }
+
     async fn connect(self) -> io::Result<TcpStream> {
         let dial = async {
             let s = match self {

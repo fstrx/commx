@@ -572,6 +572,13 @@ impl Served {
         hold(&self.shown).push(Shown { net: net.clone(), port, name, what, _exposed: exposed });
         let me = net.members().into_iter().find(|m| m.is_me).map(|m| m.host).unwrap_or_default();
         out.say(format!("{title} ({place}) is open to {whom}: {me}:{port}")).await?;
+        if !target.is_up().await {
+            out.note(format!(
+                "Nothing answers at {place} yet. Start your program there; no need to expose it \
+                 again."
+            ))
+            .await?;
+        }
         if let Some((_, what)) = SENSITIVE.iter().find(|(p, _)| *p == e.port) {
             out.note(format!(
                 "Careful: that's usually {what}. `cxn unexpose {port}` closes it again."
