@@ -766,8 +766,15 @@ async fn random_frames_never_panic_and_stay_within_bounds() {
             while rng.gen_bool(0.5) && m.pop().is_some() {}
         }
         m.end(Gone::Broken);
-        for s in &mine {
-            assert!(s.opened().await.is_err());
+        // Nobody is left hanging, and nothing more gets sent.
+        for mut s in mine {
+            let settled = async {
+                let _ = s.opened().await;
+                let _ = s.read_to_end(&mut Vec::new()).await;
+                s.write_all(b"x").await
+            };
+            let res = tokio::time::timeout(Duration::from_secs(5), settled).await;
+            assert!(res.expect("still waiting").is_err());
         }
     }
 }
@@ -852,4 +859,25 @@ async fn delayed(to: String, ms: u64) -> String {
         }
     });
     addr
+}
+
+/// They took it, answered, and were gone before we looked.
+#[tokio::test]
+async fn a_quick_answer_still_counts() {
+    let mux = mux::Mux::new(true, [1; 32]);
+    mux.ready();
+    let mut s = mux.open(80).unwrap();
+    let ports = Ports::default();
+    for f in [
+        mux::Frame::Accept { stream: 1 },
+        mux::Frame::Data { stream: 1, bytes: b"answer".to_vec() },
+        mux::Frame::Fin { stream: 1 },
+        mux::Frame::Reset { stream: 1, code: mux::CANCELLED },
+    ] {
+        mux.on_frame(f, &ports).unwrap();
+    }
+    s.opened().await.unwrap();
+    let mut all = Vec::new();
+    s.read_to_end(&mut all).await.unwrap();
+    assert_eq!(all, b"answer");
 }

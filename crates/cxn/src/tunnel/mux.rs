@@ -558,13 +558,15 @@ impl Stream {
             let Some(s) = st.streams.get_mut(&self.id) else {
                 return Poll::Ready(Err(Gone::Closed));
             };
-            match (&s.over, s.stage) {
-                (Some(why), _) => Poll::Ready(Err(why.clone())),
-                (None, Stage::Asked) => {
+            match (s.stage, &s.over) {
+                (Stage::Asked, Some(why)) => Poll::Ready(Err(why.clone())),
+                (Stage::Asked, None) => {
                     s.reader = Some(cx.waker().clone());
                     Poll::Pending
                 }
-                (None, _) => Poll::Ready(Ok(())),
+                // Even if it's over by now: a quick answer may be all in, and
+                // reading tells the rest.
+                _ => Poll::Ready(Ok(())),
             }
         })
         .await
