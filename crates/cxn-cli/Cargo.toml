@@ -35,3 +35,11 @@ serde_json.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
 libc.workspace = true
+
+# For `cargo install`, which doesn't see the workspace's. In the workspace this
+# is ignored, with a warning. Keep the two the same.
+[profile.release]
+panic = "unwind"
+strip = true
+overflow-checks = true
+lto = true
