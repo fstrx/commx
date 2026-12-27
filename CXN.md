@@ -1,8 +1,9 @@
 # cxn (commxnet)
 
-**Status:** draft 1, a proposal. None of this is built. It says what cxn should
-be, so the design can be argued with before there is code. Parts marked
-**[exists]** work in commx today; everything else is new.
+**Status:** draft 1, a proposal. It says what cxn should be, so the design can
+be argued with before there is code. Parts marked **[exists]** work in commx
+today; everything else is new, and nothing here can be used on its own yet.
+Step 1 of §12 is done: that existing code now lives in a crate of its own.
 
 cxn is a userspace network layer: small private internets that you join by
 invite, that run over whatever connection there is, and that vanish when they
@@ -566,9 +567,11 @@ Measure before freezing it.
 
 Each step is useful if the next one never happens.
 
-1. **Split.** Move links, joining, members, keys and the kill switch out of
-   `commxd` into a `cxn` crate. commx behaves exactly as before, and its tests
-   pass unchanged.
+1. **Split. Done.** Move links, joining, members, keys and the kill switch out
+   of `commxd` into a `cxn` crate. commx behaves exactly as before, and its
+   tests pass unchanged. The crate has no friendly API yet: a program on top handles
+   the network's events itself, as commxd does (`crates/cxn/src/app.rs`). The
+   API of §9 comes with the next two steps, built on that.
 2. **Tunnels and streams** (§5, §6), with a hostile-host test: a host that
    reorders, drops, replays, swaps `peer`, sits in the middle or lies about the
    member list gets nothing but a closed tunnel and a warning.
