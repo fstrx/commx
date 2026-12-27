@@ -7,12 +7,13 @@ members = ["crates/commx-core", "crates/commx-voice", "crates/commx-radio", "cra
 version = "0.8.0"
 edition = "2021"
 license = "AGPL-3.0-or-later"
+repository = "https://github.com/fstrx/commx"
 
 [workspace.dependencies]
-commx-core = { path = "crates/commx-core", default-features = false }
+commx-core = { path = "crates/commx-core", version = "0.8.0", default-features = false }
 commx-voice = { path = "crates/commx-voice" }
 commx-radio = { path = "crates/commx-radio" }
-cxn = { path = "crates/cxn" }
+cxn = { path = "crates/cxn", version = "0.8.0" }
 commxd = { path = "crates/commxd", default-features = false }
 anyhow = "1"
 thiserror = "2"

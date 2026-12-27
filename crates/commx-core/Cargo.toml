@@ -1,8 +1,10 @@
 [package]
 name = "commx-core"
+description = "What commx and cxn share: identities, invites, the signed chain, wire format, locked memory."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 anyhow.workspace = true

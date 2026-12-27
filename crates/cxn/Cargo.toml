@@ -4,6 +4,10 @@ description = "Small private networks between people who trust each other: peer 
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["p2p", "network", "encryption", "tor", "tunnel"]
+categories = ["network-programming", "cryptography"]
 
 [dependencies]
 commx-core = { workspace = true, features = ["native"] }
