@@ -1,10 +1,13 @@
 [package]
 name = "cxn-cli"
 description = "The cxn program: share what runs on your machine with people you trust, over a small private network."
-version.workspace = true
+version = "0.8.1"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+readme = "README.md"
+keywords = ["p2p", "network", "encryption", "tor", "tunnel"]
+categories = ["command-line-utilities", "network-programming"]
 
 [[bin]]
 name = "cxn"
