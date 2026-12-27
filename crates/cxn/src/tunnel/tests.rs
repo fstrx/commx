@@ -1,6 +1,8 @@
 //! Tunnels between real nodes in one process, with hosts and members that
 //! don't play by the rules.
 
+mod direct;
+
 use super::end::{prologue, Hello, LABELS};
 use super::mux::{Frame, MAX_STREAMS};
 use super::*;
@@ -794,41 +796,46 @@ async fn speed() {
         let b = enter(&a, &id, "bob", true).await;
         let c = enter(&a, &id, "carol", true).await;
         knows(&b, &id, "carol").await;
-        let carol = me(&c, &id);
-        let mut l = listen(&c, &id, 1);
-        tokio::spawn(async move {
-            while let Some(mut s) = l.accept().await {
-                tokio::spawn(async move {
-                    let junk = vec![7; 1 << 16];
-                    while s.write_all(&junk).await.is_ok() {}
-                });
-            }
-        });
-        echo(listen(&c, &id, 2));
-        let mut ping = connect(&b, &id, &carol, 2).await.unwrap();
-        let mut down = connect(&b, &id, &carol, 1).await.unwrap();
-        let (mut got, started) = (0, Instant::now());
-        let reader = tokio::spawn(async move {
-            let mut buf = vec![0; 1 << 16];
-            while started.elapsed() < Duration::from_secs(3) {
-                got += down.read(&mut buf).await.unwrap();
-            }
-            got as f64 / started.elapsed().as_secs_f64() / 1e6
-        });
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let (mut worst, mut sum, mut n) = (Duration::ZERO, Duration::ZERO, 0);
-        while !reader.is_finished() && n < 40 {
-            let t = Instant::now();
-            ping.write_all(b"x").await.unwrap();
-            ping.read_u8().await.unwrap();
-            worst = worst.max(t.elapsed());
-            sum += t.elapsed();
-            n += 1;
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        let speed = reader.await.unwrap();
-        println!("host {ms:3} ms away: {speed:7.2} MB/s, ping {:?} (worst {worst:?})", sum / n);
+        println!("host {ms:3} ms away: {}", measure(&b, &c, &id).await);
     }
+}
+
+/// A download from carol to bob, and how long a small message takes meanwhile.
+async fn measure(b: &Program, c: &Program, id: &RoomId) -> String {
+    let carol = me(c, id);
+    let mut l = listen(c, id, 1);
+    tokio::spawn(async move {
+        while let Some(mut s) = l.accept().await {
+            tokio::spawn(async move {
+                let junk = vec![7; 1 << 16];
+                while s.write_all(&junk).await.is_ok() {}
+            });
+        }
+    });
+    echo(listen(c, id, 2));
+    let mut ping = connect(b, id, &carol, 2).await.unwrap();
+    let mut down = connect(b, id, &carol, 1).await.unwrap();
+    let (mut got, started) = (0, Instant::now());
+    let reader = tokio::spawn(async move {
+        let mut buf = vec![0; 1 << 16];
+        while started.elapsed() < Duration::from_secs(3) {
+            got += down.read(&mut buf).await.unwrap();
+        }
+        got as f64 / started.elapsed().as_secs_f64() / 1e6
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (mut worst, mut sum, mut n) = (Duration::ZERO, Duration::ZERO, 0);
+    while !reader.is_finished() && n < 40 {
+        let t = Instant::now();
+        ping.write_all(b"x").await.unwrap();
+        ping.read_u8().await.unwrap();
+        worst = worst.max(t.elapsed());
+        sum += t.elapsed();
+        n += 1;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let speed = reader.await.unwrap();
+    format!("{speed:7.2} MB/s, ping {:?} (worst {worst:?})", sum / n)
 }
 
 /// A TCP proxy that delivers everything `ms` later.

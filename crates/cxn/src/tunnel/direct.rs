@@ -1,0 +1,519 @@
+//! Direct links (CXN.md §5.5): two members who both want it connect without
+//! the host.
+//!
+//! They agree on it inside a tunnel the host carries but can't read, so it
+//! doesn't learn the addresses. The connection then carries exactly one more
+//! tunnel, with the same handshake and proofs as any other: it's only the road
+//! that's different. New streams take that one, and if it can't be had, they go
+//! through the host as before.
+
+use commx_core::wire::WireMsg;
+use commx_core::RoomId;
+use rand::{rngs::OsRng, RngCore};
+use serde::{Deserialize, Serialize};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
+
+use super::end::In;
+use super::lane::Lane;
+use super::mux::{Frame, Mux, Phase};
+use super::{Gone, MAX_AGE};
+use crate::app::{lock, App, Shared};
+use crate::network::Network;
+use crate::node::{serve_onion, Node};
+use crate::transport::{tor, Conn, SecureReader, SecureWriter, Transport};
+
+/// Most addresses anyone can make us try.
+const MAX_ADDRS: usize = 4;
+/// To connect to one of them, and for the other end to hear about it.
+pub(super) const REACH: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 5 });
+/// A new onion service takes a while to be found.
+const REACH_TOR: Duration = Duration::from_secs(120);
+/// How long a first stream waits for a direct link, rather than go through
+/// the host for the rest of its life. Tor is too slow to wait for.
+pub(super) const WAIT: Duration = Duration::from_millis(if cfg!(test) { 10_000 } else { 1500 });
+/// Before asking again after a failure. Doubles every time.
+const RETRY: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
+const RETRY_MAX: Duration = Duration::from_secs(10 * 60);
+/// Once it has worked, a broken link is soon replaced.
+const AGAIN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
+/// For last words, and for the other end to close too.
+const LINGER: Duration = Duration::from_secs(2);
+
+/// What two ends say about it to each other, inside their tunnel. The opener
+/// asks, so that there's only one attempt at a time.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Direct {
+    /// I'd like a direct link, and don't mind you learning my address.
+    Willing,
+    /// No, or it didn't work.
+    Unwilling,
+    /// Neither do I. Here I am.
+    Reach(Reach),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Reach {
+    /// `ip:port`, or one onion address.
+    pub addrs: Vec<String>,
+    /// For an onion service that can't be found without it.
+    pub onion_key: Option<[u8; 32]>,
+    /// Good for one connection.
+    pub ticket: [u8; 16],
+}
+
+/// Someone we told where we are.
+pub(crate) struct Ticket {
+    id: RoomId,
+    who: [u8; 32],
+    until: Instant,
+}
+
+impl Ticket {
+    #[cfg(test)]
+    pub fn new(id: RoomId, who: [u8; 32], until: Instant) -> Self {
+        Self { id, who, until }
+    }
+
+    pub fn is_for(&self, id: &RoomId) -> bool {
+        self.id == *id
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Stage {
+    Idle,
+    /// We asked.
+    Asked,
+    /// They know where we are.
+    Offered,
+    /// We're trying to reach them.
+    Dialing,
+}
+
+/// How far two members are.
+pub(super) struct Talk {
+    stage: Stage,
+    since: Instant,
+    /// Don't ask before.
+    next: Instant,
+    pause: Duration,
+    /// Don't agree before. Saying yes can make us connect to addresses the
+    /// other end picked, and nobody should get to look around our network
+    /// that way.
+    open_at: Instant,
+}
+
+impl Talk {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self { stage: Stage::Idle, since: now, next: now, pause: RETRY, open_at: now }
+    }
+
+    fn at(&mut self, stage: Stage) {
+        self.stage = stage;
+        self.since = Instant::now();
+    }
+
+    fn busy(&self, limit: Duration) -> bool {
+        // Both ends may have to try, one after the other.
+        self.stage != Stage::Idle && self.since.elapsed() < 2 * limit
+    }
+}
+
+impl Network {
+    /// May members who want the same connect to us directly, and we to them?
+    pub fn direct_allowed(&self) -> bool {
+        self.tunnels.direct
+    }
+
+    /// Is there a link to this member that isn't the host's right now?
+    pub fn is_direct(&self, who: &[u8; 32]) -> bool {
+        let up = |p: Phase| p == Phase::Ready;
+        let to_host = self.is_host() || *who == self.host.id.sign_pk;
+        let open = |((pk, _), e): (&([u8; 32], [u8; 16]), &super::EndHandle)| {
+            pk == who && e.direct() && up(e.mux.phase())
+        };
+        *who != self.my_pk() && (to_host || self.tunnels.ends.iter().any(open))
+    }
+
+    fn reach_limit(&self) -> Duration {
+        if self.over_tor {
+            REACH_TOR
+        } else {
+            REACH
+        }
+    }
+
+    /// Would a direct link to them make sense, and don't we have one? The way
+    /// to and from the host is direct already.
+    fn wants_direct(&self, who: &[u8; 32]) -> bool {
+        // One that's old only finishes what it has.
+        let good = |m: &Mux| !matches!(m.phase(), Phase::Over(_)) && m.born.elapsed() < MAX_AGE;
+        self.tunnels.direct
+            && self.moved.is_none()
+            && !self.is_host()
+            && *who != self.host.id.sign_pk
+            && self.is_member(who)
+            && !self.tunnels.ends.iter().any(|((pk, _), e)| pk == who && e.direct() && good(&e.mux))
+    }
+
+    /// The opener of a tunnel, every second: is it time to ask?
+    pub(super) fn ask_direct(&mut self, who: &[u8; 32]) -> Option<Direct> {
+        if !self.wants_direct(who) {
+            return None;
+        }
+        let limit = self.reach_limit();
+        let t = self.tunnels.talks.entry(*who).or_insert_with(Talk::new);
+        let now = Instant::now();
+        if t.busy(limit) || now < t.next {
+            return None;
+        }
+        t.at(Stage::Asked);
+        t.next = now + t.pause;
+        t.pause = (t.pause * 2).min(RETRY_MAX);
+        Some(Direct::Willing)
+    }
+
+    /// Worth waiting for, before a stream goes through the host?
+    pub(super) fn direct_pending(&self, mux: &Mux) -> bool {
+        if self.over_tor {
+            return false;
+        }
+        let limit = self.reach_limit();
+        // Connected, but still shaking hands?
+        let nearly = |((pk, _), e): (&([u8; 32], [u8; 16]), &super::EndHandle)| {
+            *pk == mux.who && e.direct() && e.mux.phase() == Phase::Setup
+        };
+        self.tunnels.ends.iter().any(nearly)
+            || self.wants_direct(&mux.who)
+                && self.tunnels.talks.get(&mux.who).map_or(mux.opener(), |t| t.busy(limit))
+    }
+
+    /// Something new to try with a new tunnel.
+    pub(super) fn fresh_talk(&mut self, who: &[u8; 32]) {
+        let now = Instant::now();
+        let stale = |t: &Talk| t.stage == Stage::Idle && t.next <= now;
+        if self.tunnels.talks.get(who).is_some_and(stale) {
+            self.tunnels.talks.remove(who);
+        }
+    }
+
+    fn talk_over(&mut self, who: &[u8; 32], worked: bool) {
+        if let Some(t) = self.tunnels.talks.get_mut(who) {
+            t.at(Stage::Idle);
+            if worked {
+                t.next = Instant::now() + AGAIN;
+                t.pause = RETRY;
+                t.open_at = Instant::now();
+            }
+        }
+    }
+}
+
+impl Node {
+    /// Direct links in this network, or everything through its host? The
+    /// members we get one with learn our address, and we theirs, so it takes
+    /// both. Over Tor there's nothing to learn, and it's on from the start.
+    pub fn allow_direct(&mut self, id: &RoomId, yes: bool) {
+        let Some(net) = self.network_mut(id) else { return };
+        net.tunnels.direct = yes;
+        net.tunnels.talks.clear();
+        net.sweep_tunnels();
+        if !yes {
+            self.tickets.retain(|_, t| t.id != *id);
+        }
+    }
+
+    /// Used up, whether it was any good or not.
+    pub(super) fn take_ticket(
+        &mut self,
+        ticket: &[u8; 16],
+        only: Option<RoomId>,
+    ) -> Option<Ticket> {
+        let t = self.tickets.remove(ticket)?;
+        let ok = t.until > Instant::now()
+            && only.is_none_or(|id| id == t.id)
+            && self.network(&t.id)?.wants_direct(&t.who);
+        ok.then_some(t)
+    }
+}
+
+/// The other end said something about it.
+pub(super) fn heard<A: App>(shared: &Shared<A>, id: RoomId, mux: &Arc<Mux>, msg: Direct) {
+    let who = mux.who;
+    let mut app = lock(shared);
+    let Some(net) = app.node().network_mut(&id) else { return };
+    let limit = net.reach_limit();
+    let wants = net.wants_direct(&who);
+    match msg {
+        Direct::Willing => {
+            // Only the opener asks.
+            if mux.opener() {
+                return;
+            }
+            let first = net.my_pk() < who;
+            let t = net.tunnels.talks.entry(who).or_insert_with(Talk::new);
+            let now = Instant::now();
+            // Both asked at once: one of the two questions counts, and the
+            // other gets no answer.
+            if t.busy(limit) && (t.stage != Stage::Asked || first) {
+                return;
+            }
+            if !wants || now < t.open_at {
+                return mux.say(Frame::Direct(Direct::Unwilling));
+            }
+            t.open_at = now + RETRY / 2;
+            t.at(Stage::Offered);
+            drop(app);
+            tokio::spawn(offer(shared.clone(), id, mux.clone()));
+        }
+        Direct::Reach(reach) => {
+            // Only once for each time we said yes.
+            let expected = if mux.opener() { Stage::Asked } else { Stage::Offered };
+            let Some(t) = net.tunnels.talks.get_mut(&who).filter(|t| t.stage == expected) else {
+                return;
+            };
+            if !wants {
+                t.at(Stage::Idle);
+                return mux.say(Frame::Direct(Direct::Unwilling));
+            }
+            t.at(Stage::Dialing);
+            drop(app);
+            tokio::spawn(reach_out(shared.clone(), id, mux.clone(), reach));
+        }
+        Direct::Unwilling => net.talk_over(&who, false),
+    }
+}
+
+/// Tell them where we are.
+async fn offer<A: App>(shared: Shared<A>, id: RoomId, mux: Arc<Mux>) {
+    let found = whereabouts(&shared, id).await;
+    let mut app = lock(&shared);
+    let node = app.node();
+    let Some(net) = node.network_mut(&id) else { return };
+    let limit = net.reach_limit();
+    let (Some((addrs, onion_key)), true) = (found, net.wants_direct(&mux.who)) else {
+        net.talk_over(&mux.who, false);
+        return mux.say(Frame::Direct(Direct::Unwilling));
+    };
+    if let Some(t) = net.tunnels.talks.get_mut(&mux.who) {
+        t.at(Stage::Offered);
+    }
+    let mut ticket = [0u8; 16];
+    OsRng.fill_bytes(&mut ticket);
+    let now = Instant::now();
+    // One each.
+    node.tickets.retain(|_, t| t.until > now && (t.id, t.who) != (id, mux.who));
+    node.tickets.insert(ticket, Ticket { id, who: mux.who, until: now + 2 * limit });
+    mux.say(Frame::Direct(Direct::Reach(Reach { addrs, onion_key, ticket })));
+}
+
+/// Where we can be reached, and the key that takes over Tor.
+async fn whereabouts<A: App>(
+    shared: &Shared<A>,
+    id: RoomId,
+) -> Option<(Vec<String>, Option<[u8; 32]>)> {
+    let transport = lock(shared).node().transport.clone();
+    if !transport.is_tor() {
+        let addrs = transport.addresses().await;
+        return (!addrs.is_empty()).then_some((addrs, None));
+    }
+    let ours = |net: &Network| {
+        let addr = format!("{}.onion:{}", net.onion.as_ref()?, tor::ONION_PORT);
+        Some((vec![addr], net.onion_key.as_ref().map(|k| *k.bytes())))
+    };
+    if let Some(have) = lock(shared).node().network(&id).and_then(ours) {
+        return Some(have);
+    }
+    let onion = transport.room_endpoint(true).await.ok()?.onion?;
+    let mut app = lock(shared);
+    let node = app.node();
+    if node.network(&id)?.onion.is_some() {
+        // Somebody else was faster.
+        transport.release(onion.id);
+    } else {
+        serve_onion(shared, node, &id, onion);
+    }
+    ours(node.network(&id)?)
+}
+
+/// They told us where they are: try, and if it's no use, let them try.
+pub(super) async fn reach_out<A: App>(shared: Shared<A>, id: RoomId, mux: Arc<Mux>, reach: Reach) {
+    let limit = lock(&shared).node().network(&id).map_or(REACH, |n| n.reach_limit());
+    let started = Instant::now();
+    let worked = dial(&shared, id, mux.who, reach, limit).await.is_some();
+    if !worked {
+        // Always as late: what's at those addresses is none of their business.
+        tokio::time::sleep(limit.saturating_sub(started.elapsed())).await;
+    }
+    if let Some(net) = lock(&shared).node().network_mut(&id) {
+        net.talk_over(&mux.who, worked);
+    }
+    match (worked, mux.opener()) {
+        (true, _) => {}
+        (false, true) => offer(shared, id, mux).await,
+        (false, false) => mux.say(Frame::Direct(Direct::Unwilling)),
+    }
+}
+
+/// Is this somewhere a member may send us? Only plain addresses: looking up a
+/// name would tell others about it. And not this machine or what's plugged
+/// into it, unless that's where our networks live anyway (as in tests).
+pub(super) fn may_dial(transport: &Transport, addr: &str) -> bool {
+    if transport.is_tor() {
+        return addr.split_once(".onion:").is_some_and(|(id, port)| {
+            id.len() == 56
+                && id.bytes().all(|b| b.is_ascii_alphanumeric())
+                && port.parse::<u16>().is_ok()
+        });
+    }
+    let local = |a: &SocketAddr| match a.ip().to_canonical() {
+        IpAddr::V4(ip) => ip.is_loopback() || ip.is_link_local() || ip.is_broadcast(),
+        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unicast_link_local(),
+    };
+    let Ok(a) = addr.parse::<SocketAddr>() else { return false };
+    let home = transport.advertised().parse().is_ok_and(|a| local(&a));
+    let ip = a.ip().to_canonical();
+    a.port() != 0 && !ip.is_unspecified() && !ip.is_multicast() && (home || !local(&a))
+}
+
+async fn dial<A: App>(
+    shared: &Shared<A>,
+    id: RoomId,
+    who: [u8; 32],
+    reach: Reach,
+    limit: Duration,
+) -> Option<()> {
+    let transport = lock(shared).node().transport.clone();
+    let mut tries = JoinSet::new();
+    for addr in reach.addrs.into_iter().take(MAX_ADDRS).filter(|a| may_dial(&transport, a)) {
+        let (transport, key) = (transport.clone(), reach.onion_key);
+        tries.spawn(async move { transport.dial(&addr, key.as_ref()).await.ok() });
+    }
+    let give_up = Instant::now() + limit;
+    // The first that's really them. A private address may well be somebody
+    // else's here.
+    while let Ok(Some(res)) = tokio::time::timeout_at(give_up.into(), tries.join_next()).await {
+        let Ok(Some(conn)) = res else { continue };
+        if tunnel_over(shared, id, who, reach.ticket, conn).await.is_some() {
+            return Some(());
+        }
+    }
+    None
+}
+
+async fn tunnel_over<A: App>(
+    shared: &Shared<A>,
+    id: RoomId,
+    who: [u8; 32],
+    ticket: [u8; 16],
+    conn: Conn,
+) -> Option<()> {
+    let Conn { reader, mut writer, .. } = conn;
+    writer.send(&WireMsg::DirectHello { ticket }).await.ok()?;
+    let mux = {
+        let mut app = lock(shared);
+        let net = app.node().network_mut(&id).filter(|n| n.wants_direct(&who))?;
+        let mut tunnel = [0u8; 16];
+        OsRng.fill_bytes(&mut tunnel);
+        let (mux, lane, inbox) = net.start_direct(shared, who, tunnel, None);
+        tokio::spawn(run(reader, writer, tunnel, mux.clone(), lane, inbox));
+        mux
+    };
+    mux.settled().await.ok()
+}
+
+/// Someone came with a ticket. Without one that's good, they get the answer
+/// that everyone gets who has no business here.
+pub(crate) async fn admit<A: App>(
+    shared: &Shared<A>,
+    only: Option<RoomId>,
+    ticket: [u8; 16],
+    mut reader: SecureReader,
+    writer: SecureWriter,
+) -> Result<(), SecureWriter> {
+    let (id, who, limit) = {
+        let mut app = lock(shared);
+        let node = app.node();
+        let Some(t) = node.take_ticket(&ticket, only) else { return Err(writer) };
+        (t.id, t.who, node.network(&t.id).map(|n| n.patience()).unwrap_or(REACH))
+    };
+    let shared = shared.clone();
+    tokio::spawn(async move {
+        let first = tokio::time::timeout(limit, reader.recv()).await;
+        let Ok(Ok(WireMsg::TunnelOpen { tunnel, data, .. })) = first else { return };
+        let (mux, lane, inbox) = {
+            let mut app = lock(&shared);
+            let net = app.node().network_mut(&id);
+            let Some(net) = net.filter(|n| n.wants_direct(&who)) else { return };
+            if data.len() > super::MAX_RECORD || net.tunnels.ends.contains_key(&(who, tunnel)) {
+                return;
+            }
+            net.start_direct(&shared, who, tunnel, Some(data))
+        };
+        let link = run(reader, writer, tunnel, mux.clone(), lane, inbox);
+        let settled = async {
+            let worked = mux.settled().await.is_ok();
+            if let Some(net) = lock(&shared).node().network_mut(&id) {
+                net.talk_over(&who, worked);
+            }
+        };
+        tokio::join!(link, settled);
+    });
+    Ok(())
+}
+
+/// Moves the records of the one tunnel on this link, until either ends.
+async fn run(
+    mut reader: SecureReader,
+    mut writer: SecureWriter,
+    ours: [u8; 16],
+    mux: Arc<Mux>,
+    lane: Lane,
+    inbox: mpsc::Sender<In>,
+) {
+    let out = async {
+        loop {
+            let msg = lane.next().await;
+            let last = matches!(*msg, WireMsg::TunnelClose { .. });
+            if writer.send(&msg).await.is_err() || last {
+                return writer.close().await;
+            }
+        }
+    };
+    let back = async move {
+        loop {
+            // Waiting for the end's task is what slows down a sender that's
+            // faster than we decrypt.
+            match reader.recv().await {
+                Ok(WireMsg::TunnelData { tunnel, data, .. }) if tunnel == ours => {
+                    if inbox.send(In::Data(data)).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(WireMsg::TunnelClose { tunnel, reason, .. }) if tunnel == ours => {
+                    let _ = inbox.send(In::Close(reason)).await;
+                    break;
+                }
+                // Nothing else belongs here.
+                _ => break,
+            }
+        }
+        drop(inbox);
+        reader.drain().await;
+    };
+    let over = async {
+        mux.over().await;
+        tokio::time::sleep(LINGER).await;
+    };
+    tokio::select! {
+        _ = async { tokio::join!(out, back) } => {}
+        () = over => {}
+    }
+    lane.shut();
+    mux.end(Gone::Unreachable);
+}

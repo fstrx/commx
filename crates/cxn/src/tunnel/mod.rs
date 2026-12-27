@@ -5,10 +5,12 @@
 //! - `end.rs`: the task at each end
 //! - `mux.rs`: the streams inside
 //! - `ports.rs`: who listens where
+//! - `direct.rs`: links between two members that don't need the host
 //!
 //! This file is what a network knows about tunnels: which end here, and, for
 //! the host, which it carries.
 
+pub(crate) mod direct;
 mod end;
 mod lane;
 mod mux;
@@ -25,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use crate::app::{lock, App, PeerKind, Shared};
@@ -194,8 +196,15 @@ struct Carried {
 
 pub(crate) struct EndHandle {
     mux: Arc<Mux>,
-    inbox: mpsc::Sender<In>,
+    /// `None` on a direct link, which brings its records itself.
+    inbox: Option<mpsc::Sender<In>>,
     lane: Lane,
+}
+
+impl EndHandle {
+    fn direct(&self) -> bool {
+        self.inbox.is_none()
+    }
 }
 
 /// Everything a network knows about tunnels.
@@ -212,13 +221,16 @@ pub(crate) struct Tunnels {
     joined: HashMap<[u8; 32], u64>,
     /// Members whose list was the same as ours, and up to which block.
     confirmed: HashMap<[u8; 32], u64>,
+    /// Direct links wanted, if the other member does too.
+    direct: bool,
+    talks: HashMap<[u8; 32], direct::Talk>,
     /// Tests: a host that meddles with what it carries.
     #[cfg(test)]
     pub meddle: Option<tests::Meddler>,
 }
 
 impl Tunnels {
-    pub fn new(next_seq: u64, members: &[MemberInfo]) -> Self {
+    pub fn new(next_seq: u64, members: &[MemberInfo], over_tor: bool) -> Self {
         Self {
             features: HashMap::new(),
             ends: HashMap::new(),
@@ -227,6 +239,8 @@ impl Tunnels {
             lists: VecDeque::from([(next_seq, list_hash(members))]),
             joined: HashMap::new(),
             confirmed: HashMap::new(),
+            direct: over_tor,
+            talks: HashMap::new(),
             #[cfg(test)]
             meddle: None,
         }
@@ -410,8 +424,9 @@ impl Network {
         match msg {
             WireMsg::TunnelOpen { data, .. } => {
                 let taken = end.is_some();
-                let with_them = self.tunnels.ends.keys().filter(|(pk, _)| *pk == who).count();
-                let full = with_them >= MAX_PER_PAIR || self.tunnels.ends.len() >= MAX_PER_MEMBER;
+                let carried = || self.tunnels.ends.iter().filter(|(_, e)| !e.direct());
+                let with_them = carried().filter(|((pk, _), _)| *pk == who).count();
+                let full = with_them >= MAX_PER_PAIR || carried().count() >= MAX_PER_MEMBER;
                 let reason = if !self.may_open(&who) || full {
                     3
                 } else if !self.is_member(&who) || who == self.my_pk() {
@@ -427,19 +442,19 @@ impl Network {
             WireMsg::TunnelData { data, .. } => {
                 let refund = self.is_host().then(|| (end.map(|e| e.lane.clone()), cost(&data)));
                 let refund = refund.and_then(|(lane, c)| Some((lane?, key, c)));
-                Some(Todo::Deliver { inbox: end?.inbox.clone(), what: In::Data(data), refund })
+                Some(Todo::Deliver { inbox: end?.inbox.clone()?, what: In::Data(data), refund })
             }
             WireMsg::TunnelCredit { bytes, .. } => {
                 if !self.is_host() {
-                    end?.mux.grant(bytes);
+                    end.filter(|e| !e.direct())?.mux.grant(bytes);
                 }
                 None
             }
             WireMsg::TunnelClose { reason, .. } => {
                 let end = end?;
+                let inbox = end.inbox.clone()?;
                 end.lane.forget(&key);
-                let what = In::Close(reason);
-                Some(Todo::Deliver { inbox: end.inbox.clone(), what, refund: None })
+                Some(Todo::Deliver { inbox, what: In::Close(reason), refund: None })
             }
             _ => None,
         }
@@ -541,7 +556,14 @@ impl Network {
             .ends
             .iter()
             .filter(|((who, _), e)| {
-                !up(self, who, &e.lane) || matches!(e.mux.phase(), Phase::Over(_))
+                // A direct link doesn't need ours to the host. If that's gone
+                // for good, the network ends, and this with it.
+                let fine = if e.direct() {
+                    self.moved.is_none() && self.tunnels.direct && self.is_member(who)
+                } else {
+                    up(self, who, &e.lane)
+                };
+                !fine || matches!(e.mux.phase(), Phase::Over(_))
             })
             .map(|(k, _)| *k)
             .collect();
@@ -581,7 +603,7 @@ impl Network {
         }
         let mux = Mux::new(first.is_none(), who);
         let (tx, inbox) = mpsc::channel(INBOX);
-        let handle = EndHandle { mux: mux.clone(), inbox: tx, lane: lane.clone() };
+        let handle = EndHandle { mux: mux.clone(), inbox: Some(tx), lane: lane.clone() };
         self.tunnels.ends.insert((who, tunnel), handle);
         let end = End {
             shared: shared.clone(),
@@ -594,11 +616,51 @@ impl Network {
             inbox,
             lane,
             key,
-            hosting: self.is_host(),
+            about: self.id,
+            last_hop: self.is_host(),
+            direct: false,
             limit: self.patience(),
         };
         tokio::spawn(end.run(first));
         Some(mux)
+    }
+
+    /// The same, on a link of its own. Returns where its records come out, and
+    /// where they go in.
+    fn start_direct<A: App>(
+        &mut self,
+        shared: &Shared<A>,
+        who: [u8; 32],
+        tunnel: [u8; 16],
+        first: Option<Vec<u8>>,
+    ) -> (Arc<Mux>, Lane, mpsc::Sender<In>) {
+        // Whoever listens in on the handshake of the link learns nothing about
+        // us from these.
+        let (about, key) = ([0; 16], ([0; 32], tunnel));
+        let lane = Lane::default();
+        lane.open(about, key);
+        let mux = Mux::new(first.is_none(), who);
+        let (tx, inbox) = mpsc::channel(INBOX);
+        let handle = EndHandle { mux: mux.clone(), inbox: None, lane: lane.clone() };
+        self.tunnels.ends.insert((who, tunnel), handle);
+        let end = End {
+            shared: shared.clone(),
+            id: self.id,
+            me: self.me.clone(),
+            opener: first.is_none(),
+            tunnel,
+            mux: mux.clone(),
+            ports: self.tunnels.ports.clone(),
+            inbox,
+            lane: lane.clone(),
+            key,
+            about,
+            last_hop: true,
+            direct: true,
+            limit: self.patience(),
+        };
+        tokio::spawn(end.run(first));
+        (mux, lane, tx)
     }
 
     fn patience(&self) -> Duration {
@@ -612,26 +674,30 @@ impl Network {
     /// A tunnel to this member with room for one more stream: one we have, or
     /// a new one.
     fn tunnel_to<A: App>(&mut self, shared: &Shared<A>, who: [u8; 32]) -> Result<Arc<Mux>, Gone> {
-        if !self.is_member(&who) || who == self.my_pk() || self.lane_to(&who).is_none() {
+        if !self.is_member(&who) || who == self.my_pk() {
             return Err(Gone::Unreachable);
         }
         if !self.knows_tunnels(&who) {
             return Err(Gone::Off);
         }
-        let have: Vec<&Arc<Mux>> = self
-            .tunnels
-            .ends
-            .iter()
-            .filter(|((pk, _), e)| *pk == who && !matches!(e.mux.phase(), Phase::Over(_)))
-            .map(|(_, e)| &e.mux)
-            .collect();
-        let usable = |m: &&&Arc<Mux>| m.born.elapsed() < MAX_AGE && m.has_room();
-        if let Some(m) = have.iter().find(usable) {
-            return Ok((**m).clone());
+        let theirs = self.tunnels.ends.iter().filter(|((pk, _), _)| *pk == who);
+        let (direct, have): (Vec<_>, Vec<_>) = theirs
+            .map(|(_, e)| e)
+            .filter(|e| !matches!(e.mux.phase(), Phase::Over(_)))
+            .partition(|e| e.direct());
+        let usable = |m: &&Arc<Mux>| m.born.elapsed() < MAX_AGE && m.has_room();
+        // A direct one once it's up. Until then there's the host.
+        let up = direct.iter().map(|e| &e.mux).filter(|m| m.phase() == Phase::Ready);
+        if let Some(m) = up.chain(have.iter().map(|e| &e.mux)).find(usable) {
+            return Ok(m.clone());
+        }
+        if self.lane_to(&who).is_none() {
+            return Err(Gone::Unreachable);
         }
         if have.len() >= MAX_PER_PAIR {
             return Err(Gone::TooMany);
         }
+        self.fresh_talk(&who);
         let mut tunnel = [0u8; 16];
         OsRng.fill_bytes(&mut tunnel);
         self.start_end(shared, who, tunnel, None).ok_or(Gone::Unreachable)
@@ -676,6 +742,14 @@ impl Node {
     }
 }
 
+async fn open_on(mux: &Arc<Mux>, port: u16, limit: Duration) -> Result<Stream, Gone> {
+    let stream = mux.open(port)?;
+    match tokio::time::timeout(limit, stream.opened()).await {
+        Ok(res) => res.map(|()| stream),
+        Err(_) => Err(Gone::TimedOut),
+    }
+}
+
 /// Open a stream to a port of another member, by signing key.
 pub async fn connect<A: App>(
     shared: &Shared<A>,
@@ -683,7 +757,7 @@ pub async fn connect<A: App>(
     who: &[u8; 32],
     port: u16,
 ) -> Result<Stream, Gone> {
-    let mut again = true;
+    let (mut again, started) = (true, Instant::now());
     loop {
         let (mux, limit) = {
             let mut app = lock(shared);
@@ -696,11 +770,24 @@ pub async fn connect<A: App>(
         };
         let res = async {
             mux.settled().await?;
-            let stream = mux.open(port)?;
-            match tokio::time::timeout(limit, stream.opened()).await {
-                Ok(res) => res.map(|()| stream),
-                Err(_) => Err(Gone::TimedOut),
+            // A direct link may be moments away, and a stream stays where it
+            // was opened.
+            let pending = || {
+                let mut app = lock(shared);
+                let net = app.node().network(id);
+                net.is_some_and(|n| n.direct_pending(&mux))
+            };
+            while started.elapsed() < direct::WAIT && pending() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
+            let mux = {
+                let mut app = lock(shared);
+                let net = app.node().network_mut(id);
+                net.ok_or_else(|| Gone::Network("it's gone".to_string()))?
+                    .tunnel_to(shared, *who)?
+            };
+            mux.settled().await?;
+            open_on(&mux, port, limit).await
         };
         match res.await {
             // An idle tunnel was closed just as we were going to use it.

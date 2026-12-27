@@ -22,6 +22,7 @@ use crate::network::{Base, Network, Role};
 use crate::sleep::SleepWatch;
 use crate::supervise::supervise;
 use crate::transport::{Onion, Transport};
+use crate::tunnel::direct::Ticket;
 use crate::udp::{self, Outbox};
 
 pub struct Node {
@@ -46,6 +47,8 @@ pub struct Node {
     pub(crate) pumping: bool,
     /// See [`Node::allow_tunnels`].
     pub(crate) tunnels: bool,
+    /// Members who know where we are, for a direct link.
+    pub(crate) tickets: HashMap<[u8; 16], Ticket>,
     /// Test-only: panic in the next tick, outside any network.
     #[cfg(debug_assertions)]
     pub tick_fault: bool,
@@ -68,6 +71,7 @@ impl Node {
             steps: VecDeque::new(),
             pumping: false,
             tunnels: false,
+            tickets: HashMap::new(),
             #[cfg(debug_assertions)]
             tick_fault: false,
         }

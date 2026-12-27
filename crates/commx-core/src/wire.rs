@@ -201,6 +201,12 @@ pub enum WireMsg {
         peer: [u8; 32],
         reason: u8,
     },
+    /// First on a direct link between two members (CXN.md §5.5): one of them
+    /// was told this ticket by the other. It says nothing about the network,
+    /// since who is at the other end isn't proven yet.
+    DirectHello {
+        ticket: [u8; 16],
+    },
 }
 
 /// What a returning member signs: this channel, this room, this position.

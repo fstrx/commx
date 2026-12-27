@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
+use super::direct;
 use super::lane::{cost, Key, Lane, Payer};
 use super::mux::{Frame, Mux};
 use super::ports::Ports;
@@ -69,8 +70,13 @@ pub(crate) struct End<A> {
     pub lane: Lane,
     /// How our link names this tunnel.
     pub key: Key,
-    /// We're the host: our link credit comes back from the writer directly.
-    pub hosting: bool,
+    /// What the messages say it's about: nothing, on a direct link.
+    pub about: RoomId,
+    /// The next stop is the other end, so nobody lends us credit: it comes
+    /// back when our link has taken a record.
+    pub last_hop: bool,
+    /// Without the host.
+    pub direct: bool,
     pub limit: Duration,
 }
 
@@ -127,13 +133,13 @@ impl<A: App> End<A> {
     fn send(&self, data: Vec<u8>, open: bool) {
         let cost = cost(&data);
         self.mux.charge(cost);
-        let (room_id, (peer, tunnel)) = (self.id, self.key);
+        let (room_id, (peer, tunnel)) = (self.about, self.key);
         let msg = if open {
             WireMsg::TunnelOpen { room_id, tunnel, peer, data }
         } else {
             WireMsg::TunnelData { room_id, tunnel, peer, data }
         };
-        let payer = if self.hosting { Payer::Own(self.mux.clone()) } else { Payer::Nobody };
+        let payer = if self.last_hop { Payer::Own(self.mux.clone()) } else { Payer::Nobody };
         self.lane.push(self.key, msg, cost, payer);
     }
 
@@ -285,8 +291,13 @@ impl<A: App> End<A> {
         loop {
             tokio::select! {
                 f = self.open::<Frame>(&mut opener) => {
-                    mux.on_frame(f?, &self.ports)?;
                     heard = Instant::now();
+                    match f? {
+                        Frame::Direct(d) if !self.direct => {
+                            direct::heard(&self.shared, self.id, &mux, d)
+                        }
+                        f => mux.on_frame(f, &self.ports)?,
+                    }
                 }
                 f = mux.next_frame() => {
                     self.seal(&mut sealer, &f)?;
@@ -300,6 +311,15 @@ impl<A: App> End<A> {
                     if now.duration_since(said) > ALIVE_EVERY && mux.may_send() {
                         self.seal(&mut sealer, &Frame::Alive)?;
                         said = now;
+                    }
+                    if self.opener && !self.direct {
+                        let ask = lock(&self.shared)
+                            .node()
+                            .network_mut(&self.id)
+                            .and_then(|n| n.ask_direct(&mux.who));
+                        if let Some(ask) = ask {
+                            mux.say(Frame::Direct(ask));
+                        }
                     }
                     let old = self.opener && mux.born.elapsed() > MAX_AGE;
                     if mux.tick(now).is_some_and(|t| old || now.duration_since(t) > IDLE) {

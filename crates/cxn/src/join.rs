@@ -137,6 +137,14 @@ async fn greet<A: App>(
         WireMsg::Resume { room_id, member, next_seq, sig } => {
             (room_id, Hello::Resume { member, next_seq, sig })
         }
+        // A member we told where we are.
+        WireMsg::DirectHello { ticket } => {
+            let res = crate::tunnel::direct::admit(shared, only, ticket, reader, writer).await;
+            if let Err(mut writer) = res {
+                let _ = writer.send(&deny("invite invalid, used or expired")).await;
+            }
+            return None;
+        }
         // Password invite: prove who we are first, then take the proof.
         WireMsg::JoinHello { room_id, token } if only.is_none_or(|o| o == room_id) => {
             let hello =
@@ -462,6 +470,11 @@ async fn try_resume<A: App>(shared: &Shared<A>, id: RoomId) -> Result<bool> {
         let conn_id = peer.conn;
         net.role = Role::Member { host: peer };
         net.lost = None;
+        // If Tor was restarted meanwhile, our own onion service is gone.
+        net.listener = None;
+        if let Some(onion) = net.onion.take() {
+            node.transport.release(onion);
+        }
         net.sweep_tunnels();
         net.tell(Event::Reconnected);
         if let Some(path) = udp_id {

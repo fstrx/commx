@@ -182,6 +182,7 @@ impl Node {
             }
         }
         self.invites.retain(|_, i| &i.room_id != id);
+        self.tickets.retain(|_, t| !t.is_for(id));
         if let Some(onion) = &net.onion {
             self.transport.release(onion.clone());
         }

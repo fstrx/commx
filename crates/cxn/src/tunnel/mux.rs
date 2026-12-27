@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{watch, Notify};
 
+use super::direct::Direct;
 use super::ports::Ports;
 use super::{Gone, MAX_DATA, MAX_RECORD, TUNNEL_CREDIT};
 use crate::link::Bucket;
@@ -43,6 +44,8 @@ pub(crate) enum Frame {
     },
     /// Still here.
     Alive,
+    /// About a link without the host.
+    Direct(Direct),
 }
 
 pub(crate) const CANCELLED: u8 = 0;
@@ -248,6 +251,17 @@ impl Mux {
         self.st.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    pub fn opener(&self) -> bool {
+        self.opener
+    }
+
+    /// Something about the tunnel itself.
+    pub fn say(&self, f: Frame) {
+        if self.phase() == Phase::Ready {
+            let _ = self.answer(self.st(), f);
+        }
+    }
+
     pub fn phase(&self) -> Phase {
         self.phase.borrow().clone()
     }
@@ -445,7 +459,7 @@ impl Mux {
                 }
             }
             Frame::Reset { code, .. } => s.end(Gone::from_reset(code)),
-            Frame::Open { .. } | Frame::Alive => {}
+            Frame::Open { .. } | Frame::Alive | Frame::Direct(_) => {}
         }
         st.queue(stream);
         st.tidy(stream);

@@ -132,7 +132,7 @@ impl Network {
     pub(crate) fn new(b: Base) -> Self {
         let now = Instant::now();
         Self {
-            tunnels: Tunnels::new(b.chain.next_seq, &b.members),
+            tunnels: Tunnels::new(b.chain.next_seq, &b.members, b.over_tor),
             id: b.chain.room_id,
             cfg: b.cfg,
             me: b.me,

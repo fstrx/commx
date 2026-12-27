@@ -10,7 +10,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use commx_core::pq;
 use commx_core::secmem::Locked;
 use commx_core::wire::{self, WireMsg, NOISE_PROLOGUE};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -33,7 +33,7 @@ const TOR_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 const LINGER: Duration = Duration::from_secs(2);
 
 enum Mode {
-    Tcp { advertise: String },
+    Tcp { advertise: String, also: Vec<SocketAddr> },
     Tor { tor: std::sync::RwLock<Option<Arc<tor::Tor>>>, status: std::sync::Mutex<String> },
 }
 
@@ -62,7 +62,26 @@ pub struct Onion {
 
 impl Transport {
     pub fn tcp(advertise: String) -> Self {
-        Self { mode: Mode::Tcp { advertise } }
+        Self { mode: Mode::Tcp { advertise, also: Vec::new() } }
+    }
+
+    /// More addresses to tell members who may connect directly.
+    pub fn also_at(mut self, more: Vec<SocketAddr>) -> Self {
+        if let Mode::Tcp { also, .. } = &mut self.mode {
+            *also = more;
+        }
+        self
+    }
+
+    /// Where a member could connect to us, as plain addresses. None over Tor.
+    pub(crate) async fn addresses(&self) -> Vec<String> {
+        let Mode::Tcp { advertise, also } = &self.mode else { return Vec::new() };
+        // A name is for us to look up: they'd have to tell a stranger.
+        let first = tokio::time::timeout(TCP_TIMEOUT, tokio::net::lookup_host(advertise)).await;
+        let first = first.ok().and_then(|r| r.ok()).into_iter().flatten();
+        let mut all: Vec<SocketAddr> = first.take(2).chain(also.iter().copied()).collect();
+        all.dedup();
+        all.iter().map(|a| a.to_string()).collect()
     }
 
     pub fn tor() -> Self {
@@ -138,7 +157,7 @@ impl Transport {
     /// Our direct address (empty in Tor mode, where rooms have onions).
     pub fn advertised(&self) -> String {
         match &self.mode {
-            Mode::Tcp { advertise } => advertise.clone(),
+            Mode::Tcp { advertise, .. } => advertise.clone(),
             Mode::Tor { .. } => String::new(),
         }
     }
@@ -146,7 +165,7 @@ impl Transport {
     /// Short description for the status bar.
     pub fn label(&self) -> String {
         match &self.mode {
-            Mode::Tcp { advertise } => format!("tcp {advertise}"),
+            Mode::Tcp { advertise, .. } => format!("tcp {advertise}"),
             Mode::Tor { status, .. } => status.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         }
     }
@@ -155,7 +174,7 @@ impl Transport {
     /// connect (Tor only; browsers can't present the key, so not with --web).
     pub async fn room_endpoint(&self, private: bool) -> Result<Endpoint> {
         match &self.mode {
-            Mode::Tcp { advertise } => Ok(Endpoint { addr: advertise.clone(), onion: None }),
+            Mode::Tcp { advertise, .. } => Ok(Endpoint { addr: advertise.clone(), onion: None }),
             Mode::Tor { .. } => {
                 let tor = self.tor_ready()?;
                 let listener = TcpListener::bind("127.0.0.1:0").await?;
