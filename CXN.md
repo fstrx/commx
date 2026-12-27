@@ -3,7 +3,8 @@
 **Status:** draft 1, a proposal. It says what cxn should be, so the design can
 be argued with before there is code. Parts marked **[exists]** work in commx
 today; everything else is new, and nothing here can be used on its own yet.
-Step 1 of §12 is done: that existing code now lives in a crate of its own.
+Steps 1 and 2 of §12 are done: the crate `cxn` holds the network under a room,
+and streams between members work in it. commx doesn't switch them on yet.
 
 cxn is a userspace network layer: small private internets that you join by
 invite, that run over whatever connection there is, and that vanish when they
@@ -146,16 +147,21 @@ New `WireMsg` variants, appended to SPEC §8:
 |---|---|---|---|
 | 21 | `TunnelOpen` | both | `room_id`, `tunnel: [16]`, `peer: [32]`, `data` |
 | 22 | `TunnelData` | both | `room_id`, `tunnel: [16]`, `peer: [32]`, `data` |
-| 23 | `TunnelCredit` | both | `room_id`, `tunnel: [16]`, `peer: [32]`, `bytes: u32` |
+| 23 | `TunnelCredit` | H→M | `room_id`, `tunnel: [16]`, `peer: [32]`, `bytes: u32` |
 | 24 | `TunnelClose` | both | `room_id`, `tunnel: [16]`, `peer: [32]`, `reason: u8` |
 | 25 | `TunnelDgram` | both | `room_id`, `tunnel: [16]`, `peer: [32]`, `life: u8`, `data` (§6.1) |
 
 - `peer` is a member's `sign_pk`: the destination on the way to the host, the
   sender on the way from it. The host MUST replace it with the key of the
   connection the message came in on, never trust it.
-- `tunnel` is random, chosen by the opener. `(opener, tunnel)` identifies a
-  tunnel, so two members may open one to each other at the same moment.
-- `data` is at most 16 KiB.
+- `tunnel` is random, chosen by the opener. The two members and `tunnel`
+  together identify a tunnel. An opening message for one that exists already
+  MUST be ignored.
+- `data` is at most 16288 bytes, which with what's around it fills a 16 KiB
+  frame.
+- These messages MUST only be sent to a node that announced feature bit 0
+  (`TUNNELS`) in its `Caps` (SPEC §8). Others can't decode them, and drop the
+  connection.
 - The host MUST refuse a `peer` that isn't a member or didn't set the feature
   bit, with `TunnelClose { reason: 1 }`.
 - The host MAY itself be one end of a tunnel. It uses the same messages.
@@ -185,9 +191,25 @@ opener → target   sig_o = Sign_opener(channel_binding(h, "cxn-opener"))
 Each side MUST check the signature against the key it meant to reach (opener)
 or that `peer` names and the member list contains (target), before any stream
 is opened. A host that puts itself in the middle can't produce the signature.
+The signature travels in the first record each side sends, together with what
+§5.4 needs:
 
-The handshake MUST finish within 10 s (60 s over Tor). Frames are padded and
-the keys ratchet every 64 frames, as in SPEC §7.1.
+```
+Hello { sig: Vec<u8>, greeting: Greeting }
+```
+
+The handshake MUST finish within 10 s (60 s over Tor). The keys ratchet
+every 64 frames, as in SPEC §7.1. Records are padded so that the frame around
+them lands on one of the sizes given there: `padded_len(n + 16 + 96) - 96`
+bytes, tag included.
+
+**Signs of life.** Each end says something at least every 15 s, if only
+`Alive` (§6), and closes the tunnel after hearing nothing for 60 s. That's how
+a host is noticed that quietly stops carrying it.
+
+**Broken links.** A tunnel ends when either member's connection to the host
+does, also in a network that lets members come back (SPEC §12.4). What was on
+its way is lost, so there's nothing to resume.
 
 **Age.** After an hour, the opener SHOULD open a new tunnel, put new streams
 on it, and close the old one once its last stream ends.
@@ -200,9 +222,13 @@ cipher counts frames, so a gap breaks the tunnel. If it can't deliver, it
 closes the tunnel (reason 5).
 
 To keep that from costing unlimited memory, the host lends credit. A tunnel
-starts with 64 KiB in each direction. A sender MUST NOT have more than its
-credit in flight, and the host returns credit with `TunnelCredit` as it hands
-the bytes on. A sender that exceeds it has its tunnel closed (reason 4).
+starts with 256 KiB in each direction. A sender MUST NOT have more than its
+credit in flight, and the host returns credit with `TunnelCredit` as the bytes
+leave on the other link. A record counts as at least 256 bytes. A sender that
+exceeds its credit has its tunnel closed (reason 4).
+
+A sender SHOULD keep some credit back for small records, so that a keystroke
+doesn't wait behind a download in the same tunnel.
 
 Tunnel traffic shares the lowest-priority lane with files (**[exists]** in
 `commxd`), below heartbeats, chat and voice. The host MUST serve tunnels in
@@ -210,7 +236,7 @@ turn, so one download can't starve the others.
 
 ### 5.4 Comparing what the host said
 
-The first thing each side sends in a finished tunnel, before any stream, is
+Each side's `Hello` (§5.2) says where it stands:
 
 ```
 Greeting { next_seq: u64, head: [32], members: [32] }
@@ -224,8 +250,16 @@ the other's greeting against its own record at `next_seq`; whoever is behind
 waits up to 10 s for the missing blocks. A member that joined after `next_seq`
 can't compare, and says so instead of guessing.
 
-- **Equal:** every name is now confirmed by this member (§4).
-- **Different:** one of three is lying: the host, the other member, or a
+Then each side sends its verdict, and streams start once both have:
+
+```
+Verdict = Same (0) | CantTell (1) | Different (2)
+```
+
+- **Same**, from either side: the names of everyone who was a member at that
+  point are now confirmed by this member (§4).
+- **Different**, from either side, or still waiting for blocks after those
+  10 s: one of three is lying: the host, the other member, or a
   modified client. Which one can't be proven, so a client MUST close the
   tunnel, open no streams, and tell the user plainly. It MUST NOT end the
   network by itself, or any member could end it by sending a false greeting.
@@ -248,17 +282,23 @@ Frame = Open   { stream: u32, port: u16 }        (0)
       | Credit { stream: u32, bytes: u32 }       (3)
       | Fin    { stream: u32 }                   (4)   no more data from this side
       | Reset  { stream: u32, code: u8 }         (5)   both directions, now
+      | Alive                                    (6)   nothing to say
 ```
 
 encoded with postcard, as in SPEC §4.
 
-- The opener of the tunnel uses odd stream numbers, the target even ones. A
-  number MUST NOT be reused within a tunnel.
+- The opener of the tunnel uses odd stream numbers, the target even ones. Each
+  new stream's number MUST be higher than the last.
 - `Data` before `Accept` is a protocol error and closes the tunnel.
-- Each direction of a stream starts with 256 KiB of credit. The *receiver*
+- Each direction of a stream starts with 64 KiB of credit. The *receiver*
   returns credit as the application reads, so a slow reader slows its own
-  stream and no other. Exceeding it closes the tunnel.
-- A stream is over when both sides sent `Fin`, or one sent `Reset`.
+  stream and no other. Exceeding it closes the tunnel. The receiver MAY give
+  more once the application reads; this implementation goes up to 1 MiB, for 16
+  streams at a time.
+- A stream is over when both sides sent `Fin`, or one sent `Reset`. What
+  arrived before a `Fin` can still be read after a `Reset`.
+- If a stream ends any other way, the application MUST get an error, never
+  something that looks like the end of the data.
 
 Reset codes: 0 cancelled, 1 refused, 2 local service unreachable, 3 too many.
 
@@ -547,21 +587,32 @@ and not require callers to implement traits.
 
 | item | limit |
 |---|---|
-| tunnel record | 16 KiB |
+| tunnel record | 16288 bytes |
 | tunnels per pair of members | 4 |
 | tunnels per member | 64 |
 | new tunnels per member | 5/s, burst 20 |
 | streams per tunnel | 256 |
 | new streams per tunnel | 50/s, burst 100 |
-| credit, tunnel / stream | 64 KiB / 256 KiB per direction |
+| credit, tunnel | 256 KiB per direction |
+| credit, stream | 64 KiB per direction, up to 1 MiB once read from |
 | datagram | 1024 bytes |
 | datagrams per member | 256 KiB/s |
 | tunnel with no streams | closed after 5 min |
 | stream waiting for `Accept` | 10 s (60 s over Tor) |
 
-These are first guesses. The tunnel credit caps speed at 64 KiB per round
-trip to the host: plenty on a LAN, about 1.3 MB/s at 50 ms, and slow over Tor.
-Measure before freezing it.
+These are first guesses, except the credit. It caps speed at about 200 KiB
+per round trip to the host. Measured on one machine, with the distance
+simulated and both members equally far from the host:
+
+| to the host and back | speed | a byte there and back, during a download |
+|---|---|---|
+| 0 ms | 52 MB/s | 7 ms |
+| 20 ms | 8.1 MB/s | 47 ms |
+| 50 ms | 3.7 MB/s | 107 ms |
+| 150 ms | 1.3 MB/s | 307 ms |
+
+More credit would be faster and cost the host more memory. Direct links
+(step 4) are the better answer.
 
 ## 12. Order of work
 
@@ -571,10 +622,13 @@ Each step is useful if the next one never happens.
    of `commxd` into a `cxn` crate. commx behaves exactly as before, and its
    tests pass unchanged. The crate has no friendly API yet: a program on top handles
    the network's events itself, as commxd does (`crates/cxn/src/app.rs`). The
-   API of §9 comes with the next two steps, built on that.
-2. **Tunnels and streams** (§5, §6), with a hostile-host test: a host that
-   reorders, drops, replays, swaps `peer`, sits in the middle or lies about the
-   member list gets nothing but a closed tunnel and a warning.
+   API of §9 comes with step 3, built on that.
+2. **Tunnels and streams. Done.** §5 and §6, with a hostile-host test: a host
+   that reorders, drops, replays, swaps `peer`, sits in the middle or lies about
+   the member list gets nothing but a closed tunnel and a warning
+   (`crates/cxn/src/tunnel/tests.rs`). `cxn::connect` and `Node::listen` open
+   and take streams. They're off until a program calls `Node::allow_tunnels`,
+   and commx doesn't, since it has no use for them before step 3.
 3. **Getting programs in** (§7, §8). Done when the example in §1 works on two
    machines, also over Tor, and a second user on one of them can't use it.
 4. **Direct links.** Two members connect without the host. Part of 1.0: without

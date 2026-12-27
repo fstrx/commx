@@ -78,7 +78,11 @@ Dependencies point one way: `commx-core` ← everything; `cxn`, `commx-radio` �
 8. **[`cxn/src/app.rs`](crates/cxn/src/app.rs)** and
    **[`commxd/src/state.rs`](crates/commxd/src/state.rs)**: the seam, from both
    sides. `Event`, `App`, `pump`; then `Daemon`, `Chat` and `Room`.
-9. Pick a feature: messages (`lines.rs`), calls (`call.rs`, `cxn/udp.rs`), files
+9. **[`cxn/src/tunnel/`](crates/cxn/src/tunnel)**: streams between two members
+   that the host carries and can't read ([CXN.md](CXN.md) §5, §6). `mod.rs` is the
+   network's side and the relay, `end.rs` the task at each end, `mux.rs` the
+   streams. Not switched on in commx yet.
+10. Pick a feature: messages (`lines.rs`), calls (`call.rs`, `cxn/udp.rs`), files
    (`transfer.rs`, `files.rs`), Tor (`cxn/transport/tor.rs`), browsers (`web.rs` +
    `commx-web`), radio (`radio.rs` + `commx-radio`).
 
@@ -183,7 +187,8 @@ a panic costs at most one room, never the daemon.
 | boundary | entry point | what guards it |
 |---|---|---|
 | Network, before auth | `cxn/join.rs::handle_inbound`, `web.rs::sniff` / `read_head` | `cxn/door.rs` (64 connections, 8 per address), handshake timeouts, frame size limits |
-| Noise channel | `cxn/transport/mod.rs::handshake` | prologue `commx-noise-v4`, exact payload lengths, ML-KEM key validation |
+| Tunnels (off in commx) | `cxn/tunnel/mod.rs::on_tunnel` (host), `end.rs` and `mux.rs::on_frame` (ends) | credit and tunnel limits per member, sender's key taken from the link; between the ends: own handshake, signatures, compared member lists |
+| Noise channel | `cxn/noise.rs`, `cxn/transport/mod.rs::handshake` | prologue `commx-noise-v4`, exact payload lengths, ML-KEM key validation |
 | Peer messages | `cxn/killswitch.rs::on_wire`, then `Daemon::on_message` | per-member rate limit (`Network::submitted`), signature and chain checks, bounded queues (`Peer::send`) |
 | UDP datagrams | `cxn/udp.rs::on_datagram` → `UdpPath::open` | path id lookup, AEAD, ratchet window |
 | Radio packets | `commx-radio/src/room.rs::on_packet` | tag, AEAD, replay window, signatures/MACs, padding checks |
@@ -194,6 +199,7 @@ a panic costs at most one room, never the daemon.
 
 | file | what it covers |
 |---|---|
+| [`crates/cxn/src/tunnel/tests.rs`](crates/cxn/src/tunnel/tests.rs) | Tunnels: a host that drops, repeats, reorders, replays, forges, impersonates or lies about members; members that ignore limits; random frames. |
 | [`crates/cxn/tests/network.rs`](crates/cxn/tests/network.rs) | Networks with no chat on them, several nodes in one process: one order for all, the kill modes, and the order things are said in when someone leaves. |
 | [`crates/commxd/tests/rooms.rs`](crates/commxd/tests/rooms.rs) | End to end with real `commxd` processes: kill modes, SIGKILL/SIGSTOP drops, files, calls (UDP and TCP), Tor, IPv6, fault containment, password invites, radio handover. |
 | [`crates/commxd/tests/features.rs`](crates/commxd/tests/features.rs) | Kicks, approval, replies and edits, expiry, reconnecting, photos, aliases. |

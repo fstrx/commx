@@ -315,6 +315,10 @@ fingerprint is shown next to the invite, to be compared out of band.
 | 19 | `Resume` | M→H | `room_id`, `member: [32]`, `next_seq: u64`, `sig` (§12.4) |
 | 20 | `ResumeOk` | H→M | `host_sig` (§12.4) |
 
+Variants 21 to 24 carry tunnels between members and are described in
+[CXN.md](CXN.md) §5. They're only sent to a node that announced feature bit 0
+(`TUNNELS`) in `Caps`, which commx doesn't do yet. No other bits are defined.
+
 Signatures (`sig`, `host_sig`) are `Vec<u8>` holding 64 bytes. A node MUST
 ignore messages that make no sense for the peer's role (for example a
 `Block` from a member).
@@ -325,7 +329,7 @@ connection per room.
 ```
 RoomConfig { name: String, kill_mode: KillMode, grace_secs: u64, is_dm: bool,
              announce_only: bool, ttl_secs: Option<u32>, max_age_secs: Option<u64>, resume: bool }
-Caps       { proto: u16, features: u64 }        ; proto = 4, no feature bits defined yet
+Caps       { proto: u16, features: u64 }        ; proto = 4
 KillMode   = HostOnly (0) | AnyMember (1)
 Sealed     { eph_pk: [32], nonce: [24], ct: Vec<u8> }
 ```
