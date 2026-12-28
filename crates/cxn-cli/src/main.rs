@@ -158,11 +158,16 @@ enum Cmd {
         /// a piece of your own network to the members.
         #[arg(long, value_name = "IP")]
         elsewhere: Option<String>,
+        #[command(flatten)]
+        udp: Udp,
     },
     /// Stop sharing a port.
     Unexpose {
         /// The one the others use.
         port: u16,
+        /// It's a UDP port.
+        #[arg(long)]
+        udp: bool,
         #[arg(long = "in")]
         net: Option<String>,
     },
@@ -184,10 +189,17 @@ enum Cmd {
         /// The local port [default: the same, or any if it's taken]
         #[arg(long)]
         local: Option<u16>,
+        #[command(flatten)]
+        udp: Udp,
     },
     /// Who is behind a connection to an exposed program? It only sees
     /// 127.0.0.1 and a source port.
-    Who { port: u16 },
+    Who {
+        port: u16,
+        /// It's a UDP port.
+        #[arg(long)]
+        udp: bool,
+    },
     /// Start the SOCKS5 proxy, and print settings for programs that use one:
     /// `eval "$(cxn env)"`. It leads to cxn names only.
     Env,
@@ -198,6 +210,25 @@ enum Cmd {
     Start(Start),
     /// Leave every network and stop the node.
     Stop,
+}
+
+/// For a UDP port rather than a TCP one.
+#[derive(Args)]
+struct Udp {
+    /// It's a UDP port, as most games use.
+    #[arg(long)]
+    udp: bool,
+    /// How many milliseconds what we send is worth having: 50, 100, 250 or
+    /// 1000. If it has to wait longer on the way, it's dropped.
+    #[arg(long, value_name = "MS", requires = "udp", default_value = "100",
+          value_parser = ask::Life::parse)]
+    life: ask::Life,
+}
+
+impl Udp {
+    fn life(self) -> Option<ask::Life> {
+        self.udp.then_some(self.life)
+    }
 }
 
 #[derive(Args, Default)]
@@ -344,16 +375,17 @@ async fn command(cmd: Cmd, dir: &Path) -> Result<()> {
         Cmd::Verify { who, matches, forget } => {
             (Ask::Verify { who, matches: (matches || forget).then_some(matches) }, false)
         }
-        Cmd::Expose { port, name, remote, to, net, elsewhere } => {
-            (Ask::Expose(Expose { port, name, remote, to, net, elsewhere }), false)
+        Cmd::Expose { port, name, remote, to, net, elsewhere, udp } => {
+            let udp = udp.life();
+            (Ask::Expose(Expose { port, name, remote, to, net, elsewhere, udp }), false)
         }
-        Cmd::Unexpose { port, net } => (Ask::Unexpose { port, net }, false),
-        Cmd::Map { target, local } => (Ask::Map { target, local }, false),
+        Cmd::Unexpose { port, net, udp } => (Ask::Unexpose { port, net, udp }, false),
+        Cmd::Map { target, local, udp } => (Ask::Map { target, local, udp: udp.life() }, false),
         Cmd::Open { target, browser } => {
             with = Some(browser::Browser::find(browser)?);
             (Ask::Open { target }, false)
         }
-        Cmd::Who { port } => (Ask::Who { port }, false),
+        Cmd::Who { port, udp } => (Ask::Who { port, udp }, false),
         Cmd::Env => (Ask::Env, false),
         Cmd::Watch => (Ask::Watch, false),
         Cmd::Stop => (Ask::Stop, false),

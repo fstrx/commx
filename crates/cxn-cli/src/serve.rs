@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{broadcast, Notify};
 
-use crate::ask::{Answer, Ask, Expose};
+use crate::ask::{Answer, Ask, Expose, Life};
 use crate::{endpoint, Start};
 
 /// Fixed, so a router can forward it.
@@ -44,6 +44,15 @@ const SENSITIVE: &[(u16, &str)] = &[
     (27017, "a MongoDB database, which often asks for no password"),
 ];
 
+const SENSITIVE_UDP: &[(u16, &str)] = &[
+    (53, "a DNS server: members can look up names in your own network"),
+    (69, "TFTP, which hands files to anyone"),
+    (161, "SNMP, which often tells anyone about this machine"),
+    (2049, "a network file system"),
+    (3389, "Remote Desktop"),
+    (11211, "memcached, which asks for no password"),
+];
+
 fn log(msg: &str) {
     // Nobody may be there to read it, which isn't worth a panic.
     let _ = writeln!(std::io::stderr(), "cxn: {msg}");
@@ -52,6 +61,7 @@ fn log(msg: &str) {
 struct Shown {
     net: Net,
     port: u16,
+    udp: bool,
     name: String,
     /// Where it leads, and who may use it.
     what: String,
@@ -386,7 +396,8 @@ impl Served {
                 let them = member(&net, &who)?;
                 for s in net.services(&who).await? {
                     let name = if s.name.is_empty() { "(no name)" } else { &s.name };
-                    out.say(format!("{}:{}  {name}", them.host, s.port)).await?;
+                    let udp = if s.udp { " (UDP)" } else { "" };
+                    out.say(format!("{}:{}{udp}  {name}", them.host, s.port)).await?;
                 }
                 Ok(())
             }
@@ -411,17 +422,20 @@ impl Served {
                 .await
             }
             Ask::Expose(e) => self.expose(e, out).await,
-            Ask::Unexpose { port, net } => {
+            Ask::Unexpose { port, net, udp } => {
                 let net = self.net(net.as_deref())?;
                 let mut shown = hold(&self.shown);
                 let before = shown.len();
-                shown.retain(|s| s.net != net || s.port != port);
+                shown.retain(|s| s.net != net || (s.port, s.udp) != (port, udp));
                 if shown.len() == before {
-                    bail!("port {port} isn't shared in {}", net.label());
+                    let udp = if udp { "UDP " } else { "" };
+                    bail!("{udp}port {port} isn't shared in {}", net.label());
                 }
                 Ok(())
             }
-            Ask::Map { target, local } => self.map(&target, local, out).await,
+            Ask::Map { target, local, udp } => {
+                self.map(&target, local, udp.map(Life::get), out).await
+            }
             Ask::Open { target } => {
                 let (host, port) = split_port(&target).unwrap_or((&target, 80));
                 let (net, _) = self.node.resolve(host)?;
@@ -432,8 +446,9 @@ impl Served {
                 let why = net.ended().await;
                 bail!("the network ended: {}", clean(&why))
             }
-            Ask::Who { port } => {
-                let key = self.node.caller(port).context("no connection from that port")?;
+            Ask::Who { port, udp } => {
+                let key = if udp { self.node.caller_udp(port) } else { self.node.caller(port) };
+                let key = key.context("no connection from that port")?;
                 let hosts: Vec<_> = self
                     .node
                     .networks()
@@ -579,22 +594,37 @@ impl Served {
             let keys = e.to.iter().map(|n| net.find(n)).collect::<Result<HashSet<_>>>()?;
             (Allow::Only(keys), format!("{} only", list(e.to)))
         };
-        let exposed = net.expose(port, &name, target, allow)?;
+        let udp = e.udp.is_some();
+        let exposed = match e.udp {
+            Some(life) => net.expose_udp(port, &name, target, allow, life.get())?,
+            None => net.expose(port, &name, target, allow)?,
+        };
+        let place = if udp { format!("UDP {place}") } else { place };
         let what = format!("{place}, for {whom}");
         let title = if name.is_empty() { "It".to_string() } else { name.clone() };
-        hold(&self.shown).push(Shown { net: net.clone(), port, name, what, _exposed: exposed });
+        hold(&self.shown).push(Shown {
+            net: net.clone(),
+            port,
+            udp,
+            name,
+            what,
+            _exposed: exposed,
+        });
         let me = net.members().into_iter().find(|m| m.is_me).map(|m| m.host).unwrap_or_default();
         out.say(format!("{title} ({place}) is open to {whom}: {me}:{port}")).await?;
-        if !target.is_up().await {
+        // With UDP there's no telling.
+        if !udp && !target.is_up().await {
             out.note(format!(
                 "Nothing answers at {place} yet. Start your program there; no need to expose it \
                  again."
             ))
             .await?;
         }
-        if let Some((_, what)) = SENSITIVE.iter().find(|(p, _)| *p == e.port) {
+        let sensitive = if udp { SENSITIVE_UDP } else { SENSITIVE };
+        if let Some((_, what)) = sensitive.iter().find(|(p, _)| *p == e.port) {
+            let flag = if udp { " --udp" } else { "" };
             out.note(format!(
-                "Careful: that's usually {what}. `cxn unexpose {port}` closes it again."
+                "Careful: that's usually {what}. `cxn unexpose {port}{flag}` closes it again."
             ))
             .await?;
         }
@@ -604,17 +634,40 @@ impl Served {
         Ok(())
     }
 
-    async fn map(&self, target: &str, local: Option<u16>, out: &mut Out) -> Result<()> {
+    async fn map(
+        &self,
+        target: &str,
+        local: Option<u16>,
+        udp: Option<cxn::Life>,
+        out: &mut Out,
+    ) -> Result<()> {
         let (host, port) = split_port(target)?;
         let (net, who) = self.node.resolve(host)?;
-        let forward = match (net.forward(&who, port, local.unwrap_or(port)).await, local) {
+        let lead = async |local| match udp {
+            Some(life) => net.forward_udp(&who, port, local, life).await,
+            None => net.forward(&who, port, local).await,
+        };
+        let forward = match (lead(local.unwrap_or(port)).await, local) {
             (Ok(f), _) => f,
             (Err(e), Some(_)) => return Err(e),
             // It was only a wish.
-            (Err(_), None) => net.forward(&who, port, 0).await?,
+            (Err(_), None) => lead(0).await?,
         };
         let them = member(&net, &who)?.host;
-        out.say(format!("{} leads to {them}:{port}", forward.addr())).await?;
+        let kind = if udp.is_some() { " (UDP)" } else { "" };
+        out.say(format!("{} leads to {them}:{port}{kind}", forward.addr())).await?;
+        // A program that speaks UDP gets no answer rather than an error, so
+        // say it here.
+        if udp.is_some() {
+            let list = net.services(&who).await;
+            if list.is_ok_and(|l| !l.iter().any(|s| s.udp && s.port == port)) {
+                out.note(format!(
+                    "{them} doesn't share UDP port {port} with you, so far. Once they do, it \
+                     works: cxn expose {port} --udp"
+                ))
+                .await?;
+            }
+        }
         // The client goes, or the network does. Either way the port goes too.
         let why = net.ended().await;
         bail!("the network ended: {}", clean(&why))

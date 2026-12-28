@@ -2,9 +2,10 @@
 //! their own node, and the programs on both ends have never heard of cxn.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// Someone with a machine of their own, as far as cxn can tell.
@@ -50,7 +51,12 @@ impl Person {
 
     /// `cxn map`, and the address it prints.
     fn map(&self, target: &str) -> (Running, SocketAddr) {
-        let mut child = self.cmd(&["map", target]).stdout(Stdio::piped()).spawn().unwrap();
+        self.map_with(&[target])
+    }
+
+    fn map_with(&self, args: &[&str]) -> (Running, SocketAddr) {
+        let mut child =
+            self.cmd(&[&["map"], args].concat()).stdout(Stdio::piped()).spawn().unwrap();
         let mut line = String::new();
         BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
         (Running(child), line.split(' ').next().unwrap().parse().unwrap())
@@ -91,6 +97,37 @@ fn website() -> u16 {
         }
     });
     port
+}
+
+/// A game Bob hosts: every player hears back what they said, and the port
+/// they seem to have. Also returns what it hears.
+fn game() -> (u16, mpsc::Receiver<String>) {
+    let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = s.local_addr().unwrap().port();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = [0; 2000];
+        while let Ok((n, from)) = s.recv_from(&mut buf) {
+            let said = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let _ = s.send_to(format!("{} {said}", from.port()).as_bytes(), from);
+            let _ = tx.send(said);
+        }
+    });
+    (port, rx)
+}
+
+/// Says it until there's an answer: some may get lost.
+fn play(at: SocketAddr, say: &str) -> String {
+    let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+    s.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+    let mut buf = [0; 2000];
+    for _ in 0..20 {
+        s.send_to(say.as_bytes(), at).unwrap();
+        if let Ok(n) = s.recv(&mut buf) {
+            return String::from_utf8(buf[..n].to_vec()).unwrap();
+        }
+    }
+    panic!("no answer from {at}");
 }
 
 fn get(at: SocketAddr) -> std::io::Result<String> {
@@ -248,6 +285,39 @@ fn a_node_starts_by_itself_and_only_once() {
     assert!(bob.fails(&["start", "--listen", &addr]).contains(&addr));
 }
 
+#[test]
+fn a_game_over_udp() {
+    let bob = Person::new("udp", "bob", DIRECT);
+    let alice = Person::new("udp", "alice", DIRECT);
+    alice.ok(&["join", &bob.ok(&["new", "lounge"])]);
+    // Before it's shared, there's a hint.
+    let o = alice.cmd(&["map", "bob.lounge:27015", "--udp"]).stderr(Stdio::piped()).spawn();
+    let mut o = Running(o.unwrap());
+    let mut hint = String::new();
+    BufReader::new(o.0.stderr.take().unwrap()).read_line(&mut hint).unwrap();
+    assert!(hint.contains("doesn't share UDP port 27015"), "{hint}");
+    drop(o);
+
+    let (port, _) = game();
+    let port = port.to_string();
+    let args = ["expose", &port, "--port", "27015", "--udp", "--life", "250", "--as", "game"];
+    let said = bob.ok(&args);
+    assert!(said.contains(&format!("UDP 127.0.0.1:{port}")), "{said}");
+    assert_eq!(alice.ok(&["ls", "bob.lounge"]), "bob.lounge:27015 (UDP)  game");
+    let (_map, at) = alice.map_with(&["bob.lounge:27015", "--udp"]);
+    let heard = play(at, "jump");
+    let (source, said) = heard.split_once(' ').unwrap();
+    assert_eq!(said, "jump");
+    assert_eq!(bob.ok(&["who", source, "--udp"]), "alice.lounge");
+    bob.fails(&["who", source]);
+    // UDP and TCP ports of the same number are two things.
+    bob.fails(&["unexpose", "27015"]);
+    bob.ok(&["unexpose", "27015", "--udp"]);
+    assert_eq!(alice.ok(&["ls", "bob.lounge"]), "");
+    let why = bob.fails(&["expose", "1", "--udp", "--life", "77"]);
+    assert!(why.contains("one of 50, 100, 250, 1000"), "{why}");
+}
+
 /// Another user of this machine gets nothing out of our ports. Needs `sudo`
 /// without a password, a user "nobody" and `curl`, as on a CI runner:
 /// `cargo test -p cxn-cli -- --ignored another_user`.
@@ -282,6 +352,18 @@ fn another_user_is_refused() {
         assert_eq!(curl(sudo, &["-x", &without, &named]), !sudo, "socks, sudo: {sudo}");
         assert!(curl(sudo, &["-x", &with_password, &named]), "password, sudo: {sudo}");
     }
+    // The same for UDP. TFTP starts by sending the name of a file.
+    let (port, heard) = game();
+    bob.ok(&["expose", &port.to_string(), "--port", "69", "--udp", "--life", "1000"]);
+    let (_map, at) = alice.map_with(&["bob.lounge:69", "--udp"]);
+    play(at, "ready");
+    while heard.try_recv().is_ok() {}
+    for sudo in [false, true] {
+        let name = format!("tftp://{at}/sudo-{sudo}");
+        curl(sudo, &["-m", "4", &name]);
+        let got: Vec<String> = heard.try_iter().collect();
+        assert_eq!(got.iter().any(|h| h.contains("sudo-")), !sudo, "sudo: {sudo}, {got:?}");
+    }
     // The control socket is just as closed.
     let mut c = Command::new("sudo");
     c.args(["-n", "-u", "nobody", env!("CARGO_BIN_EXE_cxn"), "--dir"]).arg(&alice.dir).arg("ls");
@@ -306,6 +388,14 @@ fn the_same_over_tor() {
     let started = Instant::now();
     assert!(get(at).unwrap().contains("GET /hello"));
     eprintln!("second page after {:?}", started.elapsed());
+    // Datagrams get there, too, if not in time for much.
+    let (port, _) = game();
+    bob.ok(&["expose", &port.to_string(), "--port", "5", "--udp", "--life", "1000"]);
+    let (_map, at) = alice.map_with(&["bob.lounge:5", "--udp", "--life", "1000"]);
+    play(at, "first");
+    let started = Instant::now();
+    assert!(play(at, "jump").ends_with(" jump"));
+    eprintln!("a datagram there and back in {:?}", started.elapsed());
 }
 
 /// The same, and nobody asks for a direct link: over Tor there's one anyway,

@@ -17,10 +17,10 @@ pub enum Ask {
     List { who: Option<String>, long: bool },
     Verify { who: String, matches: Option<bool> },
     Expose(Expose),
-    Unexpose { port: u16, net: Option<String> },
-    Map { target: String, local: Option<u16> },
+    Unexpose { port: u16, net: Option<String>, udp: bool },
+    Map { target: String, local: Option<u16>, udp: Option<Life> },
     Open { target: String },
-    Who { port: u16 },
+    Who { port: u16, udp: bool },
     Env,
     Watch,
     Stop,
@@ -34,6 +34,24 @@ pub struct Expose {
     pub to: Vec<String>,
     pub net: Option<String>,
     pub elsewhere: Option<String>,
+    pub udp: Option<Life>,
+}
+
+/// Milliseconds: how long a datagram is worth having.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct Life(pub u16);
+
+impl Life {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let known = cxn::Life::ALL.map(|l| l.time().as_millis().to_string());
+        let ok = known.iter().any(|k| k == s).then(|| s.parse().ok()).flatten();
+        ok.map(Self).ok_or_else(|| format!("one of {}", known.join(", ")))
+    }
+
+    pub fn get(self) -> cxn::Life {
+        let same = |l: &cxn::Life| l.time().as_millis() == self.0 as u128;
+        cxn::Life::ALL.into_iter().find(same).unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
