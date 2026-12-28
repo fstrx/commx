@@ -26,6 +26,8 @@ pub const PROTO: u16 = 4;
 
 /// Feature bit: carries or answers tunnels (CXN.md §5).
 pub const TUNNELS: u64 = 1;
+/// Feature bit: and datagrams (CXN.md §6.1).
+pub const DATAGRAMS: u64 = 2;
 
 impl Caps {
     /// What every commx speaks. Features come on top.
@@ -206,6 +208,16 @@ pub enum WireMsg {
     /// since who is at the other end isn't proven yet.
     DirectHello {
         ticket: [u8; 16],
+    },
+    /// Sent once, and not worth having after a while (CXN.md §6.1). Only to a
+    /// peer with the `DATAGRAMS` feature. `peer` as above; `life` is how long
+    /// it may wait anywhere, readable for whoever passes it on.
+    TunnelDgram {
+        room_id: RoomId,
+        tunnel: [u8; 16],
+        peer: [u8; 32],
+        life: u8,
+        data: Vec<u8>,
     },
 }
 

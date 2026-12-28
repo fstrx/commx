@@ -42,10 +42,20 @@ impl RoomKey {
 pub fn aead_encrypt(key: &[u8; 32], plaintext: &[u8], aad: &[u8]) -> Result<([u8; 24], Vec<u8>)> {
     let mut nonce = [0u8; 24];
     OsRng.fill_bytes(&mut nonce);
-    let ct = XChaCha20Poly1305::new(Key::from_slice(key))
-        .encrypt(XNonce::from_slice(&nonce), Payload { msg: plaintext, aad })
-        .map_err(|_| anyhow!("encrypt failed"))?;
-    Ok((nonce, ct))
+    Ok((nonce, aead_encrypt_with(key, &nonce, plaintext, aad)?))
+}
+
+/// With a nonce of the caller's. The same one twice under one key gives both
+/// messages away, so this is for keys whose messages are counted.
+pub fn aead_encrypt_with(
+    key: &[u8; 32],
+    nonce: &[u8; 24],
+    plaintext: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>> {
+    XChaCha20Poly1305::new(Key::from_slice(key))
+        .encrypt(XNonce::from_slice(nonce), Payload { msg: plaintext, aad })
+        .map_err(|_| anyhow!("encrypt failed"))
 }
 
 pub fn aead_decrypt(
