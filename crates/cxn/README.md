@@ -25,6 +25,10 @@ let net = node.join(Identity::generate("alice"), "cx1:...").await?;
 let mut stream = net.connect("bob", 7000).await?;
 ```
 
+For games and calls, where late is as bad as lost, there are datagrams:
+`net.datagrams(27015, Life::Ms100)`. They go over UDP if it gets through, and
+whoever holds one that has waited too long throws it out.
+
 The program for everyone else is in `cxn-cli`:
 
 ```

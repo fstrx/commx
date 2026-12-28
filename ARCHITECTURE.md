@@ -82,8 +82,8 @@ Dependencies point one way: `commx-core` ← everything; `cxn`, `commx-radio` �
 9. **[`cxn/src/tunnel/`](crates/cxn/src/tunnel)**: streams between two members
    that the host carries and can't read ([CXN.md](CXN.md) §5, §6). `mod.rs` is the
    network's side and the relay, `end.rs` the task at each end, `mux.rs` the
-   streams, `direct.rs` links that don't need the host. Not switched on in commx
-   yet.
+   streams, `dgram.rs` datagrams, `direct.rs` links that don't need the host. Not
+   switched on in commx yet.
 10. **[`cxn/src/api.rs`](crates/cxn/src/api.rs)** and
    [`cxn/src/local/`](crates/cxn/src/local): the API for programs, and the ways in
    for programs that don't know cxn. commx uses neither.
@@ -193,8 +193,9 @@ a panic costs at most one room, never the daemon.
 |---|---|---|
 | Network, before auth | `cxn/join.rs::handle_inbound`, `web.rs::sniff` / `read_head` | `cxn/door.rs` (64 connections, 8 per address), handshake timeouts, frame size limits |
 | Tunnels (off in commx) | `cxn/tunnel/mod.rs::on_tunnel` (host), `end.rs` and `mux.rs::on_frame` (ends) | credit and tunnel limits per member, sender's key taken from the link; between the ends: own handshake, signatures, compared member lists |
+| Datagrams (off in commx) | `cxn/tunnel/dgram.rs::on_dgram` (host), `Dgrams::open` (ends) | only along a tunnel that exists, bytes per second per member, sizes and lifetimes that exist; between the ends: AEAD, replay window, ratchet |
 | Direct links (off in commx) | `cxn/tunnel/direct.rs::admit` (incoming), `heard` (what a member says) | tickets that work once and for one member, then the tunnel handshake; limits on which addresses a member can send us to, and how often |
-| Local ports (not in commx) | `cxn/local/guard.rs`, then `socks.rs`, `web.rs` | the operating system says who owns the other end; only cxn names lead anywhere |
+| Local ports (not in commx) | `cxn/local/guard.rs`, then `socks.rs`, `web.rs`, `udp.rs` | the operating system says who owns the other end; only cxn names lead anywhere |
 | Noise channel | `cxn/noise.rs`, `cxn/transport/mod.rs::handshake` | prologue `commx-noise-v4`, exact payload lengths, ML-KEM key validation |
 | Peer messages | `cxn/killswitch.rs::on_wire`, then `Daemon::on_message` | per-member rate limit (`Network::submitted`), signature and chain checks, bounded queues (`Peer::send`) |
 | UDP datagrams | `cxn/udp.rs::on_datagram` → `UdpPath::open` | path id lookup, AEAD, ratchet window |
@@ -207,6 +208,7 @@ a panic costs at most one room, never the daemon.
 | file | what it covers |
 |---|---|
 | [`crates/cxn/src/tunnel/tests.rs`](crates/cxn/src/tunnel/tests.rs) | Tunnels: a host that drops, repeats, reorders, replays, forges, impersonates or lies about members; members that ignore limits; random frames. |
+| [`crates/cxn/src/tunnel/tests/dgram.rs`](crates/cxn/src/tunnel/tests/dgram.rs) | Datagrams: a host that drops, repeats, alters or redirects them, members who flood, keys that move on, with UDP and without. |
 | [`crates/cxn/src/tunnel/tests/direct.rs`](crates/cxn/src/tunnel/tests/direct.rs) | Direct links: only if both want one, what's left when one breaks, stolen tickets, members who send us somewhere else. |
 | [`crates/cxn/tests/network.rs`](crates/cxn/tests/network.rs) | Networks with no chat on them, several nodes in one process: one order for all, the kill modes, and the order things are said in when someone leaves. |
 | [`crates/cxn/tests/programs.rs`](crates/cxn/tests/programs.rs) | The API, and ordinary programs on both ends: what gets through, what's refused, and that a cut never looks like the end. |

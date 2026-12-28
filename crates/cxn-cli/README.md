@@ -28,6 +28,7 @@ It isn't only for websites:
 | | |
 |---|---|
 | `cxn map bob.lounge:5432` | makes it a port of your own machine, for any program that speaks TCP |
+| `cxn map bob.lounge:27015 --udp` | the same for UDP, so for most games. Bob shares his server with `cxn expose 27015 --udp` |
 | `eval "$(cxn env)"` | lets programs that use a SOCKS5 proxy reach names like `bob.lounge.cxn` |
 | `cxn expose 8080 --to alice` | shares something with one member only |
 | `cxn verify alice.lounge` | shows a number to compare, to be sure it's Alice and nobody in between |
@@ -39,6 +40,7 @@ It isn't only for websites:
 
 - The host has to be reachable: on the same network, with a forwarded port
   (`cxn start --listen '[::]:4790' --advertise your.address:4790`), or over Tor.
+  Forward the port for TCP and for UDP: without UDP games work, but not well.
 - `cxn start --tor` does everything over Tor, if you have the `tor` program.
   Nobody needs a forwarded port then, and nobody learns anybody's IP address.
   Without it, the host sees the members' addresses and they see the host's.

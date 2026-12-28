@@ -79,7 +79,9 @@ support them.
 **Negotiation.** Bit 0 of `Caps.features` (SPEC §8) means "speaks cxn tunnels",
 bit 1 "and datagrams". The messages in §5 and §6.1 MUST be sent only to a peer
 that set the bit. A commx v4 member
-without the bit stays in the room and simply can't be reached.
+without the bit stays in the room and simply can't be reached. Members only hear
+the host's bits that way, so the two ends of a tunnel tell each other theirs in
+its `Hello` (§5.2).
 
 ## 4. Addresses and names
 
@@ -197,8 +199,11 @@ The signature travels in the first record each side sends, together with what
 §5.4 needs:
 
 ```
-Hello { sig: Vec<u8>, greeting: Greeting }
+Hello { sig: Vec<u8>, greeting: Greeting, features: u64 }
 ```
+
+`features` has the bits of §3 that this end set. An older end doesn't send it;
+what's read there is padding, so 0.
 
 The handshake MUST finish within 10 s (60 s over Tor). The keys ratchet
 every 64 frames, as in SPEC §7.1. Records are padded so that the frame around
@@ -214,7 +219,8 @@ does, also in a network that lets members come back (SPEC §12.4). What was on
 its way is lost, so there's nothing to resume.
 
 **Age.** After an hour, the opener SHOULD open a new tunnel, put new streams
-on it, and close the old one once its last stream ends.
+on it, and close the old one once its last stream ends and no datagram has used
+it for 10 s.
 
 ### 5.3 What the host may and may not do
 
@@ -393,31 +399,62 @@ K[n+1] = BLAKE3_derive_key("cxn dgram ratchet v0", K[n])
 aad    = room_id || tunnel || life
 ```
 
+- The keys belong to the tunnel (§5.2), and the other way has its own: K[0] is
+  `BLAKE3_derive_key("cxn dgram i2r v0", secret)` for what the opener sends,
+  `"cxn dgram r2i v0"` for the target, from the tunnel's `channel_secret`. The
+  `room_id` in `aad` is the network's on a direct link, too.
+- Either end sends datagrams only once the tunnel is ready for streams, and only
+  if both said in their `Hello` that they know them.
 - `life` is a class: 0 = 50 ms, 1 = 100 ms, 2 = 250 ms, 3 = 1 s. The program
   picks one per port; 100 ms is the default. The sender and the host each drop
   a datagram that has waited in their queues longer than that. Clocks aren't
-  synchronised, so only waiting counts, not travel time.
+  synchronised, so only waiting counts, not travel time. Waiting for the first
+  tunnel to a member doesn't count: whatever a game sends first may be late, but
+  should arrive.
 - When a queue is full, the oldest goes first, not the newest.
 - `ctr` never repeats. After 30 s on one key the sender skips ahead to the next
   multiple of 512, so keys ratchet with time as well. Old keys are erased; the
   receiver keeps the current and previous one, and follows a sender forward
   under the same limits as SPEC §13.4.
-- The receiver keeps a replay window of 1024 and drops what's outside it.
-- `bytes` is at most 1024. Size classes of `plain` are 128, 256, 512 and 1040.
-  Anything bigger is refused with an error the program sees, not split.
+- The receiver keeps a replay window of 1024 and drops what's outside it, or
+  under a key it no longer has.
+- `bytes` is at most 1200, since QUIC doesn't work with less and many games send
+  that much. Size classes of `plain` are 128, 256, 512, 1024 and 1208. Anything
+  bigger is refused with an error the program sees, not split. Up to 1016 bytes
+  always fit a path with an MTU of 1280, the least IPv6 allows. The biggest class
+  makes packets of up to 1394 bytes, which a VPN in between may be too narrow for.
 - `src` stands for the sender's local port, so that a game server can tell two
-  players behind one member apart.
+  players behind one member apart. An answer goes to that port, and streams and
+  datagrams have ports of their own.
 
 **Path.** Direct mode uses the UDP path that calls already have (SPEC §13.4),
-with a new `UdpMsg` variant 3 holding `tunnel`, `peer`, `life` and `data`. It
-all fits the 1200 bytes allowed there. Where UDP is blocked, and always over
-Tor, datagrams travel as `TunnelDgram` on the connection's media lane. That
-works, but it's late whenever TCP is late: over Tor, expect a turn-based game,
-not a shooter.
+with a new `UdpMsg` variant 3 holding `tunnel`, `peer`, `life` and `data`. Where
+UDP is blocked, and always over Tor, datagrams travel as
+
+```
+TunnelDgram { room_id, tunnel, peer, life: u8, data }              (26)
+```
+
+on the connection itself, after calls and before everything else. That works,
+but it's late whenever TCP is late: over Tor, expect a turn-based game, not a
+shooter.
+
+A direct link (§5.5) has a UDP path of its own, made from its `channel_secret` in
+the same way. Whoever dialled sends the pings, to the address that worked for
+TCP. `room_id` and `peer` are zero there, as in all its messages. With several
+tunnels to a member, a datagram takes one with UDP if there is one, and a direct
+one before one through the host. Nothing is lost by changing: only streams have
+to stay where they began.
+
+**What the host checks.** It passes on a datagram only between two members who
+have a tunnel through it, whose links both have bit 1, with a `life` it knows and
+a length that one of the size classes gives. It writes the sender's key into
+`peer` itself.
 
 **No flooding.** Datagrams have no flow control. Each member may send
-256 KiB/s, enforced by sender and host. A program that can use less SHOULD
-adapt by itself, as RFC 8085 asks of anything over UDP.
+256 KiB/s, enforced by sender and host, and by the receiver on a direct link. A
+program that can use less SHOULD adapt by itself, as RFC 8085 asks of anything
+over UDP.
 
 An observer sees sizes in four classes, and timing. Unlike a call, a game
 doesn't send at a constant rate, so when someone plays is visible.
@@ -428,16 +465,16 @@ doesn't send at a constant rate, so when someone plays is visible.
 
 ```
 cxn expose <local port> [--as <name>] [--port <n>] [--to <alias>]... [--in <network>]
+           [--udp [--life <ms>]]
 ```
-
-(`--udp` comes with step 5.)
 
 - The target is `127.0.0.1:<local port>`. Pointing it at another machine MUST
   need a separate, explicit flag, since it opens part of the user's LAN.
 - `--to` limits it to certain members, by key rather than by name.
 - It applies to one network and ends with it. It MUST NOT be saved to disk.
 - With `--udp` it takes datagrams. Each remote sender gets its own local
-  socket, closed after 60 s of silence, so the program can tell them apart.
+  socket, closed after 60 s of silence, so the program can tell them apart. One
+  member gets at most 64 of them.
 - The client SHOULD say plainly what is being shared and with whom, and warn
   about well-known sensitive ports (SSH, databases, the Docker API).
 
@@ -533,7 +570,12 @@ anyway, both are unnecessary.
 
 `cxn map` opens a local port that leads to one service of one member. It works
 for anything that lets you type an address: a game, an SSH client, a database
-tool. It ends with the network, or with Ctrl-C. (`--udp` comes with step 5.)
+tool. It ends with the network, or with Ctrl-C.
+
+With `--udp` it's a UDP port. Each local program that sends there gets a datagram
+port of its own, which only the member and port it asked for can answer. With
+`--life` it's `expose` for the way there: how long what *we* send is worth
+having.
 
 ### 8.3 SOCKS5
 
@@ -557,6 +599,11 @@ notice, because the check needs nothing from them:
    other end: `/proc/net/tcp` and `/proc/net/udp` on Linux, the user's own
    process list on macOS, the TCP and UDP tables on Windows. The same user is
    let in. A socket whose program is gone has no owner, whatever the table says.
+   UDP has no connections, so there it's about the port a datagram came from. If
+   several sockets could have sent it, all of them have to be the user's, and
+   since a port may change hands, the node asks again every 5 s. (On macOS it only
+   sees the user's own. The system doesn't let two users have one port unless both
+   ask to share it, as programs do for multicast.)
 2. Otherwise a SOCKS5 user name and password (RFC 1929) is accepted; `cxn env`
    prints one, fresh for each run.
 3. Anyone else is refused. If the owner can't be determined, that's a refusal
@@ -588,7 +635,16 @@ let reason = net.ended().await;
 
 `expose`, `forward`, `socks` and `web` do what the commands of §7 and §8 do.
 `net.allow_direct(true)` allows direct links (§5.5), as `cxn direct` does.
-Datagrams (`net.datagrams(27015, Life::Ms100)`) come with step 5.
+For datagrams (§6.1):
+
+```rust
+let game = net.datagrams(27015, Life::Ms100)?;     // or port 0, for any
+while let Some(d) = game.recv().await {
+    game.send_to(&d.from, d.port, b"pong").await?; // d.from: a verified key
+}
+```
+
+`expose_udp` and `forward_udp` are for programs that know only UDP.
 
 - `peer()` is always the key from §5.2, never something the peer merely said.
 - When a network ends, every stream of it fails at once with that reason.
@@ -667,9 +723,10 @@ and not require callers to implement traits.
 | new streams per tunnel | 50/s, burst 100 |
 | credit, tunnel | 256 KiB per direction |
 | credit, stream | 64 KiB per direction, up to 1 MiB once read from |
-| datagram | 1024 bytes |
+| datagram | 1200 bytes |
 | datagrams per member | 256 KiB/s |
-| tunnel with no streams | closed after 5 min |
+| datagrams waiting for a link that's busy | 512, the oldest goes first |
+| tunnel without streams or datagrams | closed after 5 min |
 | stream waiting for `Accept` | 10 s (60 s over Tor) |
 | direct link, to connect | 5 s each way (120 s over Tor) |
 
@@ -694,6 +751,20 @@ half as long:
 | 20 ms | 35 MB/s | 25 ms |
 | 50 ms | 17 MB/s | 54 ms |
 | 150 ms | 6.3 MB/s | 156 ms |
+
+Datagrams, 64 a second from member to member through a host that's 50 ms away
+and back from both, on lines that lose 1% and carry 2 MB/s. Simulated on one
+machine, and TCP's way of dealing with loss is simplified:
+
+| | arrived | half within | 99% within |
+|---|---|---|---|
+| UDP | 98% | 53 ms | 54 ms |
+| UDP, during a download | 98% | 53 ms | 54 ms |
+| TCP | 100% | 53 ms | 103 ms |
+| TCP, during a download | 100% | 170 ms | 232 ms |
+
+The last line is what a game gets where UDP is blocked: what the system has
+already taken for sending can't be thrown out any more, however late it is.
 
 ## 12. Order of work
 
@@ -721,8 +792,11 @@ Each step is useful if the next one never happens.
    don't hang up when removed, and over the real Tor network. Done when it has
    also run between two machines in different places. Getting through two
    routers that let nothing in would be a step of its own.
-5. **Datagrams** (§6.1). Done when a game that was never told about cxn is
-   playable over it on a LAN and across the internet.
+5. **Datagrams. Built** (§6.1), in `crates/cxn/src/tunnel/dgram.rs`, and `--udp`
+   (§7, §8.2) in `crates/cxn/src/local/udp.rs`. Tested with hosts that drop,
+   repeat, alter and redirect them, members who flood, and programs that only
+   know UDP. Done when a real game is playable over it on a LAN and across the
+   internet.
 6. **C library** (§9.1). It wraps the API as it is after step 3, so it can come
    any time after that.
 7. **Several hops.** Only if real networks outgrow one host. Routing among
@@ -743,7 +817,7 @@ Decided on 2026-12-27:
 | C3 | Other users of the machine | Privacy first: refused by default, with a check most programs don't notice (§8.4). |
 | C4 | The host as bottleneck | Direct links (§5.5). The host stays a single point of failure; see C8. |
 | C5 | The host's word on names | Members compare lists in every new tunnel (§5.4). |
-| C6 | Datagrams | Yes, with an expiry that a blind relay can act on (§6.1). |
+| C6 | Datagrams | Yes, with an expiry that a blind relay can act on (§6.1). At most 1200 bytes rather than 1024, so that QUIC works. |
 | C7 | License | AGPL-3.0-or-later, like commx (below). |
 
 **License.** cxn is for the people using it, so improvements to it stay theirs:

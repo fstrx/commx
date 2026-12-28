@@ -315,10 +315,11 @@ fingerprint is shown next to the invite, to be compared out of band.
 | 19 | `Resume` | M→H | `room_id`, `member: [32]`, `next_seq: u64`, `sig` (§12.4) |
 | 20 | `ResumeOk` | H→M | `host_sig` (§12.4) |
 
-Variants 21 to 25 carry tunnels between members and are described in
-[CXN.md](CXN.md) §5. They're only sent to a node that announced feature bit 0
-(`TUNNELS`) in `Caps`, or that asked for a direct link inside such a tunnel.
-commx does neither yet. No other bits are defined.
+Variants 21 to 26 carry tunnels between members and are described in
+[CXN.md](CXN.md) §5 and §6.1. They're only sent to a node that announced feature
+bit 0 (`TUNNELS`) in `Caps`, and 26 only with bit 1 (`DATAGRAMS`), or to one that
+asked for a direct link inside such a tunnel. commx does neither yet. No other
+bits are defined.
 
 Signatures (`sig`, `host_sig`) are `Vec<u8>` holding 64 bytes. A node MUST
 ignore messages that make no sense for the peer's role (for example a
@@ -726,6 +727,7 @@ K_r2i[0]  = BLAKE3_derive_key("commx udp r2i v2", channel_secret)   ; host → m
 K[n+1]    = BLAKE3_derive_key("commx udp ratchet v2", K[n])
 datagram  = path_id || BE32(n) || nonce(24) || XChaCha20-Poly1305(K[n], nonce, postcard(UdpMsg), aad = path_id || BE32(n))
 UdpMsg    = Ping (0) | Pong (1) | Voice(WireMsg::Voice) (2)        ; datagram ≤ 1200 bytes
+          | Dgram { .. } (3)                                       ; cxn only (CXN.md §6.1), ≤ 1350
 ```
 
 - **Ratchet.** A sender moves to `K[n+1]` after 512 datagrams or 30 s and
@@ -737,6 +739,8 @@ UdpMsg    = Ping (0) | Pong (1) | Voice(WireMsg::Voice) (2)        ; datagram �
 - **Version 1** keyed this layer from `h`, which an eavesdropper on the TCP
   handshake could recompute (SECURITY.md, M7).
 
+- What a UDP datagram of variant 3 holds is sealed between the two members, as
+  voice is.
 - The member pings every second. The host learns the member's address only
   from authenticated pings and answers with a pong.
 - A path is used for voice while something was received on it within the
