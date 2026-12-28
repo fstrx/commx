@@ -186,7 +186,9 @@ impl Builder {
                 (t, None, Some(Running(task)))
             }
             None => {
-                let tcp = bind(self.listen.as_deref().unwrap_or("[::]:0")).await?;
+                // On Windows a socket for `[::]` takes no IPv4.
+                let any = if cfg!(windows) { "0.0.0.0:0" } else { "[::]:0" };
+                let tcp = bind(self.listen.as_deref().unwrap_or(any)).await?;
                 let (addr, also) = match self.advertise {
                     Some(a) => (a, None),
                     None => (reachable_at(&tcp)?, reachable_by_v6(&tcp)),
