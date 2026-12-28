@@ -73,7 +73,10 @@ mod imp {
     fn holder(line: &str) -> Option<(SocketAddr, u32)> {
         let f: Vec<&str> = line.split_whitespace().collect();
         let held = f.get(9).is_some_and(|inode| *inode != "0");
-        Some((address(f.get(1)?)?, f.get(7)?.parse().ok()?)).filter(|_| held)
+        if !held {
+            return None;
+        }
+        Some((address(f.get(1)?)?, f.get(7)?.parse().ok()?))
     }
 
     /// `sl local_address rem_address st tx:rx tr:when retrnsmt uid ...`
