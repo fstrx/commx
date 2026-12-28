@@ -327,6 +327,13 @@ impl Network {
         self.knows(pk, DATAGRAMS)
     }
 
+    /// The host told us what it knows, and datagrams aren't among it. That
+    /// doesn't change for as long as the network lasts.
+    pub(crate) fn never_dgrams(&self) -> bool {
+        let host = self.tunnels.features.get(&self.host.id.sign_pk);
+        !self.is_host() && host.is_some_and(|f| f & DATAGRAMS == 0)
+    }
+
     /// A datagram from a link. Ours to take, or to pass on.
     pub(crate) fn on_dgram(
         &mut self,

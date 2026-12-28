@@ -323,6 +323,13 @@ async fn those_who_do_not_know_datagrams_never_see_one() {
     send(&b, &id, &a, 5, b"x").await.unwrap();
     let l = take(&a, &id, 5);
     lock(&a).node.network_mut(&id).unwrap().tunnels.features.insert(bob, TUNNELS);
+    let never = |p: &Program| lock(p).node.network(&id).unwrap().never_dgrams();
+    assert!(!never(&a) && !never(&b), "only what the host knows counts for all");
+    lock(&b).node.network_mut(&id).unwrap().tunnels.features.insert(alice, TUNNELS);
+    assert!(never(&b));
+    lock(&b).node.network_mut(&id).unwrap().tunnels.features.remove(&alice);
+    assert!(!never(&b), "we don't know yet");
+    lock(&b).node.network_mut(&id).unwrap().tunnels.features.insert(alice, TUNNELS | DATAGRAMS);
     send(&b, &id, &a, 5, b"x").await.unwrap();
     assert_eq!(soon(&l).await, None);
 }

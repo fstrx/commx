@@ -763,10 +763,21 @@ impl Net {
         if port == 0 {
             bail!("port 0 is taken");
         }
+        self.can_udp()?;
         let d = self.datagrams_for(port, name, allow, life)?;
         let place = d.inbox.place();
         let task = local::expose_udp(d, target, self.node.0.callers.clone());
         Ok(Exposed { port, place, _task: task })
+    }
+
+    /// Better to say so now than to lose everything without a word.
+    fn can_udp(&self) -> Result<()> {
+        let never =
+            self.with(|app| Ok(app.node.network(&self.id).is_some_and(|n| n.never_dgrams())))?;
+        if never {
+            bail!("the host of {} has an older version, which can't carry UDP", self.label());
+        }
+        Ok(())
     }
 
     /// What a member lets us use.
@@ -825,6 +836,7 @@ impl Net {
         local: u16,
         life: Life,
     ) -> Result<Forward> {
+        self.can_udp()?;
         let at = (Ipv4Addr::LOCALHOST, local);
         let sock = UdpSocket::bind(at).await.with_context(|| format!("127.0.0.1:{local}"))?;
         let addr = sock.local_addr()?;

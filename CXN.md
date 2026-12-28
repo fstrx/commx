@@ -449,7 +449,8 @@ to stay where they began.
 **What the host checks.** It passes on a datagram only between two members who
 have a tunnel through it, whose links both have bit 1, with a `life` it knows and
 a length that one of the size classes gives. It writes the sender's key into
-`peer` itself.
+`peer` itself. If the host's link lacks bit 1, no datagrams are sent in that
+network, not even over direct links, and `--udp` says so.
 
 **No flooding.** Datagrams have no flow control. Each member may send
 256 KiB/s, enforced by sender and host, and by the receiver on a direct link. A
