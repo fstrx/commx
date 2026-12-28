@@ -147,6 +147,10 @@ impl Inbox {
         self.place.port
     }
 
+    pub fn place(&self) -> Place {
+        self.place.clone()
+    }
+
     /// `None` when the network has ended.
     pub async fn next(&self) -> Option<Datagram> {
         self.queue.next().await

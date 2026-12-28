@@ -4,6 +4,7 @@
 
 mod guard;
 mod socks;
+mod udp;
 mod web;
 
 use std::collections::HashMap;
@@ -19,7 +20,9 @@ use tokio::task::AbortHandle;
 use crate::supervise::io_backoff;
 use crate::tunnel::{Listener, Offer, Stream};
 pub(crate) use guard::is_ours;
+use guard::may_send;
 pub use socks::Socks;
+pub(crate) use udp::{expose as expose_udp, forward as forward_udp};
 pub(crate) use web::site;
 pub use web::Web;
 
@@ -68,29 +71,36 @@ impl Drop for Running {
     }
 }
 
+/// Their ports have nothing to do with each other.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Proto {
+    Tcp,
+    Udp,
+}
+
 /// To an exposed program every connection comes from this machine. This is who
 /// is really behind each, by the source port it sees.
 #[derive(Default)]
-pub(crate) struct Callers(Mutex<HashMap<u16, [u8; 32]>>);
+pub(crate) struct Callers(Mutex<HashMap<(Proto, u16), [u8; 32]>>);
 
 impl Callers {
-    fn map(&self) -> MutexGuard<'_, HashMap<u16, [u8; 32]>> {
+    fn map(&self) -> MutexGuard<'_, HashMap<(Proto, u16), [u8; 32]>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn get(&self, port: u16) -> Option<[u8; 32]> {
-        self.map().get(&port).copied()
+    pub fn get(&self, proto: Proto, port: u16) -> Option<[u8; 32]> {
+        self.map().get(&(proto, port)).copied()
     }
 
-    fn enter(self: &Arc<Self>, port: u16, who: [u8; 32]) -> Caller {
-        self.map().insert(port, who);
-        Caller { all: self.clone(), port }
+    fn enter(self: &Arc<Self>, proto: Proto, port: u16, who: [u8; 32]) -> Caller {
+        self.map().insert((proto, port), who);
+        Caller { all: self.clone(), port: (proto, port) }
     }
 }
 
 struct Caller {
     all: Arc<Callers>,
-    port: u16,
+    port: (Proto, u16),
 }
 
 impl Drop for Caller {
@@ -139,7 +149,7 @@ async fn answer(offer: Offer, target: Target, callers: Arc<Callers>) {
     let Ok(tcp) = target.connect().await else { return offer.nobody_home() };
     let Ok(port) = tcp.local_addr().map(|a| a.port()) else { return };
     // Before the program sees the first byte, so it can ask right away.
-    let _caller = callers.enter(port, who);
+    let _caller = callers.enter(Proto::Tcp, port, who);
     if let Some(stream) = offer.accept() {
         join(tcp, stream).await;
     }

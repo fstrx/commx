@@ -10,7 +10,7 @@ use commx_core::wire::WireMsg;
 use commx_core::RoomId;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -19,7 +19,7 @@ use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{broadcast, watch};
 
 use crate::app::{lock, pump, App, Event, PeerKind, Shared};
-use crate::local::{self, Callers, Running, Socks, Target, Web};
+use crate::local::{self, Callers, Proto, Running, Socks, Target, Web};
 use crate::log::warn;
 use crate::names::{self, Host};
 use crate::network::Network;
@@ -460,7 +460,12 @@ impl Node {
     /// Who is behind a connection to an exposed program, by the source port
     /// the program sees.
     pub fn caller(&self, source_port: u16) -> Option<[u8; 32]> {
-        self.0.callers.get(source_port)
+        self.0.callers.get(Proto::Tcp, source_port)
+    }
+
+    /// The same for a program that's exposed with [`Net::expose_udp`].
+    pub fn caller_udp(&self, source_port: u16) -> Option<[u8; 32]> {
+        self.0.callers.get(Proto::Udp, source_port)
     }
 
     /// Start a proxy for one locked-down browser that shows the website at
@@ -743,6 +748,25 @@ impl Net {
         Ok(Datagrams { net: self.clone(), inbox, life })
     }
 
+    /// [`Self::expose`] for a program that listens on a UDP port. Every sender
+    /// gets a socket of their own here, so it can tell them apart.
+    pub fn expose_udp(
+        &self,
+        port: u16,
+        name: &str,
+        target: Target,
+        allow: Allow,
+        life: Life,
+    ) -> Result<Exposed> {
+        if port == 0 {
+            bail!("port 0 is taken");
+        }
+        let d = self.datagrams_for(port, name, allow, life)?;
+        let place = d.inbox.place();
+        let task = local::expose_udp(d, target, self.node.0.callers.clone());
+        Ok(Exposed { port, place, _task: task })
+    }
+
     /// What a member lets us use.
     pub async fn services(&self, who: &[u8; 32]) -> Result<Vec<Service>, Gone> {
         let mut s = self.connect_key(who, 0).await?;
@@ -781,6 +805,28 @@ impl Net {
                 }
             }
         });
+        let ended = self.clone();
+        let task = tokio::spawn(async move {
+            tokio::select! {
+                _ = serve => {}
+                _ = ended.ended() => {}
+            }
+        });
+        Ok(Forward { addr, _task: Running(task.abort_handle()) })
+    }
+
+    /// [`Self::forward`] for UDP.
+    pub async fn forward_udp(
+        &self,
+        who: &[u8; 32],
+        port: u16,
+        local: u16,
+        life: Life,
+    ) -> Result<Forward> {
+        let at = (Ipv4Addr::LOCALHOST, local);
+        let sock = UdpSocket::bind(at).await.with_context(|| format!("127.0.0.1:{local}"))?;
+        let addr = sock.local_addr()?;
+        let serve = local::forward_udp(self.clone(), sock, (*who, port), life, self.node.0.anyone);
         let ended = self.clone();
         let task = tokio::spawn(async move {
             tokio::select! {

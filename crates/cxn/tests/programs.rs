@@ -7,7 +7,7 @@ use std::io::ErrorKind;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 async fn node() -> Node {
     Node::builder().listen("127.0.0.1:0").start().await.unwrap()
@@ -469,4 +469,117 @@ async fn datagrams_by_key() {
     host.leave();
     assert_eq!(soon(game.recv()).await, None);
     assert!(matches!(mine.send_to(&m, 27015, b"hello").await, Err(Gone::Network(_))));
+}
+
+/// A game server that knows nothing of cxn: tells players apart by address,
+/// and answers "<source port>:" and what they said.
+async fn server(ip: &str) -> u16 {
+    let s = UdpSocket::bind((ip, 0)).await.unwrap();
+    let port = s.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut buf = [0; 2000];
+        while let Ok((n, from)) = s.recv_from(&mut buf).await {
+            let all = [&from.port().to_be_bytes()[..], &buf[..n]].concat();
+            let _ = s.send_to(&all, from).await;
+        }
+    });
+    port
+}
+
+/// A game that sends until there's an answer, as they do. Returns the source
+/// port the server saw.
+async fn play(at: std::net::SocketAddr, say: &[u8]) -> (UdpSocket, u16) {
+    let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    s.connect(at).await.unwrap();
+    let port = say_until_heard(&s, say).await;
+    (s, port)
+}
+
+async fn say_until_heard(s: &UdpSocket, say: &[u8]) -> u16 {
+    let mut buf = [0; 2000];
+    soon(async {
+        loop {
+            let _ = s.send(say).await;
+            let answer = tokio::time::timeout(Duration::from_millis(500), s.recv(&mut buf)).await;
+            if let Ok(Ok(n)) = answer {
+                assert_eq!(&buf[2..n], say);
+                return u16::from_be_bytes([buf[0], buf[1]]);
+            }
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_game_through_a_local_port() {
+    let (host, nets) = lounge(&["alice", "mika"]).await;
+    let (alice, mika) = (&nets[0], &nets[1]);
+    let (bob, a) = (alice.find("bob").unwrap(), host.find("alice").unwrap());
+    // Only on IPv6 is fine, too, where there is any.
+    for ip in ["127.0.0.1", "::1"] {
+        if UdpSocket::bind((ip, 0)).await.is_err() {
+            continue;
+        }
+        let target = Target::Port(server(ip).await);
+        let for_alice = Allow::Only([a].into());
+        let shared = host.expose_udp(27015, "game", target, for_alice, Life::Second).unwrap();
+        let listed = [Service { port: 27015, udp: true, name: "game".into() }];
+        assert_eq!(soon(alice.services(&bob)).await.unwrap(), listed);
+        assert_eq!(soon(mika.services(&bob)).await.unwrap(), []);
+
+        // Two players behind alice are two players.
+        let map = alice.forward_udp(&bob, 27015, 0, Life::Second).await.unwrap();
+        let (one, port1) = play(map.addr(), b"one").await;
+        let (_two, port2) = play(map.addr(), b"two").await;
+        assert_ne!(port1, port2);
+        assert_eq!(say_until_heard(&one, &[7; 1190]).await, port1, "still the same one");
+        for port in [port1, port2] {
+            assert_eq!(host_node(&host).caller_udp(port), Some(a));
+            assert_eq!(host_node(&host).caller(port), None, "that's TCP");
+        }
+        // Mika isn't one.
+        let map = mika.forward_udp(&bob, 27015, 0, Life::Second).await.unwrap();
+        let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        s.send_to(b"three", map.addr()).await.unwrap();
+        let mut buf = [0; 100];
+        let heard = tokio::time::timeout(Duration::from_millis(700), s.recv(&mut buf)).await;
+        assert!(heard.is_err());
+
+        // No longer shared: silence, and the port is free at once.
+        drop(shared);
+        while one.try_recv(&mut buf).is_ok() {}
+        one.send(b"anyone?").await.unwrap();
+        let heard = tokio::time::timeout(Duration::from_millis(300), one.recv(&mut buf)).await;
+        assert!(heard.is_err());
+    }
+}
+
+/// Of the member's other ports, none can talk to a program here.
+#[tokio::test]
+async fn only_the_port_it_asked_may_answer() {
+    let (host, nets) = lounge(&["alice"]).await;
+    let alice = &nets[0];
+    let bob = alice.find("bob").unwrap();
+    let (game, other) =
+        (host.datagrams(5, Life::Second).unwrap(), host.datagrams(6, Life::Second).unwrap());
+    let map = alice.forward_udp(&bob, 5, 0, Life::Second).await.unwrap();
+    let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    s.send_to(b"hi", map.addr()).await.unwrap();
+    let got = soon(game.recv()).await.unwrap();
+    other.send_to(&got.from, got.port, b"wrong").await.unwrap();
+    game.send_to(&got.from, got.port, b"right").await.unwrap();
+    let mut buf = [0; 100];
+    let (n, from) = soon(s.recv_from(&mut buf)).await.unwrap();
+    assert_eq!((&buf[..n], from), (&b"right"[..], map.addr()));
+
+    // It ends with the network.
+    let at = map.addr();
+    host.leave();
+    soon(alice.ended()).await;
+    soon(async {
+        while UdpSocket::bind(at).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
 }
