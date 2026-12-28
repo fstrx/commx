@@ -1,7 +1,8 @@
-//! UDP fast path for voice in direct-TCP mode.
+//! UDP fast path for voice and datagrams in direct-TCP mode.
 //!
 //! TCP's in-order delivery turns one lost packet into a stall for every frame
-//! behind it, which is bad for live audio. Each room connection therefore also
+//! behind it, which is bad for live audio and games. Each room connection (and
+//! each direct link between two members, CXN.md §5.5) therefore also
 //! gets a UDP path keyed from its channel secret (`Conn::secret`: both ends
 //! know it, nobody else does), so no extra handshake is needed:
 //!
@@ -24,7 +25,8 @@
 //! a same-size pong, so the socket can't be used for amplification or to aim
 //! traffic at third parties. Voice uses the path while it's fresh and falls
 //! back to the TCP media lane otherwise. Voice frames inside are still sealed
-//! end-to-end with the call key; this layer only authenticates the hop.
+//! end-to-end with the call key, and datagrams with their tunnel's; this layer
+//! only authenticates the hop.
 //!
 //! Never used in Tor mode: there is no UDP socket at all, so no IP can leak.
 
@@ -37,22 +39,25 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 use zeroize::Zeroizing;
 
 use crate::app::{lock, pump, App, PeerKind, Shared};
+use crate::fading::Fading;
 use crate::network::Role;
 use crate::node::Node;
 use crate::supervise::{contain, io_backoff, supervise};
+use crate::tunnel::Life;
 
 /// A path is used for voice only if we heard from the other end this recently.
 pub const FRESH: Duration = Duration::from_secs(3);
 pub const PING_EVERY: Duration = Duration::from_secs(1);
-const MAX_DATAGRAM: usize = 1200;
+/// The largest there is: a datagram of the biggest size class. Calls stay far
+/// below.
+const MAX_DATAGRAM: usize = 1350;
 const HEADER: usize = 8 + 4 + 24;
 /// Outgoing datagrams queued before we start dropping (they'd be late anyway).
-const OUT_QUEUE: usize = 256;
+const OUT_QUEUE: usize = 1024;
 /// The sender moves to the next key after this many datagrams...
 const ROTATE_AFTER: u32 = 512;
 /// ...or this long, whichever comes first.
@@ -63,13 +68,29 @@ const FREE_SKIP: u32 = 4;
 const MAX_SKIP: u32 = 4096;
 const LONG_SKIP_EVERY: Duration = Duration::from_secs(1);
 
-pub type Outbox = mpsc::Sender<(SocketAddr, Vec<u8>)>;
+pub(crate) type Outbox = Fading<(SocketAddr, Vec<u8>)>;
+
+/// What a path belongs to.
+#[derive(Clone, Copy)]
+pub(crate) enum Via {
+    /// A connection between a member and the host.
+    Link(PeerKind),
+    /// A direct link: who is at the other end, and its tunnel.
+    Direct([u8; 32], [u8; 16]),
+}
 
 #[derive(Serialize, Deserialize)]
 enum UdpMsg {
     Ping,
     Pong,
     Voice(Box<WireMsg>),
+    /// What `WireMsg::TunnelDgram` says, about the network the path is for.
+    Dgram {
+        tunnel: [u8; 16],
+        peer: [u8; 32],
+        life: u8,
+        data: Vec<u8>,
+    },
 }
 
 fn step(k: &[u8; 32]) -> Locked<32> {
@@ -107,7 +128,7 @@ struct RecvChain {
     long_skip: Option<Instant>,
 }
 
-pub struct UdpPath {
+pub(crate) struct UdpPath {
     pub id: [u8; 8],
     /// Behind a mutex so voice can go out through `&self`.
     send: Mutex<SendChain>,
@@ -184,9 +205,17 @@ impl UdpPath {
         (d.len() <= MAX_DATAGRAM).then_some(d)
     }
 
-    fn send_to(&self, to: SocketAddr, msg: &UdpMsg) {
+    fn send_to(&self, to: SocketAddr, msg: &UdpMsg, life: Option<Duration>) {
         if let Some(d) = self.seal(msg) {
-            let _ = self.out.try_send((to, d));
+            self.out.push(life, (to, d));
+        }
+    }
+
+    /// Only if it's [`Self::fresh`]: there's nothing to fall back to here.
+    pub fn send_dgram(&self, tunnel: [u8; 16], peer: [u8; 32], life: Life, data: Vec<u8>) {
+        if let Some(to) = self.remote {
+            let msg = UdpMsg::Dgram { tunnel, peer, life: life as u8, data };
+            self.send_to(to, &msg, Some(life.time()));
         }
     }
 
@@ -195,7 +224,7 @@ impl UdpPath {
     pub fn send_voice(&self, msg: &WireMsg) -> bool {
         match self.remote {
             Some(to) if self.fresh() => {
-                self.send_to(to, &UdpMsg::Voice(Box::new(msg.clone())));
+                self.send_to(to, &UdpMsg::Voice(Box::new(msg.clone())), None);
                 true
             }
             _ => false,
@@ -207,7 +236,7 @@ impl UdpPath {
         let due = self.last_ping.is_none_or(|t| t.elapsed() >= PING_EVERY);
         if let (true, Some(to)) = (due, self.remote) {
             self.last_ping = Some(Instant::now());
-            self.send_to(to, &UdpMsg::Ping);
+            self.send_to(to, &UdpMsg::Ping, None);
         }
     }
 
@@ -255,18 +284,16 @@ impl UdpPath {
 
 /// Bind the UDP socket and start the send/receive tasks. Returns the outbox
 /// connections use to send.
-pub fn start<A: App>(shared: Shared<A>, socket: UdpSocket) -> (Outbox, [AbortHandle; 2]) {
+pub(crate) fn start<A: App>(shared: Shared<A>, socket: UdpSocket) -> (Outbox, [AbortHandle; 2]) {
     let socket = Arc::new(socket);
-    let (out, rx) = mpsc::channel::<(SocketAddr, Vec<u8>)>(OUT_QUEUE);
-    // Shared so a restarted sender loop picks up the same queue.
-    let rx = Arc::new(tokio::sync::Mutex::new(rx));
+    let out = Outbox::new(OUT_QUEUE);
+    let rx = out.clone();
     let tx_sock = socket.clone();
     let sender = supervise("udp sender", move || {
         let (rx, sock) = (rx.clone(), tx_sock.clone());
         async move {
-            let mut rx = rx.lock().await;
             let v6 = sock.local_addr().is_ok_and(|a| a.is_ipv6());
-            while let Some((mut to, d)) = rx.recv().await {
+            while let Some((mut to, d)) = rx.next().await {
                 // An IPv6 socket reaches IPv4 peers under their mapped address.
                 if let (true, std::net::IpAddr::V4(ip)) = (v6, to.ip()) {
                     to.set_ip(ip.to_ipv6_mapped().into());
@@ -282,6 +309,8 @@ pub fn start<A: App>(shared: Shared<A>, socket: UdpSocket) -> (Outbox, [AbortHan
             loop {
                 let (n, from) = match socket.recv_from(&mut buf).await {
                     Ok(x) => x,
+                    // Windows: something we sent earlier found nobody there.
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
                     Err(_) => {
                         io_backoff().await;
                         continue;
@@ -300,10 +329,10 @@ pub fn start<A: App>(shared: Shared<A>, socket: UdpSocket) -> (Outbox, [AbortHan
 fn on_datagram<A: App>(shared: &Shared<A>, d: &[u8], from: SocketAddr) {
     let path: [u8; 8] = d[..8].try_into().unwrap();
     let mut app = lock(shared);
-    let Some((id, kind)) = app.node().udp_index.get(&path).copied() else { return };
+    let Some((id, via)) = app.node().udp_index.get(&path).copied() else { return };
     // Fault boundary: a datagram can cost at most its network.
     let done = contain(|| {
-        if let Some(voice) = app.node().datagram(id, kind, path, d, from) {
+        if let Some((kind, voice)) = app.node().datagram(id, via, path, d, from) {
             app.on_message(id, kind, voice);
         }
     });
@@ -318,16 +347,18 @@ impl Node {
     fn datagram(
         &mut self,
         id: commx_core::RoomId,
-        kind: PeerKind,
+        via: Via,
         path_id: [u8; 8],
         d: &[u8],
         from: SocketAddr,
-    ) -> Option<WireMsg> {
-        let path = self.nets.get_mut(&id).and_then(|net| match (&mut net.role, kind) {
-            (Role::Host { peers }, PeerKind::Member(pk)) => {
+    ) -> Option<(PeerKind, WireMsg)> {
+        let tunnels = self.has_tunnels();
+        let path = self.nets.get_mut(&id).and_then(|net| match (&mut net.role, via) {
+            (Role::Host { peers }, Via::Link(PeerKind::Member(pk))) => {
                 peers.get_mut(&pk).and_then(|p| p.udp.as_mut())
             }
-            (Role::Member { host }, PeerKind::Host) => host.udp.as_mut(),
+            (Role::Member { host }, Via::Link(PeerKind::Host)) => host.udp.as_mut(),
+            (_, Via::Direct(who, tunnel)) => net.tunnels.direct_udp(&(who, tunnel)),
             _ => None,
         });
         let Some(path) = path else {
@@ -339,19 +370,36 @@ impl Node {
         path.last_rx = Some(Instant::now());
         match msg {
             UdpMsg::Ping => {
-                // Host side: this is how we learn (and track NAT changes of) the member's address.
+                // The side that was dialled: this is how
+                // it learns (and tracks NAT changes of) the other's address.
                 if newest {
                     path.remote = Some(from);
-                    path.send_to(from, &UdpMsg::Pong);
+                    path.send_to(from, &UdpMsg::Pong, None);
                 }
                 None
             }
             UdpMsg::Pong => None,
             UdpMsg::Voice(v) if matches!(*v, WireMsg::Voice { room_id, .. } if room_id == id) => {
+                let Via::Link(kind) = via else { return None };
                 self.nets.get_mut(&id)?.touch(kind);
-                Some(*v)
+                Some((kind, *v))
             }
             UdpMsg::Voice(_) => None,
+            UdpMsg::Dgram { tunnel, peer, life, data } => {
+                let net = self.nets.get_mut(&id).filter(|_| tunnels)?;
+                match via {
+                    Via::Link(kind) if net.moved.is_none() && net.lost.is_none() => {
+                        net.touch(kind);
+                        net.on_dgram(kind, (tunnel, peer), life, data);
+                    }
+                    Via::Link(_) => {}
+                    // It carries one tunnel, whatever they call it.
+                    Via::Direct(who, tunnel) => {
+                        net.on_direct_dgram(&(who, tunnel), life, &data);
+                    }
+                }
+                None
+            }
         }
     }
 }
@@ -361,14 +409,14 @@ mod tests {
     use super::*;
 
     fn pair() -> (UdpPath, UdpPath) {
-        let (out, _rx) = mpsc::channel(4);
+        let out = Outbox::new(4);
         (UdpPath::new(&[7; 32], true, None, out.clone()), UdpPath::new(&[7; 32], false, None, out))
     }
 
     #[test]
     fn paths_from_the_same_channel_interoperate() {
         let (a, mut b) = pair();
-        let (out, _rx) = mpsc::channel(4);
+        let out = Outbox::new(4);
         let mut other = UdpPath::new(&[8; 32], false, None, out);
         assert_eq!(a.id, b.id);
         assert_ne!(a.id, other.id);

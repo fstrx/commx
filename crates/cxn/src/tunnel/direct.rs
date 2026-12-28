@@ -17,14 +17,16 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
+use super::dgram;
 use super::end::In;
 use super::lane::Lane;
 use super::mux::{Frame, Mux, Phase};
-use super::{Gone, MAX_AGE};
+use super::{Gone, Ports};
 use crate::app::{lock, App, Shared};
 use crate::network::Network;
 use crate::node::{serve_onion, Node};
 use crate::transport::{tor, Conn, SecureReader, SecureWriter, Transport};
+use crate::udp::{UdpPath, Via};
 
 /// Most addresses anyone can make us try.
 const MAX_ADDRS: usize = 4;
@@ -151,8 +153,7 @@ impl Network {
     /// Would a direct link to them make sense, and don't we have one? The way
     /// to and from the host is direct already.
     fn wants_direct(&self, who: &[u8; 32]) -> bool {
-        // One that's old only finishes what it has.
-        let good = |m: &Mux| !matches!(m.phase(), Phase::Over(_)) && m.born.elapsed() < MAX_AGE;
+        let good = |m: &Mux| !matches!(m.phase(), Phase::Over(_)) && !m.old();
         self.tunnels.direct
             && self.moved.is_none()
             && !self.is_host()
@@ -389,17 +390,21 @@ async fn dial<A: App>(
     limit: Duration,
 ) -> Option<()> {
     let transport = lock(shared).node().transport.clone();
-    let mut tries = JoinSet::new();
+    let mut tries: JoinSet<Option<(Conn, Option<SocketAddr>)>> = JoinSet::new();
     for addr in reach.addrs.into_iter().take(MAX_ADDRS).filter(|a| may_dial(&transport, a)) {
         let (transport, key) = (transport.clone(), reach.onion_key);
-        tries.spawn(async move { transport.dial(&addr, key.as_ref()).await.ok() });
+        tries.spawn(async move {
+            let conn = transport.dial(&addr, key.as_ref()).await.ok()?;
+            // Over Tor it isn't one, and there's no UDP.
+            Some((conn, addr.parse().ok()))
+        });
     }
     let give_up = Instant::now() + limit;
     // The first that's really them. A private address may well be somebody
     // else's here.
     while let Ok(Some(res)) = tokio::time::timeout_at(give_up.into(), tries.join_next()).await {
-        let Ok(Some(conn)) = res else { continue };
-        if tunnel_over(shared, id, who, reach.ticket, conn).await.is_some() {
+        let Ok(Some((conn, at))) = res else { continue };
+        if tunnel_over(shared, id, who, reach.ticket, conn, at).await.is_some() {
             return Some(());
         }
     }
@@ -412,16 +417,24 @@ async fn tunnel_over<A: App>(
     who: [u8; 32],
     ticket: [u8; 16],
     conn: Conn,
+    at: Option<SocketAddr>,
 ) -> Option<()> {
-    let Conn { reader, mut writer, .. } = conn;
+    let Conn { reader, mut writer, secret, .. } = conn;
     writer.send(&WireMsg::DirectHello { ticket }).await.ok()?;
     let mux = {
         let mut app = lock(shared);
-        let net = app.node().network_mut(&id).filter(|n| n.wants_direct(&who))?;
+        let node = app.node();
         let mut tunnel = [0u8; 16];
         OsRng.fill_bytes(&mut tunnel);
-        let (mux, lane, inbox) = net.start_direct(shared, who, tunnel, None);
-        tokio::spawn(run(reader, writer, tunnel, mux.clone(), lane, inbox));
+        let udp = node.udp_out.clone().zip(at);
+        let udp = udp.map(|(out, at)| UdpPath::new(secret.bytes(), true, Some(at), out));
+        let path = udp.as_ref().map(|u| u.id);
+        let net = node.nets.get_mut(&id).filter(|n| n.wants_direct(&who))?;
+        let road = net.start_direct(shared, who, tunnel, None, udp);
+        net.tunnels.ping_direct();
+        node.udp_index.extend(path.map(|p| (p, (id, Via::Direct(who, tunnel)))));
+        let mux = road.mux.clone();
+        tokio::spawn(run(reader, writer, road));
         mux
     };
     mux.settled().await.ok()
@@ -433,9 +446,9 @@ pub(crate) async fn admit<A: App>(
     shared: &Shared<A>,
     only: Option<RoomId>,
     ticket: [u8; 16],
-    mut reader: SecureReader,
-    writer: SecureWriter,
+    conn: Conn,
 ) -> Result<(), SecureWriter> {
+    let Conn { mut reader, writer, secret, .. } = conn;
     let (id, who, limit) = {
         let mut app = lock(shared);
         let node = app.node();
@@ -446,16 +459,22 @@ pub(crate) async fn admit<A: App>(
     tokio::spawn(async move {
         let first = tokio::time::timeout(limit, reader.recv()).await;
         let Ok(Ok(WireMsg::TunnelOpen { tunnel, data, .. })) = first else { return };
-        let (mux, lane, inbox) = {
+        let road = {
             let mut app = lock(&shared);
-            let net = app.node().network_mut(&id);
+            let node = app.node();
+            let udp = node.udp_out.clone();
+            let udp = udp.map(|out| UdpPath::new(secret.bytes(), false, None, out));
+            let path = udp.as_ref().map(|u| u.id);
+            let net = node.nets.get_mut(&id);
             let Some(net) = net.filter(|n| n.wants_direct(&who)) else { return };
             if data.len() > super::MAX_RECORD || net.tunnels.ends.contains_key(&(who, tunnel)) {
                 return;
             }
-            net.start_direct(&shared, who, tunnel, Some(data))
+            node.udp_index.extend(path.map(|p| (p, (id, Via::Direct(who, tunnel)))));
+            net.start_direct(&shared, who, tunnel, Some(data), udp)
         };
-        let link = run(reader, writer, tunnel, mux.clone(), lane, inbox);
+        let mux = road.mux.clone();
+        let link = run(reader, writer, road);
         let settled = async {
             let worked = mux.settled().await.is_ok();
             if let Some(net) = lock(&shared).node().network_mut(&id) {
@@ -467,25 +486,35 @@ pub(crate) async fn admit<A: App>(
     Ok(())
 }
 
+/// What a direct link carries: one tunnel.
+pub(super) struct Road {
+    pub tunnel: [u8; 16],
+    pub mux: Arc<Mux>,
+    /// Where its records come out...
+    pub lane: Lane,
+    pub dgrams: dgram::Queue,
+    /// ...and where they go in.
+    pub inbox: mpsc::Sender<In>,
+    pub ports: Arc<Ports>,
+}
+
 /// Moves the records of the one tunnel on this link, until either ends.
-async fn run(
-    mut reader: SecureReader,
-    mut writer: SecureWriter,
-    ours: [u8; 16],
-    mux: Arc<Mux>,
-    lane: Lane,
-    inbox: mpsc::Sender<In>,
-) {
+async fn run(mut reader: SecureReader, mut writer: SecureWriter, road: Road) {
+    let Road { tunnel: ours, mux, lane, dgrams, inbox, ports } = road;
     let out = async {
         loop {
-            let msg = lane.next().await;
+            let msg = tokio::select! {
+                biased;
+                Some(m) = dgrams.next() => m,
+                m = lane.next() => m,
+            };
             let last = matches!(*msg, WireMsg::TunnelClose { .. });
             if writer.send(&msg).await.is_err() || last {
                 return writer.close().await;
             }
         }
     };
-    let back = async move {
+    let back = async {
         loop {
             // Waiting for the end's task is what slows down a sender that's
             // faster than we decrypt.
@@ -494,6 +523,9 @@ async fn run(
                     if inbox.send(In::Data(data)).await.is_err() {
                         break;
                     }
+                }
+                Ok(WireMsg::TunnelDgram { tunnel, life, data, .. }) if tunnel == ours => {
+                    mux.on_dgram(&ports, life, &data);
                 }
                 Ok(WireMsg::TunnelClose { tunnel, reason, .. }) if tunnel == ours => {
                     let _ = inbox.send(In::Close(reason)).await;

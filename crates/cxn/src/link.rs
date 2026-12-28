@@ -8,10 +8,11 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::app::{with, App, PeerKind, Shared};
+use crate::fading::Fading;
 use crate::log::warn;
 use crate::supervise::Panicked;
 use crate::transport::{SecureReader, SecureWriter, SendError};
-use crate::tunnel::{self, Lane, Todo};
+use crate::tunnel::{self, dgram, Lane, Life, Todo};
 use crate::udp::UdpPath;
 
 /// Outbound frames queued per connection before the peer counts as dead.
@@ -41,6 +42,7 @@ pub(crate) struct Lanes {
     bulk: mpsc::Sender<Outgoing>,
     media: mpsc::Sender<Outgoing>,
     tunnels: Lane,
+    dgrams: dgram::Queue,
 }
 
 impl Lanes {
@@ -49,17 +51,23 @@ impl Lanes {
     }
 }
 
-/// Receiving halves for the writer: (control, media, bulk, tunnels).
-pub(crate) type LaneRx =
-    (mpsc::Receiver<Outgoing>, mpsc::Receiver<Outgoing>, mpsc::Receiver<Outgoing>, Lane);
+/// Receiving halves for the writer: (control, media, bulk, tunnels, datagrams).
+pub(crate) type LaneRx = (
+    mpsc::Receiver<Outgoing>,
+    mpsc::Receiver<Outgoing>,
+    mpsc::Receiver<Outgoing>,
+    Lane,
+    dgram::Queue,
+);
 
 /// The lanes of one connection: senders for the Peer, receivers for the writer.
 pub(crate) fn lanes() -> (Lanes, LaneRx) {
     let (ctl, ctl_rx) = mpsc::channel(PEER_QUEUE);
     let (bulk, bulk_rx) = mpsc::channel(BULK_QUEUE);
     let (media, media_rx) = mpsc::channel(MEDIA_QUEUE);
-    let tunnels = Lane::default();
-    (Lanes { ctl, bulk, media, tunnels: tunnels.clone() }, (ctl_rx, media_rx, bulk_rx, tunnels))
+    let (tunnels, dgrams) = (Lane::default(), Fading::new(dgram::QUEUE));
+    let rx = (ctl_rx, media_rx, bulk_rx, tunnels.clone(), dgrams.clone());
+    (Lanes { ctl, bulk, media, tunnels, dgrams }, rx)
 }
 
 /// One live connection. Dropping it closes the channel: the writer drains and
@@ -74,15 +82,19 @@ pub(crate) struct Peer {
     media: mpsc::Sender<Outgoing>,
     /// Tunnels: each has its own line, and they take turns.
     pub tunnels: Lane,
+    /// Datagrams that can't go over UDP.
+    dgrams: dgram::Queue,
     pub last_seen: Instant,
     overflowed: AtomicBool,
     pub submits: Bucket,
     pub notices: Bucket,
     /// Tunnels they may open.
     pub opens: Bucket,
+    /// Bytes of datagrams they may send.
+    pub dgrams_in: Bucket,
     /// What the other end can do, as it said when joining.
     pub features: u64,
-    /// UDP fast path for voice (direct-TCP mode only).
+    /// UDP fast path for voice and datagrams (direct-TCP mode only).
     pub udp: Option<Box<UdpPath>>,
     _cancel: oneshot::Sender<()>,
 }
@@ -90,18 +102,20 @@ pub(crate) struct Peer {
 impl Peer {
     pub fn new(lanes: Lanes, cancel: oneshot::Sender<()>, udp: Option<UdpPath>) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        let Lanes { ctl: tx, bulk, media, tunnels } = lanes;
+        let Lanes { ctl: tx, bulk, media, tunnels, dgrams } = lanes;
         Self {
             conn: NEXT.fetch_add(1, Ordering::Relaxed),
             tx,
             bulk,
             media,
             tunnels,
+            dgrams,
             last_seen: Instant::now(),
             overflowed: AtomicBool::new(false),
             submits: Bucket::new(SUBMIT_RATE, SUBMIT_BURST),
             notices: Bucket::new(NOTICE_RATE, NOTICE_BURST),
             opens: Bucket::new(tunnel::OPEN_RATE, tunnel::OPEN_BURST),
+            dgrams_in: Bucket::new(dgram::RATE, dgram::BURST_IN),
             features: 0,
             udp: udp.map(Box::new),
             _cancel: cancel,
@@ -111,7 +125,13 @@ impl Peer {
     /// Stands in while there's no connection: whatever is sent goes nowhere.
     pub fn dead(last_seen: Instant) -> Self {
         let lane = || mpsc::channel(1).0;
-        let lanes = Lanes { ctl: lane(), bulk: lane(), media: lane(), tunnels: Lane::default() };
+        let lanes = Lanes {
+            ctl: lane(),
+            bulk: lane(),
+            media: lane(),
+            tunnels: Lane::default(),
+            dgrams: Fading::new(1),
+        };
         let mut p = Self::new(lanes, oneshot::channel().0, None);
         p.last_seen = last_seen;
         p
@@ -133,11 +153,34 @@ impl Peer {
         let _ = self.media.try_send(msg);
     }
 
+    /// The same for a datagram, except that over TCP it's only sent if its
+    /// turn comes in time.
+    pub fn send_dgram(
+        &self,
+        room_id: RoomId,
+        tunnel: [u8; 16],
+        peer: [u8; 32],
+        life: Life,
+        data: Vec<u8>,
+    ) {
+        if let Some(u) = self.udp.as_ref().filter(|u| u.fresh()) {
+            return u.send_dgram(tunnel, peer, life, data);
+        }
+        let msg = WireMsg::TunnelDgram { room_id, tunnel, peer, life: life as u8, data };
+        self.dgrams.push(Some(life.time()), msg.into());
+    }
+
+    /// Is the fast path live?
+    pub fn has_udp(&self) -> bool {
+        self.udp.as_ref().is_some_and(|u| u.fresh())
+    }
+
     /// Voice path in use: "udp" when the fast path is live, else "tcp".
     pub fn link(&self) -> &'static str {
-        match &self.udp {
-            Some(u) if u.fresh() => "udp",
-            _ => "tcp",
+        if self.has_udp() {
+            "udp"
+        } else {
+            "tcp"
         }
     }
 
@@ -175,12 +218,17 @@ impl Bucket {
     }
 
     pub fn take(&mut self) -> bool {
+        self.take_some(1.0)
+    }
+
+    /// All of it or nothing.
+    pub fn take_some(&mut self, n: f64) -> bool {
         let now = Instant::now();
         let refill = now.duration_since(self.refilled).as_secs_f64() * self.rate;
         self.tokens = (self.tokens + refill).min(self.burst);
         self.refilled = now;
-        if self.tokens >= 1.0 {
-            self.tokens -= 1.0;
+        if self.tokens >= n {
+            self.tokens -= n;
             true
         } else {
             false
@@ -188,10 +236,10 @@ impl Bucket {
     }
 }
 
-/// Control frames first, then voice, then file chunks and tunnels, which take
-/// turns.
+/// Control frames first, then voice, then datagrams, then file chunks and
+/// tunnels, which take turns.
 pub(crate) async fn writer_task(
-    (mut ctl, mut media, mut bulk, tunnels): LaneRx,
+    (mut ctl, mut media, mut bulk, tunnels, dgrams): LaneRx,
     mut w: SecureWriter,
 ) {
     let mut tunnels_first = false;
@@ -212,6 +260,7 @@ pub(crate) async fn writer_task(
                 None => break,
             },
             Some(m) = media.recv() => m,
+            Some(m) = dgrams.next() => m,
             m = rest => m,
         };
         match tokio::time::timeout(WRITE_TIMEOUT, w.send(&msg)).await {

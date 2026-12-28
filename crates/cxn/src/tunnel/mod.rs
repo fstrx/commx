@@ -5,11 +5,13 @@
 //! - `end.rs`: the task at each end
 //! - `mux.rs`: the streams inside
 //! - `ports.rs`: who listens where
+//! - `dgram.rs`: datagrams, which belong to a tunnel but don't wait in it
 //! - `direct.rs`: links between two members that don't need the host
 //!
 //! This file is what a network knows about tunnels: which end here, and, for
 //! the host, which it carries.
 
+pub(crate) mod dgram;
 pub(crate) mod direct;
 mod end;
 mod lane;
@@ -20,7 +22,7 @@ mod tests;
 
 use commx_core::room::MemberInfo;
 use commx_core::text::clean;
-use commx_core::wire::{WireMsg, TUNNELS};
+use commx_core::wire::{WireMsg, DATAGRAMS, TUNNELS};
 use commx_core::RoomId;
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
@@ -31,16 +33,19 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use crate::app::{lock, App, PeerKind, Shared};
+use crate::link::Bucket;
 use crate::network::{Network, Role};
 use crate::node::Node;
+use crate::udp::UdpPath;
 use end::{End, In};
 use lane::{cost, Key, Payer};
 use mux::{Mux, Phase};
 
+pub use dgram::{Datagram, Life, MAX_DATAGRAM};
 pub(crate) use lane::Lane;
 pub use mux::Stream;
 pub use ports::{Allow, Listener, Offer};
-pub(crate) use ports::{Place, Ports};
+pub(crate) use ports::{Inbox, Place, Ports};
 
 /// Largest record. With what's around it, it fills a 16 KiB frame.
 pub(crate) const MAX_RECORD: usize = 16 * 1024 - 96;
@@ -89,6 +94,11 @@ pub enum Gone {
     /// Somebody broke the rules: the host by meddling, or the other end.
     #[error("the connection was tampered with")]
     Broken,
+    #[error("a datagram holds at most {MAX_DATAGRAM} bytes")]
+    TooBig,
+    /// A datagram past the limit of 256 KiB a second. It's lost.
+    #[error("too many datagrams at once")]
+    TooFast,
     #[error("the host told the two of you different things about who is in the network")]
     ListsDiffer,
     /// Heard from the link, so there's no need to say it back.
@@ -111,7 +121,7 @@ impl Gone {
             Gone::Closed | Gone::Cancelled => 0,
             Gone::Unreachable | Gone::Off => 1,
             Gone::Refused | Gone::NoProgram => 2,
-            Gone::TooMany => 3,
+            Gone::TooMany | Gone::TooBig | Gone::TooFast => 3,
             Gone::Broken | Gone::ListsDiffer => 4,
             Gone::TimedOut => 5,
             Gone::Network(_) => 6,
@@ -147,6 +157,8 @@ impl From<Gone> for std::io::Error {
         use std::io::ErrorKind::*;
         let kind = match why {
             Gone::Refused | Gone::NoProgram | Gone::TooMany => ConnectionRefused,
+            Gone::TooBig => InvalidInput,
+            Gone::TooFast => WouldBlock,
             Gone::Unreachable | Gone::Off => NotConnected,
             Gone::TimedOut => TimedOut,
             _ => ConnectionAborted,
@@ -196,14 +208,33 @@ struct Carried {
 
 pub(crate) struct EndHandle {
     mux: Arc<Mux>,
-    /// `None` on a direct link, which brings its records itself.
-    inbox: Option<mpsc::Sender<In>>,
     lane: Lane,
+    way: Way,
+}
+
+/// How a tunnel gets to the other end.
+enum Way {
+    /// Through the host's link, or if we're the host, theirs. What comes for
+    /// the end's task goes in here.
+    Host(mpsc::Sender<In>),
+    /// By a link of its own, which brings its records itself.
+    Direct {
+        /// For datagrams, if UDP doesn't get through.
+        queue: dgram::Queue,
+        udp: Option<Box<UdpPath>>,
+    },
 }
 
 impl EndHandle {
     fn direct(&self) -> bool {
-        self.inbox.is_none()
+        matches!(self.way, Way::Direct { .. })
+    }
+
+    fn inbox(&self) -> Option<mpsc::Sender<In>> {
+        match &self.way {
+            Way::Host(tx) => Some(tx.clone()),
+            Way::Direct { .. } => None,
+        }
     }
 }
 
@@ -224,6 +255,10 @@ pub(crate) struct Tunnels {
     /// Direct links wanted, if the other member does too.
     direct: bool,
     talks: HashMap<[u8; 32], direct::Talk>,
+    /// Bytes of datagrams we may send, to everyone together.
+    dgrams_out: Bucket,
+    /// When datagrams last asked for a new tunnel in place of an old one.
+    renewed: Option<Instant>,
     /// Tests: a host that meddles with what it carries.
     #[cfg(test)]
     pub meddle: Option<tests::Meddler>,
@@ -241,6 +276,8 @@ impl Tunnels {
             confirmed: HashMap::new(),
             direct: over_tor,
             talks: HashMap::new(),
+            dgrams_out: Bucket::new(dgram::RATE, dgram::BURST),
+            renewed: None,
             #[cfg(test)]
             meddle: None,
         }
@@ -251,6 +288,23 @@ impl Tunnels {
         self.ends.drain().for_each(|(_, e)| e.mux.end(why.clone()));
         self.carried.clear();
         self.ports.clear();
+    }
+
+    /// The UDP path of a direct link.
+    pub fn direct_udp(&mut self, end: &([u8; 32], [u8; 16])) -> Option<&mut Box<UdpPath>> {
+        match &mut self.ends.get_mut(end)?.way {
+            Way::Direct { udp, .. } => udp.as_mut(),
+            Way::Host(_) => None,
+        }
+    }
+
+    /// Whoever dialled keeps the path open.
+    pub fn ping_direct(&mut self) {
+        for e in self.ends.values_mut().filter(|e| e.mux.opener()) {
+            if let Way::Direct { udp: Some(u), .. } = &mut e.way {
+                u.maybe_ping();
+            }
+        }
     }
 
     fn busy(&self, who: &[u8; 32]) -> usize {
@@ -369,8 +423,12 @@ impl Network {
     /// Whoever carries for us, or whom we'd carry for, has to know tunnels:
     /// others can't even decode the messages.
     fn knows_tunnels(&self, pk: &[u8; 32]) -> bool {
+        self.knows(pk, TUNNELS)
+    }
+
+    fn knows(&self, pk: &[u8; 32], feature: u64) -> bool {
         let next = if self.is_host() { pk } else { &self.host.id.sign_pk };
-        self.tunnels.features.get(next).is_some_and(|f| f & TUNNELS != 0)
+        self.tunnels.features.get(next).is_some_and(|f| f & feature != 0)
     }
 
     fn is_member(&self, pk: &[u8; 32]) -> bool {
@@ -442,7 +500,7 @@ impl Network {
             WireMsg::TunnelData { data, .. } => {
                 let refund = self.is_host().then(|| (end.map(|e| e.lane.clone()), cost(&data)));
                 let refund = refund.and_then(|(lane, c)| Some((lane?, key, c)));
-                Some(Todo::Deliver { inbox: end?.inbox.clone()?, what: In::Data(data), refund })
+                Some(Todo::Deliver { inbox: end?.inbox()?, what: In::Data(data), refund })
             }
             WireMsg::TunnelCredit { bytes, .. } => {
                 if !self.is_host() {
@@ -452,7 +510,7 @@ impl Network {
             }
             WireMsg::TunnelClose { reason, .. } => {
                 let end = end?;
-                let inbox = end.inbox.clone()?;
+                let inbox = end.inbox()?;
                 end.lane.forget(&key);
                 Some(Todo::Deliver { inbox, what: In::Close(reason), refund: None })
             }
@@ -603,7 +661,7 @@ impl Network {
         }
         let mux = Mux::new(first.is_none(), who);
         let (tx, inbox) = mpsc::channel(INBOX);
-        let handle = EndHandle { mux: mux.clone(), inbox: Some(tx), lane: lane.clone() };
+        let handle = EndHandle { mux: mux.clone(), lane: lane.clone(), way: Way::Host(tx) };
         self.tunnels.ends.insert((who, tunnel), handle);
         let end = End {
             shared: shared.clone(),
@@ -625,15 +683,15 @@ impl Network {
         Some(mux)
     }
 
-    /// The same, on a link of its own. Returns where its records come out, and
-    /// where they go in.
+    /// The same, on a link of its own.
     fn start_direct<A: App>(
         &mut self,
         shared: &Shared<A>,
         who: [u8; 32],
         tunnel: [u8; 16],
         first: Option<Vec<u8>>,
-    ) -> (Arc<Mux>, Lane, mpsc::Sender<In>) {
+        udp: Option<UdpPath>,
+    ) -> direct::Road {
         // Whoever listens in on the handshake of the link learns nothing about
         // us from these.
         let (about, key) = ([0; 16], ([0; 32], tunnel));
@@ -641,7 +699,9 @@ impl Network {
         lane.open(about, key);
         let mux = Mux::new(first.is_none(), who);
         let (tx, inbox) = mpsc::channel(INBOX);
-        let handle = EndHandle { mux: mux.clone(), inbox: None, lane: lane.clone() };
+        let queue = dgram::Queue::new(dgram::QUEUE);
+        let way = Way::Direct { queue: queue.clone(), udp: udp.map(Box::new) };
+        let handle = EndHandle { mux: mux.clone(), lane: lane.clone(), way };
         self.tunnels.ends.insert((who, tunnel), handle);
         let end = End {
             shared: shared.clone(),
@@ -660,7 +720,8 @@ impl Network {
             limit: self.patience(),
         };
         tokio::spawn(end.run(first));
-        (mux, lane, tx)
+        let ports = self.tunnels.ports.clone();
+        direct::Road { tunnel, mux, lane, dgrams: queue, inbox: tx, ports }
     }
 
     fn patience(&self) -> Duration {
@@ -671,30 +732,43 @@ impl Network {
         }
     }
 
+    fn may_reach(&self, who: &[u8; 32]) -> Result<(), Gone> {
+        if !self.is_member(who) || *who == self.my_pk() {
+            return Err(Gone::Unreachable);
+        }
+        if !self.knows_tunnels(who) {
+            return Err(Gone::Off);
+        }
+        Ok(())
+    }
+
     /// A tunnel to this member with room for one more stream: one we have, or
     /// a new one.
     fn tunnel_to<A: App>(&mut self, shared: &Shared<A>, who: [u8; 32]) -> Result<Arc<Mux>, Gone> {
-        if !self.is_member(&who) || who == self.my_pk() {
-            return Err(Gone::Unreachable);
-        }
-        if !self.knows_tunnels(&who) {
-            return Err(Gone::Off);
-        }
+        self.may_reach(&who)?;
         let theirs = self.tunnels.ends.iter().filter(|((pk, _), _)| *pk == who);
         let (direct, have): (Vec<_>, Vec<_>) = theirs
             .map(|(_, e)| e)
             .filter(|e| !matches!(e.mux.phase(), Phase::Over(_)))
             .partition(|e| e.direct());
-        let usable = |m: &&Arc<Mux>| m.born.elapsed() < MAX_AGE && m.has_room();
+        let usable = |m: &&Arc<Mux>| !m.old() && m.has_room();
         // A direct one once it's up. Until then there's the host.
         let up = direct.iter().map(|e| &e.mux).filter(|m| m.phase() == Phase::Ready);
         if let Some(m) = up.chain(have.iter().map(|e| &e.mux)).find(usable) {
             return Ok(m.clone());
         }
+        self.new_tunnel(shared, who)
+    }
+
+    /// One more, through the host.
+    fn new_tunnel<A: App>(&mut self, shared: &Shared<A>, who: [u8; 32]) -> Result<Arc<Mux>, Gone> {
         if self.lane_to(&who).is_none() {
             return Err(Gone::Unreachable);
         }
-        if have.len() >= MAX_PER_PAIR {
+        let alive = |((pk, _), e): (&([u8; 32], [u8; 16]), &EndHandle)| {
+            *pk == who && !e.direct() && !matches!(e.mux.phase(), Phase::Over(_))
+        };
+        if self.tunnels.ends.iter().filter(|e| alive(*e)).count() >= MAX_PER_PAIR {
             return Err(Gone::TooMany);
         }
         self.fresh_talk(&who);
@@ -720,21 +794,32 @@ impl Node {
     /// Let networks here carry tunnels, and answer them. Set it before
     /// creating or joining any: the others are told while joining.
     pub fn allow_tunnels(&mut self) {
-        self.tunnels = true;
+        self.features = TUNNELS | DATAGRAMS;
+    }
+
+    pub(crate) fn has_tunnels(&self) -> bool {
+        self.features & TUNNELS != 0
     }
 
     pub(crate) fn caps(&self) -> commx_core::wire::Caps {
-        let mut caps = commx_core::wire::Caps::OURS;
-        if self.tunnels {
-            caps.features |= TUNNELS;
-        }
-        caps
+        commx_core::wire::Caps { features: self.features, ..commx_core::wire::Caps::OURS }
     }
 
     /// Take in streams on a port of a network. `name` is what the others see
     /// it called. `None` if that port is taken, or there's no such network.
     pub fn listen(&mut self, id: &RoomId, port: u16, name: &str, allow: Allow) -> Option<Listener> {
         self.network(id)?.tunnels.ports.listen(port, name, allow)
+    }
+
+    /// Take in datagrams on a port, any free one that isn't listed for 0.
+    pub(crate) fn take_dgrams(
+        &mut self,
+        id: &RoomId,
+        port: u16,
+        name: &str,
+        allow: Allow,
+    ) -> Option<Inbox> {
+        self.network(id)?.tunnels.ports.take_dgrams(port, name, allow)
     }
 
     pub(crate) fn ports(&self, id: &RoomId) -> Option<Arc<Ports>> {
@@ -762,7 +847,7 @@ pub async fn connect<A: App>(
         let (mux, limit) = {
             let mut app = lock(shared);
             let node = app.node();
-            if !node.tunnels {
+            if !node.has_tunnels() {
                 return Err(Gone::Off);
             }
             let net = node.network_mut(id).ok_or_else(|| Gone::Network("it's gone".to_string()))?;

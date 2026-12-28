@@ -22,6 +22,8 @@ use crate::app::{Event, PeerKind, Step, Submission};
 use crate::link::{Outgoing, Peer, Targets};
 use crate::tunnel::{Gone, Tunnels};
 
+// One per network, and it stays where it is.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum Role {
     Host { peers: HashMap<[u8; 32], Peer> },
     Member { host: Peer },

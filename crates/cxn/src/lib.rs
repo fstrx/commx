@@ -33,6 +33,7 @@ mod admit;
 mod api;
 mod app;
 mod door;
+mod fading;
 mod join;
 mod killswitch;
 mod link;
@@ -51,13 +52,14 @@ mod tunnel;
 mod udp;
 
 pub use api::{Builder, Happening, Member, Net, Node, Options, Service};
-pub use api::{Exposed, Forward};
+pub use api::{Datagrams, Exposed, Forward};
 pub use commx_core::identity::Identity;
 pub use local::{Socks, Target, Web};
 pub use log::set_log;
 pub use names::key_address;
 pub use transport::tor::TorOpts;
 pub use tunnel::{Allow, Gone, Listener, Offer, Stream};
+pub use tunnel::{Datagram, Life, MAX_DATAGRAM};
 
 /// What [`Node`] is built on: the program shares a lock with the networks and
 /// handles their events itself.

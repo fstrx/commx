@@ -25,7 +25,7 @@ use crate::link::{lanes, reader_loop, writer_task, Peer};
 use crate::network::{Base, Network, Role};
 use crate::supervise::{io_backoff, Panicked};
 use crate::transport::{Conn, SecureReader, Transport};
-use crate::udp::UdpPath;
+use crate::udp::{UdpPath, Via};
 
 const JOIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// A connection must say something this soon. Nobody has a reason to wait:
@@ -139,7 +139,13 @@ async fn greet<A: App>(
         }
         // A member we told where we are.
         WireMsg::DirectHello { ticket } => {
-            let res = crate::tunnel::direct::admit(shared, only, ticket, reader, writer).await;
+            let res = crate::tunnel::direct::admit(
+                shared,
+                only,
+                ticket,
+                Conn { reader, writer, handshake_hash, secret },
+            )
+            .await;
             if let Err(mut writer) = res {
                 let _ = writer.send(&deny("invite invalid, used or expired")).await;
             }
@@ -230,7 +236,7 @@ async fn greet<A: App>(
             }
         }
         if let Some(path) = udp_id {
-            node.udp_index.insert(path, (id, PeerKind::Member(member)));
+            node.udp_index.insert(path, (id, Via::Link(PeerKind::Member(member))));
         }
         Ok(conn)
     })
@@ -385,7 +391,7 @@ pub async fn join<A: App>(
         let out = node.udp_out.clone();
         let udp = out.map(|out| UdpPath::new(conn.secret.bytes(), true, host_udp, out));
         if let Some(u) = &udp {
-            node.udp_index.insert(u.id, (id, PeerKind::Host));
+            node.udp_index.insert(u.id, (id, Via::Link(PeerKind::Host)));
         }
         let peer = Peer::new(lanes, cancel_tx, udp);
         let conn_id = peer.conn;
@@ -478,7 +484,7 @@ async fn try_resume<A: App>(shared: &Shared<A>, id: RoomId) -> Result<bool> {
         net.sweep_tunnels();
         net.tell(Event::Reconnected);
         if let Some(path) = udp_id {
-            node.udp_index.insert(path, (id, PeerKind::Host));
+            node.udp_index.insert(path, (id, Via::Link(PeerKind::Host)));
         }
         pump(&mut *app);
         conn_id

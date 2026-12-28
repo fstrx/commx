@@ -4,7 +4,7 @@
 
 use commx_core::identity::{verify, Identity};
 use commx_core::pq::Labels;
-use commx_core::wire::{channel_binding, WireMsg};
+use commx_core::wire::{channel_binding, WireMsg, DATAGRAMS};
 use commx_core::RoomId;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -12,11 +12,12 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
+use super::dgram::{self, Dgrams};
 use super::direct;
 use super::lane::{cost, Key, Lane, Payer};
 use super::mux::{Frame, Mux};
 use super::ports::Ports;
-use super::{Compared, Gone, Greeting, MAX_AGE, MAX_RECORD};
+use super::{Compared, Gone, Greeting, MAX_RECORD};
 use crate::app::{lock, pump, App, Event, Shared};
 use crate::noise::{Handshake, Opener, Sealer, Session, TAG_LEN};
 
@@ -27,7 +28,7 @@ pub(super) const LABELS: Labels =
 const AROUND: usize = 96;
 /// How long to wait for blocks the other end has seen and we haven't.
 const CATCH_UP: Duration = Duration::from_secs(10);
-/// A tunnel nobody has used for this long is closed.
+/// A tunnel nobody has used for this long, for streams or datagrams, is closed.
 const IDLE: Duration = Duration::from_secs(5 * 60);
 /// Say something at least this often...
 const ALIVE_EVERY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 15 });
@@ -47,6 +48,18 @@ pub(super) struct Hello {
     /// Signs `channel_binding(h, "cxn-target" / "cxn-opener")`.
     pub sig: Vec<u8>,
     pub greeting: Greeting,
+    /// What this end can do besides. Ends that say nothing here can't: the
+    /// padding after their greeting reads as 0.
+    pub features: u64,
+}
+
+/// What comes out of the handshake.
+struct Up {
+    sealer: Sealer,
+    opener: Opener,
+    theirs: Greeting,
+    ours: Greeting,
+    dgrams: Option<Dgrams>,
 }
 
 /// The second: what comparing the other's greeting gave. Streams only after
@@ -78,6 +91,14 @@ pub(crate) struct End<A> {
     /// Without the host.
     pub direct: bool,
     pub limit: Duration,
+}
+
+/// Time to close it? `streams` and `dgrams`: since when there have been none.
+/// New ones don't go to an `old` tunnel.
+pub(super) fn unused(now: Instant, streams: Instant, dgrams: Option<Instant>, old: bool) -> bool {
+    let longer = |t: Instant, than| now.saturating_duration_since(t) > than;
+    let left = dgrams.is_none_or(|t| longer(t, if old { dgram::LEFT } else { IDLE }));
+    left && (old || longer(streams, IDLE))
 }
 
 pub(super) fn prologue(id: &RoomId, from: &[u8; 32], to: &[u8; 32]) -> Vec<u8> {
@@ -115,13 +136,16 @@ impl<A: App> End<A> {
     async fn drive(&mut self, first: Option<Vec<u8>>) -> Gone {
         let limit = self.limit;
         let up = tokio::time::timeout(limit, self.shake(first)).await;
-        let (mut sealer, mut opener, theirs, ours) = match up {
+        let Up { mut sealer, mut opener, theirs, ours, dgrams } = match up {
             Ok(Ok(up)) => up,
             Ok(Err(why)) => return why,
             Err(_) => return Gone::TimedOut,
         };
         if let Err(why) = self.agree(&mut sealer, &mut opener, theirs, ours).await {
             return why;
+        }
+        if let Some(d) = dgrams {
+            let _ = self.mux.dgrams.set(d);
         }
         self.mux.ready();
         match self.carry(sealer, opener).await {
@@ -166,12 +190,8 @@ impl<A: App> End<A> {
         postcard::from_bytes(&plain).map_err(|_| Gone::Broken)
     }
 
-    /// The handshake and both proofs. Returns the ciphers and both greetings,
-    /// theirs first.
-    async fn shake(
-        &mut self,
-        first: Option<Vec<u8>>,
-    ) -> Result<(Sealer, Opener, Greeting, Greeting), Gone> {
+    /// The handshake and both proofs.
+    async fn shake(&mut self, first: Option<Vec<u8>>) -> Result<Up, Gone> {
         let broken = |_| Gone::Broken;
         let me = self.me.public().sign_pk;
         let who = self.mux.who;
@@ -191,15 +211,17 @@ impl<A: App> End<A> {
                 hs.read(&m).map_err(broken)?;
             }
         }
-        let Session { mut sealer, mut opener, hash, .. } = hs.finish(&LABELS).map_err(broken)?;
+        let Session { mut sealer, mut opener, hash, secret } =
+            hs.finish(&LABELS).map_err(broken)?;
 
         let role = |opener: bool| if opener { "cxn-opener" } else { "cxn-target" };
-        let greeting = {
+        let (greeting, features) = {
             let mut app = lock(&self.shared);
-            app.node().network(&self.id).ok_or(Gone::Closed)?.greeting()
+            let node = app.node();
+            (node.network(&self.id).ok_or(Gone::Closed)?.greeting(), node.features)
         };
         let sig = self.me.sign(&channel_binding(&hash, role(self.opener)));
-        let hello = Hello { sig, greeting: greeting.clone() };
+        let hello = Hello { sig, greeting: greeting.clone(), features };
         // The target first: whoever opened a tunnel already said, by asking
         // for it, who they want to talk to.
         if !self.opener {
@@ -212,7 +234,9 @@ impl<A: App> End<A> {
         if self.opener {
             self.seal(&mut sealer, &hello)?;
         }
-        Ok((sealer, opener, theirs.greeting, greeting))
+        let dgrams = (features & theirs.features & DATAGRAMS != 0)
+            .then(|| Dgrams::new(&self.id, &self.tunnel, secret.bytes(), self.opener, self.direct));
+        Ok(Up { sealer, opener, theirs: theirs.greeting, ours: greeting, dgrams })
     }
 
     /// Did the host tell both of us the same about this network? Keeps
@@ -321,8 +345,9 @@ impl<A: App> End<A> {
                             mux.say(Frame::Direct(ask));
                         }
                     }
-                    let old = self.opener && mux.born.elapsed() > MAX_AGE;
-                    if mux.tick(now).is_some_and(|t| old || now.duration_since(t) > IDLE) {
+                    let streams = mux.tick(now);
+                    let dgrams = mux.dgrams.get().map(|d| d.quiet());
+                    if streams.is_some_and(|t| unused(now, t, dgrams, self.opener && mux.old())) {
                         return Err(Gone::Closed);
                     }
                 }

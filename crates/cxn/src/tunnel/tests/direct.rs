@@ -47,15 +47,17 @@ async fn dead_end() -> String {
     TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().to_string()
 }
 
-struct Town {
-    a: Program,
-    b: Program,
-    c: Program,
-    id: RoomId,
+pub(super) struct Town {
+    pub a: Program,
+    pub b: Program,
+    pub c: Program,
+    pub id: RoomId,
     /// To bob, and to carol.
     roads: [Road; 2],
     /// Bytes the host carried.
     seen: Arc<AtomicU32>,
+    /// Datagrams it carried.
+    dgrams: Arc<AtomicU32>,
 }
 
 impl Town {
@@ -67,6 +69,15 @@ impl Town {
 
     /// With bob and carol `ms` away from everyone.
     async fn far(open: [bool; 2], resume: bool, ms: u64) -> Self {
+        Self::made(open, resume, ms, false).await
+    }
+
+    /// Both can be reached, over UDP as well if `udp`.
+    pub async fn with_udp(udp: bool) -> Self {
+        Self::made([true; 2], false, 0, udp).await
+    }
+
+    async fn made(open: [bool; 2], resume: bool, ms: u64, udp: bool) -> Self {
         let a = node(true).await;
         let id = found(&a, resume);
         let mut people = Vec::new();
@@ -78,10 +89,12 @@ impl Town {
             }
             let road = Road::to(here).await;
             let at = if open { road.addr.clone() } else { dead_end().await };
+            // Next to the road, which is where the other end looks for it.
+            let udp = if udp { tokio::net::UdpSocket::bind(&at).await.ok() } else { None };
             let mut node = Node::new(Arc::new(Transport::tcp(at)));
             node.allow_tunnels();
             let p = Arc::new(Mutex::new(Prog { node, seen: Vec::new() }));
-            crate::node::start(&p, Some(tcp), None);
+            crate::node::start(&p, Some(tcp), udp);
             let code = lock(&a).node.make_invite(&id, None, None).unwrap();
             let me = Arc::new(Identity::generate(name));
             crate::join::join(&p, me, Invite::decode(&code).unwrap(), None, || ()).await.unwrap();
@@ -91,19 +104,30 @@ impl Town {
         let (c, to_c) = people.pop().unwrap();
         let (b, to_b) = people.pop().unwrap();
         knows(&b, &id, "carol").await;
-        let seen = Arc::new(AtomicU32::new(0));
-        let (s, bob, carol) = (seen.clone(), me(&b, &id), me(&c, &id));
+        let (seen, dgrams) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+        let (s, d, bob, carol) = (seen.clone(), dgrams.clone(), me(&b, &id), me(&c, &id));
         lock(&a).node.network_mut(&id).unwrap().tunnels.meddle =
             Some(Box::new(move |_, who, m| {
                 if let WireMsg::TunnelData { data, .. } = &m {
                     s.fetch_add(data.len() as u32, Ordering::SeqCst);
                 }
+                if let WireMsg::TunnelDgram { .. } = &m {
+                    d.fetch_add(1, Ordering::SeqCst);
+                }
                 vec![(who, if who == bob { carol } else { bob }, m)]
             }));
-        Self { a, b, c, id, roads: [to_b, to_c], seen }
+        Self { a, b, c, id, roads: [to_b, to_c], seen, dgrams }
     }
 
-    fn direct(&self) -> bool {
+    pub fn dgrams(&self) -> u32 {
+        self.dgrams.load(Ordering::SeqCst)
+    }
+
+    pub fn cut(&self) {
+        self.roads.iter().for_each(|r| r.cut());
+    }
+
+    pub fn direct(&self) -> bool {
         let one = |p: &Program, o: &Program| {
             let who = me(o, &self.id);
             lock(p).node.network(&self.id).is_some_and(|n| n.is_direct(&who))
@@ -115,7 +139,7 @@ impl Town {
         [self.roads[0].taken(), self.roads[1].taken()]
     }
 
-    async fn to_carol(&self, port: u16) -> Result<Stream, Gone> {
+    pub async fn to_carol(&self, port: u16) -> Result<Stream, Gone> {
         connect(&self.b, &self.id, &me(&self.c, &self.id), port).await
     }
 
@@ -375,7 +399,8 @@ async fn a_ticket_is_good_once_and_only_for_whom_it_was_made() {
     let mut session = hs.finish(&LABELS).unwrap();
     let greeting = lock(&t.b).node.network(&t.id).unwrap().greeting();
     let sig = mallory.sign(&channel_binding(&session.hash, "cxn-opener"));
-    let data = session.sealer.seal(&postcard::to_allocvec(&Hello { sig, greeting }).unwrap());
+    let data =
+        session.sealer.seal(&postcard::to_allocvec(&Hello { sig, greeting, features: 0 }).unwrap());
     let data = data.unwrap();
     conn.writer.send(&WireMsg::TunnelData { room_id, tunnel, peer, data }).await.unwrap();
     let closed = async {

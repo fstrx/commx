@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
 use crate::admit::PendingInvite;
-use crate::app::{lock, pump, App, PeerKind, Shared, Step};
+use crate::app::{lock, pump, App, Shared, Step};
 use crate::door::Door;
 use crate::join;
 use crate::network::{Base, Network, Role};
@@ -23,7 +23,7 @@ use crate::sleep::SleepWatch;
 use crate::supervise::supervise;
 use crate::transport::{Onion, Transport};
 use crate::tunnel::direct::Ticket;
-use crate::udp::{self, Outbox};
+use crate::udp::{self, Outbox, Via};
 
 pub struct Node {
     pub(crate) transport: Arc<Transport>,
@@ -33,7 +33,7 @@ pub struct Node {
     pub(crate) wipes: u64,
     pub(crate) invites: HashMap<[u8; 16], PendingInvite>,
     /// UDP path id → which connection it belongs to.
-    pub(crate) udp_index: HashMap<[u8; 8], (RoomId, PeerKind)>,
+    pub(crate) udp_index: HashMap<[u8; 8], (RoomId, Via)>,
     /// Set in direct-TCP mode once the UDP socket is up.
     pub(crate) udp_out: Option<Outbox>,
     /// The limit on strangers.
@@ -45,8 +45,9 @@ pub struct Node {
     /// Last words of networks that are gone.
     pub(crate) steps: VecDeque<(RoomId, Step)>,
     pub(crate) pumping: bool,
-    /// See [`Node::allow_tunnels`].
-    pub(crate) tunnels: bool,
+    /// What we tell others that we can do (`Caps`); see
+    /// [`Node::allow_tunnels`].
+    pub(crate) features: u64,
     /// Members who know where we are, for a direct link.
     pub(crate) tickets: HashMap<[u8; 16], Ticket>,
     /// Test-only: panic in the next tick, outside any network.
@@ -70,7 +71,7 @@ impl Node {
             sleep: SleepWatch::default(),
             steps: VecDeque::new(),
             pumping: false,
-            tunnels: false,
+            features: 0,
             tickets: HashMap::new(),
             #[cfg(debug_assertions)]
             tick_fault: false,
@@ -93,7 +94,7 @@ impl Node {
         self.nets.values()
     }
 
-    /// Is the UDP fast path for voice on?
+    /// Is the UDP fast path for voice and datagrams on?
     pub fn has_udp(&self) -> bool {
         self.udp_out.is_some()
     }

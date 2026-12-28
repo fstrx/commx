@@ -15,17 +15,18 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{broadcast, watch};
 
 use crate::app::{lock, pump, App, Event, PeerKind, Shared};
 use crate::local::{self, Callers, Running, Socks, Target, Web};
+use crate::log::warn;
 use crate::names::{self, Host};
 use crate::network::Network;
 use crate::node::{self, Tasks};
 use crate::transport::tor::TorOpts;
 use crate::transport::{Endpoint, Transport};
-use crate::tunnel::{self, Allow, Gone, Listener, Stream};
+use crate::tunnel::{self, Allow, Datagram, Gone, Life, Listener, Stream};
 
 /// Events a slow receiver may lag behind before it misses some.
 const EVENTS: usize = 256;
@@ -138,6 +139,7 @@ pub struct Builder {
     advertise: Option<String>,
     tor: Option<(TorOpts, PathBuf)>,
     any_local_user: bool,
+    no_udp: bool,
 }
 
 impl Builder {
@@ -168,6 +170,14 @@ impl Builder {
         self
     }
 
+    /// Send datagrams over TCP too, where a lost packet holds up the rest.
+    /// Without this they take UDP whenever it gets through, on the same port
+    /// as TCP. Over Tor there's never any UDP.
+    pub fn no_udp(mut self) -> Self {
+        self.no_udp = true;
+        self
+    }
+
     pub async fn start(self) -> Result<Node> {
         let (transport, tcp, tor) = match self.tor {
             Some((opts, dir)) => {
@@ -188,7 +198,15 @@ impl Builder {
         let mut node = node::Node::new(transport.clone());
         node.allow_tunnels();
         let shared = Arc::new(Mutex::new(Plain { node, nets: HashMap::new() }));
-        let tasks = node::start(&shared, tcp, None);
+        let udp = match &tcp {
+            Some(tcp) if !self.no_udp => {
+                let at = tcp.local_addr()?;
+                let udp = UdpSocket::bind(at).await;
+                udp.map_err(|e| warn(&format!("no UDP on {at}, so datagrams use TCP: {e}"))).ok()
+            }
+            _ => None,
+        };
+        let tasks = node::start(&shared, tcp, udp);
         Ok(Node(Arc::new(Inner {
             shared,
             transport,
@@ -702,6 +720,29 @@ impl Net {
         Ok(Exposed { port, place, _task: task })
     }
 
+    /// Send and take in datagrams on a port, for every member. With port 0
+    /// it's any free one, which the others aren't told about.
+    pub fn datagrams(&self, port: u16, life: Life) -> Result<Datagrams> {
+        self.datagrams_for(port, "", Allow::Everyone, life)
+    }
+
+    /// The same, but take them in from some members only, and tell those what
+    /// it's called.
+    pub fn datagrams_for(
+        &self,
+        port: u16,
+        name: &str,
+        allow: Allow,
+        life: Life,
+    ) -> Result<Datagrams> {
+        let inbox = self.with(|app| {
+            app.node
+                .take_dgrams(&self.id, port, name, allow)
+                .with_context(|| format!("datagram port {port} is taken"))
+        })?;
+        Ok(Datagrams { net: self.clone(), inbox, life })
+    }
+
     /// What a member lets us use.
     pub async fn services(&self, who: &[u8; 32]) -> Result<Vec<Service>, Gone> {
         let mut s = self.connect_key(who, 0).await?;
@@ -776,6 +817,42 @@ impl Net {
     }
 }
 
+/// A port for datagrams, until this is dropped. They're for what is better lost
+/// than late: each is sent once, and may arrive after a later one or not at
+/// all. Everything else is as with streams: only the two ends can read them,
+/// and who sent one is proven.
+pub struct Datagrams {
+    net: Net,
+    inbox: tunnel::Inbox,
+    life: Life,
+}
+
+impl Datagrams {
+    /// The port others see them come from, and send to.
+    pub fn port(&self) -> u16 {
+        self.inbox.port()
+    }
+
+    pub fn life(&self) -> Life {
+        self.life
+    }
+
+    /// Send one, of at most [`MAX_DATAGRAM`](crate::MAX_DATAGRAM) bytes. The
+    /// first to a member waits until there's a tunnel to them, the others
+    /// don't wait for anything. No error doesn't mean that it arrived.
+    pub async fn send_to(&self, who: &[u8; 32], port: u16, bytes: &[u8]) -> Result<(), Gone> {
+        let shared = &self.net.node.0.shared;
+        let ports = (self.port(), port);
+        tunnel::dgram::send(shared, &self.net.id, who, ports, self.life, bytes).await
+    }
+
+    /// The next one. If they come faster than they're taken, the oldest are
+    /// lost. `None` when the network has ended.
+    pub async fn recv(&self) -> Option<Datagram> {
+        self.inbox.next().await
+    }
+}
+
 /// A program others can use, until this is dropped.
 pub struct Exposed {
     port: u16,
@@ -821,7 +898,7 @@ async fn tell_services(mut l: Listener, ports: Arc<tunnel::Ports>) {
             .list(&s.peer())
             .into_iter()
             .take(MAX_SERVICES)
-            .map(|(port, name)| Service { port, udp: false, name })
+            .map(|(port, udp, name)| Service { port, udp, name })
             .collect();
         let Ok(bytes) = postcard::to_allocvec(&list) else { continue };
         open.spawn(async move {

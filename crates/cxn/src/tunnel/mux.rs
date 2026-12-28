@@ -5,15 +5,16 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{watch, Notify};
 
+use super::dgram::Dgrams;
 use super::direct::Direct;
 use super::ports::Ports;
-use super::{Gone, MAX_DATA, MAX_RECORD, TUNNEL_CREDIT};
+use super::{Gone, MAX_AGE, MAX_DATA, MAX_RECORD, TUNNEL_CREDIT};
 use crate::link::Bucket;
 
 /// What one tunnel record holds once the tunnel is up.
@@ -220,10 +221,14 @@ pub(crate) struct Mux {
     opener: bool,
     pub who: [u8; 32],
     pub born: Instant,
+    #[cfg(test)]
+    pub aged: std::sync::atomic::AtomicBool,
     phase: watch::Sender<Phase>,
     st: Mutex<State>,
     /// For the task: something may be ready to go out.
     wake: Notify,
+    /// Set before it's ready, if both ends know datagrams.
+    pub dgrams: OnceLock<Dgrams>,
 }
 
 impl Mux {
@@ -232,6 +237,8 @@ impl Mux {
             opener,
             who,
             born: Instant::now(),
+            #[cfg(test)]
+            aged: Default::default(),
             phase: watch::Sender::new(Phase::Setup),
             st: Mutex::new(State {
                 credit: TUNNEL_CREDIT,
@@ -244,11 +251,21 @@ impl Mux {
                 quiet: Instant::now(),
             }),
             wake: Notify::new(),
+            dgrams: OnceLock::new(),
         })
     }
 
     fn st(&self) -> MutexGuard<'_, State> {
         self.st.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// It only finishes what it has.
+    pub fn old(&self) -> bool {
+        #[cfg(test)]
+        if self.aged.load(std::sync::atomic::Ordering::Relaxed) {
+            return true;
+        }
+        self.born.elapsed() >= MAX_AGE
     }
 
     pub fn opener(&self) -> bool {

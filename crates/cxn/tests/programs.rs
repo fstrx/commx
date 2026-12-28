@@ -1,7 +1,7 @@
 //! The API a program uses, and ordinary programs that know nothing of cxn on
 //! both ends of it.
 
-use cxn::{Allow, Gone, Happening, Identity, Net, Node, Options, Service, Target};
+use cxn::{Allow, Datagram, Gone, Happening, Identity, Life, Net, Node, Options, Service, Target};
 use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::sync::Arc;
@@ -447,4 +447,26 @@ async fn a_site_cannot_answer_for_another() {
         let said = tokio::time::timeout(Duration::from_millis(500), s.read(&mut buf)).await;
         assert!(!matches!(said, Ok(Ok(1..))), "{}", String::from_utf8_lossy(&buf));
     }
+}
+
+#[tokio::test]
+async fn datagrams_by_key() {
+    let (host, nets) = lounge(&["alice", "mika"]).await;
+    let (alice, mika) = (&nets[0], &nets[1]);
+    let game = mika.datagrams(27015, Life::Ms250).unwrap();
+    assert!(mika.datagrams(27015, Life::Ms250).is_err(), "taken");
+    let mine = alice.datagrams(0, Life::default()).unwrap();
+    let (a, m) = (mika.find("alice").unwrap(), alice.find("mika").unwrap());
+    mine.send_to(&m, 27015, b"hello").await.unwrap();
+    let got = soon(game.recv()).await.unwrap();
+    assert_eq!(got, Datagram { from: a, port: mine.port(), bytes: b"hello".to_vec() });
+    game.send_to(&got.from, got.port, b"hi").await.unwrap();
+    let back = soon(mine.recv()).await.unwrap();
+    assert_eq!((back.from, back.port, &back.bytes[..]), (m, 27015, &b"hi"[..]));
+    let too_big = mine.send_to(&m, 1, &[0; cxn::MAX_DATAGRAM + 1]).await;
+    assert_eq!(too_big, Err(Gone::TooBig));
+
+    host.leave();
+    assert_eq!(soon(game.recv()).await, None);
+    assert!(matches!(mine.send_to(&m, 27015, b"hello").await, Err(Gone::Network(_))));
 }

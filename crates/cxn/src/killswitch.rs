@@ -12,6 +12,7 @@ use crate::network::{mono_ms, Network, Role};
 use crate::node::Node;
 use crate::supervise::{contain, Panicked};
 use crate::tunnel::Gone;
+use crate::udp::Via;
 
 /// Longest reason a host may show us.
 fn short(reason: &str) -> String {
@@ -22,7 +23,7 @@ impl Node {
     /// A message arrived on one of a network's connections. Returns what's
     /// not ours to finish.
     pub(crate) fn on_wire(&mut self, id: RoomId, from: PeerKind, msg: WireMsg) -> Option<Passed> {
-        let tunnels = self.tunnels;
+        let tunnels = self.has_tunnels();
         let net = self.nets.get_mut(&id)?;
         #[cfg(debug_assertions)]
         if net.fault_armed == Some("wire") {
@@ -78,6 +79,11 @@ impl Node {
                 | WireMsg::TunnelCredit { .. }
                 | WireMsg::TunnelClose { .. }),
             ) if tunnels => return net.on_tunnel(from, m).map(Passed::Tunnel),
+            (_, WireMsg::TunnelDgram { room_id, tunnel, peer, life, data })
+                if tunnels && room_id == id =>
+            {
+                net.on_dgram(from, (tunnel, peer), life, data);
+            }
             _ => {}
         }
         None
@@ -247,10 +253,14 @@ impl Node {
         self.invites.retain(|_, i| i.expires > now);
         // Forget UDP paths whose network or peer is gone.
         let nets = &self.nets;
-        self.udp_index.retain(|_, (id, kind)| match (nets.get(id).map(|n| &n.role), kind) {
-            (Some(Role::Host { peers }), PeerKind::Member(pk)) => peers.contains_key(pk),
-            (Some(Role::Member { .. }), PeerKind::Host) => true,
-            _ => false,
+        self.udp_index.retain(|_, (id, via)| {
+            let Some(net) = nets.get(id) else { return false };
+            match (&net.role, via) {
+                (_, Via::Direct(who, tunnel)) => net.tunnels.ends.contains_key(&(*who, *tunnel)),
+                (Role::Host { peers }, Via::Link(PeerKind::Member(pk))) => peers.contains_key(pk),
+                (Role::Member { .. }, Via::Link(PeerKind::Host)) => true,
+                _ => false,
+            }
         });
     }
 
@@ -300,6 +310,7 @@ fn tick_one(net: &mut Network, now: Instant) -> Vec<Due> {
             u.maybe_ping();
         }
     }
+    net.tunnels.ping_direct();
     let mut due = Vec::new();
     let resume = net.cfg.resume;
     let mut look = |kind: PeerKind, p: &Peer| {

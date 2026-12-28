@@ -1,6 +1,7 @@
 //! Tunnels between real nodes in one process, with hosts and members that
 //! don't play by the rules.
 
+mod dgram;
 mod direct;
 
 use super::end::{prologue, Hello, LABELS};
@@ -481,7 +482,7 @@ async fn a_host_in_the_middle_can_not_pose_as_a_member() {
                 h.read(&data).unwrap();
                 let mut session = h.finish(&LABELS).unwrap();
                 let sig = net.me().sign(&channel_binding(&session.hash, "cxn-target"));
-                let hello = Hello { sig, greeting: net.greeting() };
+                let hello = Hello { sig, greeting: net.greeting(), features: 0 };
                 let plain = postcard::to_allocvec(&hello).unwrap();
                 reply(net, tunnel, session.sealer.seal(&plain).unwrap());
                 proofs.fetch_add(1, Ordering::Relaxed);
