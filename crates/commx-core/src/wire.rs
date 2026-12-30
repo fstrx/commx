@@ -28,6 +28,9 @@ pub const PROTO: u16 = 4;
 pub const TUNNELS: u64 = 1;
 /// Feature bit: and datagrams (CXN.md §6.1).
 pub const DATAGRAMS: u64 = 2;
+/// Feature bit: and can connect to someone who connects to it at the same
+/// moment (CXN.md §5.6).
+pub const KNOCKS: u64 = 4;
 
 impl Caps {
     /// What every commx speaks. Features come on top.
@@ -218,6 +221,11 @@ pub enum WireMsg {
         peer: [u8; 32],
         life: u8,
         data: Vec<u8>,
+    },
+    /// Host → member with the `KNOCKS` feature: the public address you seem to
+    /// have. The only one who can tell without asking a stranger.
+    SeenAt {
+        ip: std::net::Ipv4Addr,
     },
 }
 

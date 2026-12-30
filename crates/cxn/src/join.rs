@@ -9,7 +9,7 @@ use commx_core::invite::{password_key, password_proof, Invite};
 use commx_core::room::{MemberInfo, RoomConfig, MAX_GRACE_SECS, MAX_MEMBERS};
 use commx_core::secmem::Locked;
 use commx_core::text::clean;
-use commx_core::wire::{channel_binding, resume_bytes, Caps, WireMsg};
+use commx_core::wire::{channel_binding, resume_bytes, Caps, WireMsg, KNOCKS};
 use commx_core::RoomId;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -95,7 +95,7 @@ async fn handle_inbound<A: App>(
         }
     };
     let admitted = tokio::select! {
-        a = greet(&shared, &transport, stream, pass, only) => a,
+        a = greet(&shared, &transport, stream, from, pass, only) => a,
         _ = shown_out => None,
     };
     if let Some(a) = admitted {
@@ -119,6 +119,7 @@ async fn greet<A: App>(
     shared: &Shared<A>,
     transport: &Transport,
     stream: TcpStream,
+    from: IpAddr,
     pass: Pass,
     only: Option<RoomId>,
 ) -> Option<Admitted> {
@@ -148,6 +149,7 @@ async fn greet<A: App>(
                 only,
                 ticket,
                 Conn { reader, writer, handshake_hash, secret },
+                None,
             )
             .await;
             if let Err(mut writer) = res {
@@ -248,6 +250,13 @@ async fn greet<A: App>(
     .and_then(|r| r);
     if let Err(reason) = &admitted {
         let _ = tx.try_send(Arc::new(deny(reason)));
+    }
+    if let (Ok(_), IpAddr::V4(ip), true) = (&admitted, from, is_public(from)) {
+        let mut app = lock(shared);
+        let knows = |n: &Network| n.tunnels.can(&member, KNOCKS);
+        if app.node().network(&id).is_some_and(knows) {
+            let _ = tx.try_send(Arc::new(WireMsg::SeenAt { ip }));
+        }
     }
     drop((tx, pass));
     tokio::spawn(writer_task(rxs, writer));
@@ -615,6 +624,8 @@ async fn try_resume<A: App>(shared: &Shared<A>, id: RoomId) -> Result<bool> {
         if let Some((addr, _)) = &mut net.dial {
             *addr = first(addr, &used);
         }
+        // We may be somewhere else now. The host will say.
+        net.tunnels.seen_at = None;
         // If Tor was restarted meanwhile, our own onion service is gone.
         net.listener = None;
         if let Some(onion) = net.onion.take() {

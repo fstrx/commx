@@ -51,6 +51,10 @@ jobs:
           cargo build --locked -p cxn-cli
           bash .github/run.sh sudo bash crates/cxn-cli/tests/router.sh target/debug/cxn
         shell: bash
+      - name: Two members behind routers
+        if: runner.os == 'Linux' && !cancelled()
+        run: bash .github/run.sh sudo bash crates/cxn-cli/tests/knock.sh target/debug/cxn
+        shell: bash
       - name: The C library, watched by AddressSanitizer
         if: runner.os != 'Windows' && !cancelled()
         run: bash .github/run.sh cargo test --locked -p cxn-ffi --test c from_c

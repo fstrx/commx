@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -12,7 +13,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{watch, Notify};
 
 use super::dgram::Dgrams;
-use super::direct::Direct;
+use super::direct::{Direct, Knock};
 use super::ports::Ports;
 use super::{Gone, MAX_AGE, MAX_DATA, MAX_RECORD, TUNNEL_CREDIT};
 use crate::link::Bucket;
@@ -47,6 +48,8 @@ pub(crate) enum Frame {
     Alive,
     /// About a link without the host.
     Direct(Direct),
+    /// The same, between ends that both can knock.
+    Knock(Knock),
 }
 
 pub(crate) const CANCELLED: u8 = 0;
@@ -229,6 +232,8 @@ pub(crate) struct Mux {
     wake: Notify,
     /// Set before it's ready, if both ends know datagrams.
     pub dgrams: OnceLock<Dgrams>,
+    /// The same, if both can connect at the same moment.
+    pub knocks: AtomicBool,
 }
 
 impl Mux {
@@ -252,6 +257,7 @@ impl Mux {
             }),
             wake: Notify::new(),
             dgrams: OnceLock::new(),
+            knocks: AtomicBool::new(false),
         })
     }
 
@@ -476,7 +482,7 @@ impl Mux {
                 }
             }
             Frame::Reset { code, .. } => s.end(Gone::from_reset(code)),
-            Frame::Open { .. } | Frame::Alive | Frame::Direct(_) => {}
+            Frame::Open { .. } | Frame::Alive | Frame::Direct(_) | Frame::Knock(_) => {}
         }
         st.queue(stream);
         st.tidy(stream);

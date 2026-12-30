@@ -1,7 +1,7 @@
 //! Links without the host: who gets one, what happens when they break, and
 //! what a member can do with someone else's address or ticket.
 
-use super::super::direct::{self, Direct, Reach};
+use super::super::direct::{self, Direct, Knock, Reach};
 use super::*;
 use tokio::net::TcpStream;
 
@@ -69,15 +69,25 @@ impl Town {
 
     /// With bob and carol `ms` away from everyone.
     async fn far(open: [bool; 2], resume: bool, ms: u64) -> Self {
-        Self::made(open, resume, ms, false).await
+        Self::made(open, resume, ms, false, KNOCKS).await
+    }
+
+    /// Carol's cxn doesn't know how to knock.
+    async fn old(open: [bool; 2]) -> Self {
+        Self::made(open, false, 0, false, 0).await
+    }
+
+    /// Nobody can be reached.
+    pub async fn shut(udp: bool) -> Self {
+        Self::made([false; 2], false, 0, udp, KNOCKS).await
     }
 
     /// Both can be reached, over UDP as well if `udp`.
     pub async fn with_udp(udp: bool) -> Self {
-        Self::made([true; 2], false, 0, udp).await
+        Self::made([true; 2], false, 0, udp, KNOCKS).await
     }
 
-    async fn made(open: [bool; 2], resume: bool, ms: u64, udp: bool) -> Self {
+    async fn made(open: [bool; 2], resume: bool, ms: u64, udp: bool, knocks: u64) -> Self {
         let a = node(true).await;
         let id = found(&a, resume);
         let mut people = Vec::new();
@@ -93,6 +103,9 @@ impl Town {
             let udp = if udp { tokio::net::UdpSocket::bind(&at).await.ok() } else { None };
             let mut node = Node::new(Arc::new(Transport::tcp(at)));
             node.allow_tunnels();
+            if name == "carol" {
+                node.features = node.features & !KNOCKS | knocks;
+            }
             let p = Arc::new(Mutex::new(Prog { node, seen: Vec::new() }));
             crate::node::start(&p, Some(tcp), udp);
             let code = lock(&a).node.make_invite(&id, None, None).unwrap();
@@ -215,7 +228,7 @@ async fn one_who_does_not_want_it_is_never_connected_to_or_told_on() {
 
 #[tokio::test]
 async fn whoever_can_be_reached_is() {
-    let t = Town::new([true, false], false).await;
+    let t = Town::old([true, false]).await;
     echo(listen(&t.c, &t.id, 5));
     t.talk(5).await;
     until(|| t.direct()).await;
@@ -225,12 +238,138 @@ async fn whoever_can_be_reached_is() {
 
 #[tokio::test]
 async fn if_nobody_can_be_reached_there_is_still_the_host() {
-    let t = Town::new([false, false], false).await;
+    let t = Town::old([false, false]).await;
     echo(listen(&t.c, &t.id, 5));
     let started = Instant::now();
     assert!(t.talk(5).await > 600_000);
     assert!(started.elapsed() < direct::WAIT);
     assert!(!t.direct());
+}
+
+#[tokio::test]
+async fn two_whom_nobody_can_reach_meet_halfway() {
+    for _ in 0..5 {
+        let t = Town::shut(false).await;
+        echo(listen(&t.c, &t.id, 5));
+        assert_eq!(t.talk(5).await, 0, "not even the first stream took the host");
+        assert!(t.direct());
+        assert_eq!(t.taken(), [0, 0]);
+    }
+}
+
+/// A place to knock from, and one's address there.
+fn spot(p: &Program) -> (Vec<Spot>, SocketAddr) {
+    let spots = lock(p).node.transport.spots(None);
+    let at = spots[0].seen;
+    (spots, at)
+}
+
+#[tokio::test]
+async fn two_who_knock_never_miss_each_other() {
+    async fn hi(mut s: TcpStream) -> Option<()> {
+        s.write_all(b"hi").await.ok()?;
+        s.read_exact(&mut [0; 2]).await.ok().map(drop)
+    }
+    let tcp = Transport::tcp("127.0.0.1:1".into());
+    let all = (0..50).map(|i| {
+        let [a, b] = [0, 1].map(|_| tcp.spots(None)[0]);
+        tokio::spawn(async move {
+            // One is later than the other, by up to half a second.
+            let late = async {
+                tokio::time::sleep(Duration::from_millis(i * 10)).await;
+                b.meet(a.seen, hi).await
+            };
+            tokio::join!(a.meet(b.seen, hi), late)
+        })
+    });
+    for t in all.collect::<Vec<_>>() {
+        let met = tokio::time::timeout(direct::REACH, t).await.expect("missed");
+        assert_eq!(met.unwrap(), (Some(()), Some(())));
+    }
+}
+
+#[tokio::test]
+async fn knocking_takes_the_ticket_too() {
+    let t = Town::new([true, true], false).await;
+    let bob = lock(&t.b).node.transport.clone();
+    for (right, udp) in [(false, None), (true, Some(9))] {
+        let (theirs, carols) = spot(&t.c);
+        let (ours, bobs) = spot(&t.b);
+        let ticket = ticket(&t);
+        let knock = Knock { answer: true, at: vec![bobs], udp };
+        tokio::spawn(direct::knock_back(t.c.clone(), t.id, theirs, ticket, knock));
+        let shake = |s| async { bob.greet(Box::new(s)).await.ok() };
+        let mut conn = ours[0].meet(carols, shake).await.unwrap();
+        let ticket = if right { ticket } else { [7; 16] };
+        conn.writer.send(&WireMsg::DirectHello { ticket }).await.unwrap();
+        // With the right one, carol waits for the tunnel. Else it's over.
+        let end = tokio::time::timeout(Duration::from_millis(500), conn.reader.recv()).await;
+        assert_eq!(end.is_err(), right);
+        assert_eq!(lock(&t.c).node.tickets.len(), usize::from(!right), "used up only by itself");
+        lock(&t.c).node.tickets.clear();
+    }
+}
+
+#[tokio::test]
+async fn nobody_makes_us_knock_just_anywhere() {
+    let t = Town::new([true, true], false).await;
+    lock(&t.b).node.allow_direct(&t.id, false);
+    let mux = bobs_mux(&t).await;
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let printer = l.local_addr().unwrap();
+    let knocked = || tokio::time::timeout(Duration::from_millis(300), l.accept());
+    let knock = |answer| Frame::Knock(Knock { answer, at: vec![printer; 50], udp: None });
+    // Not asked for, and carol never said where she'd be.
+    for answer in [false, true, true] {
+        mux.say(knock(answer));
+    }
+    assert!(knocked().await.is_err());
+    // She did now: once, and one address of each kind.
+    mux.say(Frame::Direct(Direct::Willing));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    for _ in 0..3 {
+        mux.say(knock(true));
+    }
+    // Nobody here wants anything from her, and she gives up soon.
+    let from = knocked().await.unwrap().unwrap().1;
+    for _ in 0..2 {
+        assert_eq!(knocked().await.unwrap().unwrap().1, from, "another try");
+    }
+    assert!(knocked().await.is_err(), "more than once");
+}
+
+#[test]
+fn knocks_only_go_where_everyone_could_go() {
+    let tcp = Transport::tcp("192.168.1.5:4790".into());
+    for (at, good) in [
+        ("93.184.216.34:80", true),
+        ("[2a00:1::1]:80", true),
+        ("192.168.1.1:80", false),
+        ("100.72.1.1:80", false),
+        ("127.0.0.1:80", false),
+        ("[::ffff:10.0.0.1]:80", false),
+        ("[fd00::1]:80", false),
+        ("93.184.216.34:0", false),
+    ] {
+        assert_eq!(direct::may_knock(&tcp, &at.parse().unwrap()), good, "{at}");
+    }
+    let tor = Transport::tor();
+    assert!(tor.spots(Some([93, 184, 216, 34].into())).is_empty());
+    assert!(!direct::may_knock(&tor, &"93.184.216.34:80".parse().unwrap()));
+}
+
+#[tokio::test]
+async fn only_the_host_says_where_we_are_seen() {
+    let t = Town::new([true, true], false).await;
+    let carol = me(&t.c, &t.id);
+    let mut p = lock(&t.b);
+    let mut hear = |from, ip: [u8; 4]| {
+        p.node.on_wire(t.id, from, WireMsg::SeenAt { ip: ip.into() });
+        p.node.network(&t.id).unwrap().tunnels.seen_at.map(|ip| ip.octets())
+    };
+    assert_eq!(hear(PeerKind::Member(carol), [93, 184, 216, 34]), None);
+    assert_eq!(hear(PeerKind::Host, [192, 168, 1, 5]), None);
+    assert_eq!(hear(PeerKind::Host, [93, 184, 216, 34]), Some([93, 184, 216, 34]));
 }
 
 #[tokio::test]
@@ -522,7 +661,7 @@ async fn the_wrong_machine_at_a_private_address_is_passed_over() {
     let other = lock(&node(true).await).node.transport.advertised();
     let real = delayed(t.roads[1].addr.clone(), 30).await;
     let reach = Reach { addrs: vec![other, real], onion_key: None, ticket: ticket(&t) };
-    direct::reach_out(t.b.clone(), t.id, mux, reach).await;
+    direct::reach_out(t.b.clone(), t.id, mux, reach, None).await;
     until(|| t.direct()).await;
     assert_eq!(t.taken(), [0, 1], "found the right one, without help from carol");
 }
@@ -536,6 +675,6 @@ async fn a_failure_always_takes_as_long() {
     lock(&t.b).node.allow_direct(&t.id, false);
     lock(&t.b).node.allow_direct(&t.id, true);
     let started = Instant::now();
-    direct::reach_out(t.b.clone(), t.id, mux, reach).await;
+    direct::reach_out(t.b.clone(), t.id, mux, reach, None).await;
     assert!(started.elapsed() >= direct::REACH);
 }

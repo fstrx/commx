@@ -10,6 +10,7 @@ use crate::app::{Event, PeerKind, Step};
 use crate::link::{Passed, Peer};
 use crate::network::{mono_ms, Network, Role};
 use crate::node::Node;
+use crate::router::is_public;
 use crate::supervise::{contain, Panicked};
 use crate::tunnel::Gone;
 use crate::udp::Via;
@@ -79,6 +80,9 @@ impl Node {
                 | WireMsg::TunnelCredit { .. }
                 | WireMsg::TunnelClose { .. }),
             ) if tunnels => return net.on_tunnel(from, m).map(Passed::Tunnel),
+            (PeerKind::Host, WireMsg::SeenAt { ip }) if tunnels && is_public(ip.into()) => {
+                net.tunnels.seen_at = Some(ip);
+            }
             (_, WireMsg::TunnelDgram { room_id, tunnel, peer, life, data })
                 if tunnels && room_id == id =>
             {

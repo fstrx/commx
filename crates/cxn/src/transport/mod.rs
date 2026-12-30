@@ -10,17 +10,17 @@ use anyhow::{anyhow, bail, Context, Result};
 use commx_core::pq;
 use commx_core::secmem::Locked;
 use commx_core::wire::{self, WireMsg, NOISE_PROLOGUE};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::task::AbortHandle;
 use zeroize::Zeroizing;
 
 use crate::noise::{Handshake, Opener, Sealer, Session, MAX_NOISE_MSG, TAG_LEN};
-use crate::router::{Open, Reach};
+use crate::router::{public_v6, Open, Reach};
 
 pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> Stream for T {}
@@ -32,6 +32,11 @@ const TOR_DIAL_WINDOW: Duration = Duration::from_secs(180);
 const TOR_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Most addresses anyone can make us try.
 pub(crate) const MAX_ADDRS: usize = 4;
+/// How long to knock before looking whether the port is still ours. The system
+/// itself repeats a knock after a second or more, which is too rarely.
+const KNOCK: Duration = Duration::from_millis(700);
+/// Connections that turned out to be no good, before we stop knocking.
+const MAX_SHAKES: u32 = 3;
 /// How long a connection we're done with may take to close.
 const LINGER: Duration = Duration::from_secs(2);
 
@@ -71,6 +76,78 @@ pub struct Onion {
     pub listener: TcpListener,
 }
 
+/// A free port to connect from, to someone who connects to us at the same
+/// moment. Not the one we listen on: a system that lets two sockets share a
+/// port lets others take it away from us, too.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Spot {
+    pub from: SocketAddr,
+    /// The same, from outside. For IPv4 that's a guess: most routers at home
+    /// keep the number of the port.
+    pub seen: SocketAddr,
+}
+
+impl Spot {
+    fn at(ip: IpAddr, seen: IpAddr) -> Option<Self> {
+        let from = std::net::TcpListener::bind((ip, 0)).ok()?.local_addr().ok()?;
+        Some(Self { from, seen: SocketAddr::new(seen, from.port()) })
+    }
+
+    /// Meet whoever is at `to`, who does the same. `shake` is what to do with
+    /// a connection, and fails if it was no good. `None` if that happens too
+    /// often: somebody is there, but nobody who wants us. Otherwise it never
+    /// gives up.
+    pub async fn meet<T, F>(self, to: SocketAddr, shake: impl Fn(TcpStream) -> F) -> Option<T>
+    where
+        F: std::future::Future<Output = Option<T>>,
+    {
+        let mut failed = 0;
+        while failed < MAX_SHAKES {
+            let mut met = tokio::time::timeout(KNOCK, self.knock(to)).await;
+            // Not in step with them, or both could keep missing.
+            let pause = rand::Rng::gen_range(&mut rand::rngs::OsRng, 20..80);
+            let pause = tokio::time::Instant::now() + Duration::from_millis(pause);
+            if !matches!(met, Ok(Ok(_))) {
+                // Refused: they aren't there yet, or it's their turn to knock.
+                met = tokio::time::timeout_at(pause, self.listen(to)).await;
+            }
+            if let Ok(Ok(s)) = met {
+                let _ = s.set_nodelay(true);
+                if let Some(t) = shake(s).await {
+                    return Some(t);
+                }
+                failed += 1;
+            }
+            tokio::time::sleep_until(pause).await;
+        }
+        None
+    }
+
+    fn socket(self) -> std::io::Result<TcpSocket> {
+        let s = if self.from.is_ipv4() { TcpSocket::new_v4() } else { TcpSocket::new_v6() }?;
+        // Or an attempt that got somewhere keeps us off the port for a while.
+        // On Windows it means something else, and there's no need.
+        #[cfg(unix)]
+        s.set_reuseaddr(true)?;
+        s.bind(self.from)?;
+        Ok(s)
+    }
+
+    async fn knock(self, to: SocketAddr) -> std::io::Result<TcpStream> {
+        self.socket()?.connect(to).await
+    }
+
+    async fn listen(self, to: SocketAddr) -> std::io::Result<TcpStream> {
+        let l = self.socket()?.listen(4)?;
+        loop {
+            let (s, from) = l.accept().await?;
+            if (from.ip().to_canonical(), from.port()) == (to.ip().to_canonical(), to.port()) {
+                return Ok(s);
+            }
+        }
+    }
+}
+
 impl Transport {
     pub fn tcp(advertise: String) -> Self {
         Self { mode: Mode::Tcp { advertise, also: Vec::new(), open: std::sync::OnceLock::new() } }
@@ -96,6 +173,20 @@ impl Transport {
         all.retain(|a| seen.insert(*a));
         all.truncate(MAX_ADDRS);
         all.iter().map(|a| a.to_string()).collect()
+    }
+
+    /// Where to knock from: at most one spot for IPv6 and one for IPv4. `seen`
+    /// is our IPv4 address outside, if somebody has told us.
+    pub(crate) fn spots(&self, seen: Option<Ipv4Addr>) -> Vec<Spot> {
+        let Mode::Tcp { advertise, .. } = &self.mode else { return Vec::new() };
+        // Everything happens on this machine.
+        let here = advertise.parse::<SocketAddr>().ok().filter(|a| a.ip().is_loopback());
+        if let Some(a) = here {
+            return Spot::at(a.ip(), a.ip()).into_iter().collect();
+        }
+        let v6 = public_v6().and_then(|ip| Spot::at(ip.into(), ip.into()));
+        let v4 = seen.and_then(|ip| Spot::at(Ipv4Addr::UNSPECIFIED.into(), ip.into()));
+        v6.into_iter().chain(v4).collect()
     }
 
     /// Have the router let others in, from now until [`Self::close`], and
@@ -289,9 +380,7 @@ impl Transport {
                     .context("connect timed out")?
                     .with_context(|| format!("can't reach {addr}"))?;
                 stream.set_nodelay(true)?;
-                tokio::time::timeout(TCP_TIMEOUT, handshake(Box::new(stream), true))
-                    .await
-                    .context("handshake timed out")?
+                self.greet(Box::new(stream)).await
             }
             Mode::Tor { .. } => {
                 // Never leak a clearnet connection (and our IP) in Tor mode.
@@ -315,6 +404,13 @@ impl Transport {
                     .context("handshake timed out")?
             }
         }
+    }
+
+    /// The asking side, over a connection that's there already.
+    pub(crate) async fn greet(&self, stream: Box<dyn Stream>) -> Result<Conn> {
+        tokio::time::timeout(TCP_TIMEOUT, handshake(stream, true))
+            .await
+            .context("handshake timed out")?
     }
 
     pub async fn accept(listener: &TcpListener) -> Result<(TcpStream, IpAddr)> {

@@ -22,7 +22,7 @@ mod tests;
 
 use commx_core::room::MemberInfo;
 use commx_core::text::clean;
-use commx_core::wire::{WireMsg, DATAGRAMS, TUNNELS};
+use commx_core::wire::{WireMsg, DATAGRAMS, KNOCKS, TUNNELS};
 use commx_core::RoomId;
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
@@ -255,6 +255,8 @@ pub(crate) struct Tunnels {
     /// Direct links wanted, if the other member does too.
     direct: bool,
     talks: HashMap<[u8; 32], direct::Talk>,
+    /// Our IPv4 address outside, as the host sees it.
+    pub seen_at: Option<std::net::Ipv4Addr>,
     /// Bytes of datagrams we may send, to everyone together.
     dgrams_out: Bucket,
     /// When datagrams last asked for a new tunnel in place of an old one.
@@ -276,11 +278,17 @@ impl Tunnels {
             confirmed: HashMap::new(),
             direct: over_tor,
             talks: HashMap::new(),
+            seen_at: None,
             dgrams_out: Bucket::new(dgram::RATE, dgram::BURST),
             renewed: None,
             #[cfg(test)]
             meddle: None,
         }
+    }
+
+    /// Did this peer say, when joining, that it can do this?
+    pub fn can(&self, peer: &[u8; 32], feature: u64) -> bool {
+        self.features.get(peer).is_some_and(|f| f & feature != 0)
     }
 
     /// Everything stops, and listeners hear about it.
@@ -300,9 +308,13 @@ impl Tunnels {
 
     /// Whoever dialled keeps the path open.
     pub fn ping_direct(&mut self) {
-        for e in self.ends.values_mut().filter(|e| e.mux.opener()) {
+        for e in self.ends.values_mut() {
             if let Way::Direct { udp: Some(u), .. } = &mut e.way {
-                u.maybe_ping();
+                // The other end pings too until it hears us: that opens the
+                // way through its router.
+                if e.mux.opener() || !u.fresh() {
+                    u.maybe_ping();
+                }
             }
         }
     }
@@ -428,7 +440,7 @@ impl Network {
 
     fn knows(&self, pk: &[u8; 32], feature: u64) -> bool {
         let next = if self.is_host() { pk } else { &self.host.id.sign_pk };
-        self.tunnels.features.get(next).is_some_and(|f| f & feature != 0)
+        self.tunnels.can(next, feature)
     }
 
     fn is_member(&self, pk: &[u8; 32]) -> bool {
@@ -794,7 +806,7 @@ impl Node {
     /// Let networks here carry tunnels, and answer them. Set it before
     /// creating or joining any: the others are told while joining.
     pub fn allow_tunnels(&mut self) {
-        self.features = TUNNELS | DATAGRAMS;
+        self.features = TUNNELS | DATAGRAMS | KNOCKS;
     }
 
     pub(crate) fn has_tunnels(&self) -> bool {

@@ -31,7 +31,7 @@ alice$ cxn open bob.lounge:8080
 
 No domain, no account, no company in the middle. Alice needs no open port. Bob
 hosts, so Alice must be able to reach him: on the same LAN, through one
-open port (§5.6), or with `--tor`, which needs neither. When Bob closes the
+open port (§5.7), or with `--tor`, which needs neither. When Bob closes the
 network, the address stops existing.
 
 ## 2. Goals and non-goals
@@ -77,9 +77,9 @@ things: every network can carry chat, and a room gains tunnels when both ends
 support them.
 
 **Negotiation.** Bit 0 of `Caps.features` (SPEC §8) means "speaks cxn tunnels",
-bit 1 "and datagrams". The messages in §5 and §6.1 MUST be sent only to a peer
-that set the bit. A commx v4 member
-without the bit stays in the room and simply can't be reached. Members only hear
+bit 1 "and datagrams", and bit 2 "and can knock" (§5.6). The messages in §5 and
+§6.1 MUST be sent only to a peer that set the bit. A commx v4 member without the
+bit stays in the room and simply can't be reached. Members only hear
 the host's bits that way, so the two ends of a tunnel tell each other theirs in
 its `Hello` (§5.2).
 
@@ -154,6 +154,7 @@ New `WireMsg` variants, appended to SPEC §8:
 | 24 | `TunnelClose` | both | `room_id`, `tunnel: [16]`, `peer: [32]`, `reason: u8` |
 | 25 | `DirectHello` | M→M | `ticket: [16]` (§5.5) |
 | 26 | `TunnelDgram` | both | `room_id`, `tunnel: [16]`, `peer: [32]`, `life: u8`, `data` (§6.1) |
+| 27 | `SeenAt` | H→M | `ip: Ipv4Addr` (§5.6) |
 
 - `peer` is a member's `sign_pk`: the destination on the way to the host, the
   sender on the way from it. The host MUST replace it with the key of the
@@ -309,8 +310,7 @@ Direct = Willing                                             (0)
    and the other gets no answer.
 
 After a failure, the opener asks again after 30 s, then 60 s, and so on up to
-10 min. There's no hole punching: if both members are behind routers that let
-nothing in, they stay with the host.
+10 min. If both members are behind routers that let nothing in, §5.6 may help.
 
 **Connecting.** The connection starts as any other does (SPEC §7.1), which
 proves nothing yet about who's there. The first message is
@@ -339,7 +339,43 @@ the direct link stays for as long as that member may come back. In that time
 the member doesn't hear of anyone's removal, so a direct link to someone who
 was removed can last that long at that end.
 
-### 5.6 An open port for the host
+### 5.6 Knocking
+
+A router at home lets nothing in, except what looks like an answer. So if two
+members connect to each other at the same moment, each router takes the other's
+attempt for one. Bit 2 (`KNOCKS`) of `features` says that an end can do this.
+Where both have set it, whoever says `Reach` first says where it will knock
+from, and the other answers with the same before it starts:
+
+```
+Knock { answer: bool, at: Vec<SocketAddr>, udp: Option<u16> }
+```
+
+- `at` has at most one IPv6 and one IPv4 address, each with a port picked for
+  this attempt alone. It MUST NOT be the port the node listens on: a system
+  that lets two sockets share a port may let others take it away.
+- An IPv6 address is the node's own, since nothing translates it. For IPv4 the
+  port is a guess: most routers at home keep its number.
+- **Nobody else is asked.** A node learns its IPv4 address outside from the
+  host, which sees it anyway: `SeenAt { ip }`, sent to members with `KNOCKS`
+  that come from a public address. A host that lies here only makes the
+  attempt fail, or sends a few packets to the wrong place.
+- Both connect from their port to the other's, again and again for 5 s. In
+  between they listen on it for a moment, only for that one address: without a
+  router in the way, two attempts could otherwise keep missing each other.
+- The connection is then like any other direct link, opened by the one who got
+  the ticket. Whoever gave it MUST NOT take anything else there.
+- `udp` is the port of the node's UDP socket. Both send pings there until they
+  hear each other, which opens the way in the same manner.
+- A node MUST NOT knock at an address that isn't public, and the limits of §5.5
+  hold here too: once for each time it agreed, and after 3 connections that came
+  to nothing it stops.
+
+It doesn't work if a router picks new port numbers, as those of providers that
+share one IPv4 address among customers often do, unless both have IPv6. Then
+everything goes through the host as before.
+
+### 5.7 An open port for the host
 
 At home, a router usually stands between the host and the internet, and lets
 nothing in. `cxn new --open-port` asks it to: with PCP (RFC 6887), NAT-PMP (RFC
@@ -380,6 +416,7 @@ Frame = Open   { stream: u32, port: u16 }        (0)
       | Reset  { stream: u32, code: u8 }         (5)   both directions, now
       | Alive                                    (6)   nothing to say
       | Direct { .. }                            (7)   §5.5, never on a direct link
+      | Knock  { .. }                            (8)   §5.6, the same
 ```
 
 encoded with postcard, as in SPEC §4.

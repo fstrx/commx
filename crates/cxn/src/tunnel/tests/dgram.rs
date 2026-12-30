@@ -532,8 +532,9 @@ async fn an_old_tunnel_is_replaced_without_a_gap() {
 
 #[tokio::test]
 async fn direct_links_carry_them_over_udp_or_not() {
-    for udp in [true, false] {
-        let t = Town::with_udp(udp).await;
+    // `shut`: nobody can be reached, so they have to knock.
+    for (udp, shut) in [(true, false), (false, false), (true, true), (false, true)] {
+        let t = if shut { Town::shut(udp).await } else { Town::with_udp(udp).await };
         let l = take(&t.c, &t.id, 5);
         let back = take(&t.b, &t.id, 5);
         t.to_carol(5).await.err().unwrap();
@@ -558,6 +559,9 @@ async fn direct_links_carry_them_over_udp_or_not() {
         }
         assert_eq!(t.dgrams(), before, "the host saw some");
         assert_eq!(path(&t.b, carol), udp);
+        if shut {
+            continue;
+        }
 
         // The link is cut, and the game goes on.
         t.cut();

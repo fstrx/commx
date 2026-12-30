@@ -4,7 +4,7 @@
 
 use commx_core::identity::{verify, Identity};
 use commx_core::pq::Labels;
-use commx_core::wire::{channel_binding, WireMsg, DATAGRAMS};
+use commx_core::wire::{channel_binding, WireMsg, DATAGRAMS, KNOCKS};
 use commx_core::RoomId;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -60,6 +60,7 @@ struct Up {
     theirs: Greeting,
     ours: Greeting,
     dgrams: Option<Dgrams>,
+    knocks: bool,
 }
 
 /// The second: what comparing the other's greeting gave. Streams only after
@@ -136,7 +137,7 @@ impl<A: App> End<A> {
     async fn drive(&mut self, first: Option<Vec<u8>>) -> Gone {
         let limit = self.limit;
         let up = tokio::time::timeout(limit, self.shake(first)).await;
-        let Up { mut sealer, mut opener, theirs, ours, dgrams } = match up {
+        let Up { mut sealer, mut opener, theirs, ours, dgrams, knocks } = match up {
             Ok(Ok(up)) => up,
             Ok(Err(why)) => return why,
             Err(_) => return Gone::TimedOut,
@@ -147,6 +148,7 @@ impl<A: App> End<A> {
         if let Some(d) = dgrams {
             let _ = self.mux.dgrams.set(d);
         }
+        self.mux.knocks.store(knocks, std::sync::atomic::Ordering::Relaxed);
         self.mux.ready();
         match self.carry(sealer, opener).await {
             Ok(never) => match never {},
@@ -236,7 +238,8 @@ impl<A: App> End<A> {
         }
         let dgrams = (features & theirs.features & DATAGRAMS != 0)
             .then(|| Dgrams::new(&self.id, &self.tunnel, secret.bytes(), self.opener, self.direct));
-        Ok(Up { sealer, opener, theirs: theirs.greeting, ours: greeting, dgrams })
+        let knocks = features & theirs.features & KNOCKS != 0;
+        Ok(Up { sealer, opener, theirs: theirs.greeting, ours: greeting, dgrams, knocks })
     }
 
     /// Did the host tell both of us the same about this network? Keeps
@@ -319,6 +322,9 @@ impl<A: App> End<A> {
                     match f? {
                         Frame::Direct(d) if !self.direct => {
                             direct::heard(&self.shared, self.id, &mux, d)
+                        }
+                        Frame::Knock(k) if !self.direct => {
+                            direct::knocked(&self.shared, self.id, &mux, k)
                         }
                         f => mux.on_frame(f, &self.ports)?,
                     }

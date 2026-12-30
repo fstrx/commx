@@ -6,12 +6,16 @@
 //! tunnel, with the same handshake and proofs as any other: it's only the road
 //! that's different. New streams take that one, and if it can't be had, they go
 //! through the host as before.
+//!
+//! Two members behind routers that let nothing in can still meet: a router
+//! lets in what looks like an answer, so if both connect to each other at the
+//! same moment, each takes the other for one ("knocking", §5.6).
 
 use commx_core::wire::WireMsg;
 use commx_core::RoomId;
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -25,7 +29,8 @@ use super::{Gone, Ports};
 use crate::app::{lock, App, Shared};
 use crate::network::Network;
 use crate::node::{serve_onion, Node};
-use crate::transport::{tor, Conn, SecureReader, SecureWriter, Transport, MAX_ADDRS};
+use crate::router::is_public;
+use crate::transport::{tor, Conn, SecureReader, SecureWriter, Spot, Transport, MAX_ADDRS};
 use crate::udp::{UdpPath, Via};
 
 /// To connect to one of them, and for the other end to hear about it.
@@ -63,6 +68,17 @@ pub(crate) struct Reach {
     pub onion_key: Option<[u8; 32]>,
     /// Good for one connection.
     pub ticket: [u8; 16],
+}
+
+/// Where one end knocks from, so that the other can knock there. First comes
+/// that of the one who's about to say [`Direct::Reach`], then the answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Knock {
+    pub answer: bool,
+    /// One for IPv6 and one for IPv4, at most.
+    pub at: Vec<SocketAddr>,
+    /// The port of its UDP socket, at the same addresses.
+    pub udp: Option<u16>,
 }
 
 /// Someone we told where we are.
@@ -105,16 +121,29 @@ pub(super) struct Talk {
     /// other end picked, and nobody should get to look around our network
     /// that way.
     open_at: Instant,
+    /// Where we said that we'd knock from, and the ticket they got.
+    ours: Option<(Vec<Spot>, [u8; 16])>,
+    /// Where they'll knock from.
+    theirs: Option<Knock>,
 }
 
 impl Talk {
     fn new() -> Self {
         let now = Instant::now();
-        Self { stage: Stage::Idle, since: now, next: now, pause: RETRY, open_at: now }
+        Self {
+            stage: Stage::Idle,
+            since: now,
+            next: now,
+            pause: RETRY,
+            open_at: now,
+            ours: None,
+            theirs: None,
+        }
     }
 
     fn at(&mut self, stage: Stage) {
         self.stage = stage;
+        self.ours = None;
         self.since = Instant::now();
     }
 
@@ -281,11 +310,79 @@ pub(super) fn heard<A: App>(shared: &Shared<A>, id: RoomId, mux: &Arc<Mux>, msg:
                 return mux.say(Frame::Direct(Direct::Unwilling));
             }
             t.at(Stage::Dialing);
+            let theirs = t.theirs.take();
             drop(app);
-            tokio::spawn(reach_out(shared.clone(), id, mux.clone(), reach));
+            tokio::spawn(reach_out(shared.clone(), id, mux.clone(), reach, theirs));
         }
         Direct::Unwilling => net.talk_over(&who, false),
     }
+}
+
+/// The other end is about to knock, or has started to.
+pub(super) fn knocked<A: App>(shared: &Shared<A>, id: RoomId, mux: &Arc<Mux>, knock: Knock) {
+    let mut app = lock(shared);
+    let Some(net) = app.node().network_mut(&id) else { return };
+    let wants = net.wants_direct(&mux.who);
+    let Some(t) = net.tunnels.talks.get_mut(&mux.who).filter(|_| wants) else { return };
+    if !knock.answer {
+        // For the `Reach` that follows.
+        t.theirs = Some(knock);
+        return;
+    }
+    if t.stage != Stage::Offered {
+        return;
+    }
+    // Only once.
+    let Some((spots, ticket)) = t.ours.take() else { return };
+    drop(app);
+    tokio::spawn(knock_back(shared.clone(), id, spots, ticket, knock));
+}
+
+/// They're knocking at our spots, and we at theirs. Only the ticket gets them
+/// in.
+pub(super) async fn knock_back<A: App>(
+    shared: Shared<A>,
+    id: RoomId,
+    spots: Vec<Spot>,
+    ticket: [u8; 16],
+    knock: Knock,
+) {
+    let (transport, limit) = {
+        let mut app = lock(&shared);
+        let node = app.node();
+        let Some(limit) = node.network(&id).map(|n| n.reach_limit()) else { return };
+        (node.transport.clone(), limit)
+    };
+    let mut tries = JoinSet::new();
+    for (spot, to) in pairs(&transport, spots, &knock) {
+        let transport = transport.clone();
+        tries.spawn(async move {
+            let shake = |s| async { transport.respond(Box::new(s)).await.ok() };
+            let mut conn = spot.meet(to, shake).await?;
+            match conn.reader.recv().await {
+                Ok(WireMsg::DirectHello { ticket: t }) if t == ticket => Some((conn, to)),
+                _ => None,
+            }
+        });
+    }
+    let all = async {
+        while let Some(res) = tries.join_next().await {
+            let Ok(Some((conn, to))) = res else { continue };
+            let udp = knock.udp.map(|port| SocketAddr::new(to.ip(), port));
+            let _ = admit(&shared, Some(id), ticket, conn, udp).await;
+            return;
+        }
+    };
+    let _ = tokio::time::timeout(limit, all).await;
+}
+
+/// Our spots, each with the one it should knock at.
+fn pairs(transport: &Transport, spots: Vec<Spot>, knock: &Knock) -> Vec<(Spot, SocketAddr)> {
+    let there = |s: &Spot| {
+        let mut at = knock.at.iter().filter(|a| a.is_ipv4() == s.from.is_ipv4());
+        at.next().copied().filter(|a| may_knock(transport, a))
+    };
+    spots.into_iter().filter_map(|s| Some((s, there(&s)?))).collect()
 }
 
 /// Tell them where we are.
@@ -293,22 +390,37 @@ async fn offer<A: App>(shared: Shared<A>, id: RoomId, mux: Arc<Mux>) {
     let found = whereabouts(&shared, id).await;
     let mut app = lock(&shared);
     let node = app.node();
+    let (transport, udp_port) = (node.transport.clone(), node.udp_port);
     let Some(net) = node.network_mut(&id) else { return };
     let limit = net.reach_limit();
     let (Some((addrs, onion_key)), true) = (found, net.wants_direct(&mux.who)) else {
         net.talk_over(&mux.who, false);
         return mux.say(Frame::Direct(Direct::Unwilling));
     };
-    if let Some(t) = net.tunnels.talks.get_mut(&mux.who) {
-        t.at(Stage::Offered);
-    }
     let mut ticket = [0u8; 16];
     OsRng.fill_bytes(&mut ticket);
+    let spots = if knocks(&mux) { transport.spots(net.tunnels.seen_at) } else { Vec::new() };
+    let knock = (!spots.is_empty()).then(|| Knock {
+        answer: false,
+        at: spots.iter().map(|s| s.seen).collect(),
+        udp: udp_port,
+    });
+    if let Some(t) = net.tunnels.talks.get_mut(&mux.who) {
+        t.at(Stage::Offered);
+        t.ours = Some((spots, ticket));
+    }
     let now = Instant::now();
     // One each.
     node.tickets.retain(|_, t| t.until > now && (t.id, t.who) != (id, mux.who));
     node.tickets.insert(ticket, Ticket { id, who: mux.who, until: now + 2 * limit });
+    if let Some(knock) = knock {
+        mux.say(Frame::Knock(knock));
+    }
     mux.say(Frame::Direct(Direct::Reach(Reach { addrs, onion_key, ticket })));
+}
+
+fn knocks(mux: &Mux) -> bool {
+    mux.knocks.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Where we can be reached, and the key that takes over Tor.
@@ -341,10 +453,16 @@ async fn whereabouts<A: App>(
 }
 
 /// They told us where they are: try, and if it's no use, let them try.
-pub(super) async fn reach_out<A: App>(shared: Shared<A>, id: RoomId, mux: Arc<Mux>, reach: Reach) {
+pub(super) async fn reach_out<A: App>(
+    shared: Shared<A>,
+    id: RoomId,
+    mux: Arc<Mux>,
+    reach: Reach,
+    knock: Option<Knock>,
+) {
     let limit = lock(&shared).node().network(&id).map_or(REACH, |n| n.reach_limit());
     let started = Instant::now();
-    let worked = dial(&shared, id, mux.who, reach, limit).await.is_some();
+    let worked = dial(&shared, id, &mux, reach, knock, limit).await.is_some();
     if !worked {
         // Always as late: what's at those addresses is none of their business.
         tokio::time::sleep(limit.saturating_sub(started.elapsed())).await;
@@ -380,14 +498,26 @@ pub(super) fn may_dial(transport: &Transport, addr: &str) -> bool {
     a.port() != 0 && !ip.is_unspecified() && !ip.is_multicast() && (home || !local(&a))
 }
 
+/// Knocking is for getting through routers, so only at public addresses.
+pub(super) fn may_knock(transport: &Transport, a: &SocketAddr) -> bool {
+    let home = transport.advertised().parse().is_ok_and(|h: SocketAddr| h.ip().is_loopback());
+    may_dial(transport, &a.to_string()) && (home || is_public(a.ip()))
+}
+
 async fn dial<A: App>(
     shared: &Shared<A>,
     id: RoomId,
-    who: [u8; 32],
+    mux: &Mux,
     reach: Reach,
+    knock: Option<Knock>,
     limit: Duration,
 ) -> Option<()> {
-    let transport = lock(shared).node().transport.clone();
+    let (transport, udp_port, seen) = {
+        let mut app = lock(shared);
+        let node = app.node();
+        let seen: Option<Ipv4Addr> = node.network(&id)?.tunnels.seen_at;
+        (node.transport.clone(), node.udp_port, seen)
+    };
     let mut tries: JoinSet<Option<(Conn, Option<SocketAddr>)>> = JoinSet::new();
     for addr in reach.addrs.into_iter().take(MAX_ADDRS).filter(|a| may_dial(&transport, a)) {
         let (transport, key) = (transport.clone(), reach.onion_key);
@@ -397,12 +527,29 @@ async fn dial<A: App>(
             Some((conn, addr.parse().ok()))
         });
     }
+    if let Some(knock) = knock.filter(|_| knocks(mux)) {
+        let ours = pairs(&transport, transport.spots(seen), &knock);
+        if !ours.is_empty() {
+            let at = ours.iter().map(|(s, _)| s.seen).collect();
+            mux.say(Frame::Knock(Knock { answer: true, at, udp: udp_port }));
+        }
+        for (spot, to) in ours {
+            let transport = transport.clone();
+            tries.spawn(async move {
+                let shake = |s| async { transport.greet(Box::new(s)).await.ok() };
+                Some((
+                    spot.meet(to, shake).await?,
+                    knock.udp.map(|port| SocketAddr::new(to.ip(), port)),
+                ))
+            });
+        }
+    }
     let give_up = Instant::now() + limit;
     // The first that's really them. A private address may well be somebody
     // else's here.
     while let Ok(Some(res)) = tokio::time::timeout_at(give_up.into(), tries.join_next()).await {
         let Ok(Some((conn, at))) = res else { continue };
-        if tunnel_over(shared, id, who, reach.ticket, conn, at).await.is_some() {
+        if tunnel_over(shared, id, mux.who, reach.ticket, conn, at).await.is_some() {
             return Some(());
         }
     }
@@ -438,13 +585,15 @@ async fn tunnel_over<A: App>(
     mux.settled().await.ok()
 }
 
-/// Someone came with a ticket. Without one that's good, they get the answer
+/// Someone came with a ticket. `udp_at`: where their UDP is, if we know before
+/// they say. Without one that's good, they get the answer
 /// that everyone gets who has no business here.
 pub(crate) async fn admit<A: App>(
     shared: &Shared<A>,
     only: Option<RoomId>,
     ticket: [u8; 16],
     conn: Conn,
+    udp_at: Option<SocketAddr>,
 ) -> Result<(), SecureWriter> {
     let Conn { mut reader, writer, secret, .. } = conn;
     let (id, who, limit) = {
@@ -461,7 +610,7 @@ pub(crate) async fn admit<A: App>(
             let mut app = lock(&shared);
             let node = app.node();
             let udp = node.udp_out.clone();
-            let udp = udp.map(|out| UdpPath::new(secret.bytes(), false, None, out));
+            let udp = udp.map(|out| UdpPath::new(secret.bytes(), false, udp_at, out));
             let path = udp.as_ref().map(|u| u.id);
             let net = node.nets.get_mut(&id);
             let Some(net) = net.filter(|n| n.wants_direct(&who)) else { return };

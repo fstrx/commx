@@ -36,6 +36,7 @@ pub struct Node {
     pub(crate) udp_index: HashMap<[u8; 8], (RoomId, Via)>,
     /// Set in direct-TCP mode once the UDP socket is up.
     pub(crate) udp_out: Option<Outbox>,
+    pub(crate) udp_port: Option<u16>,
     /// The limit on strangers.
     pub(crate) door: Door,
     /// Networks whose host connection broke, for the reconnect task.
@@ -65,6 +66,7 @@ impl Node {
             invites: HashMap::new(),
             udp_index: HashMap::new(),
             udp_out: None,
+            udp_port: None,
             door: Door::default(),
             lost_tx,
             lost_rx: Some(lost_rx),
@@ -192,9 +194,11 @@ pub fn start<A: App>(
     // Tor mode must never open UDP.
     let tor = lock(shared).node().transport.is_tor();
     if let (Some(sock), false) = (udp, tor) {
+        let port = sock.local_addr().ok().map(|a| a.port());
         let (out, loops) = udp::start(shared.clone(), sock);
         tasks.extend(loops);
-        lock(shared).node().udp_out = Some(out);
+        let mut app = lock(shared);
+        (app.node().udp_out, app.node().udp_port) = (Some(out), port);
     }
     if let Some(tcp) = tcp {
         let shared = shared.clone();

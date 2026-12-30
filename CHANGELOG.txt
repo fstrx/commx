@@ -19,6 +19,11 @@ Unreleased
     of them. Only invites made with --open-port do, and 0.9.0 can't read those:
     "can't reach" there means that your friend has to update.
 
+  - Direct links between two members who are both behind routers: with "cxn
+    direct" they now connect to each other at the same moment, which most
+    routers let through. No server helps with that. It needs this version on
+    both ends, and IPv6 or routers that keep port numbers.
+
   - For Rust programs: Stream::into_socket, for code that wants a
     std::net::TcpStream, and Node::open_port.
 
