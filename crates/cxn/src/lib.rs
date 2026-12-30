@@ -54,6 +54,8 @@ mod udp;
 pub use api::{Builder, Happening, Member, Net, Node, Options, Service};
 pub use api::{Datagrams, Exposed, Forward};
 pub use commx_core::identity::Identity;
+#[doc(hidden)]
+pub use local::pair as local_pair;
 pub use local::{Socks, Target, Web};
 pub use log::set_log;
 pub use names::key_address;

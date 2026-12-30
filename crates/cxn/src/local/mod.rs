@@ -132,6 +132,41 @@ impl Drop for Ends {
     }
 }
 
+impl Stream {
+    /// An ordinary socket that leads to this stream, for code that knows only
+    /// those. Reading from it gives an error if the stream was cut, never just
+    /// an end. Call it on a Tokio runtime, which then moves the bytes.
+    pub fn into_socket(self) -> io::Result<std::net::TcpStream> {
+        let (ours, theirs) = pair()?;
+        ours.set_nonblocking(true)?;
+        let ours = TcpStream::from_std(ours)?;
+        tokio::spawn(join(ours, self));
+        Ok(theirs)
+    }
+}
+
+/// Two ends of a connection within this process. Nobody else gets hold of one,
+/// though anyone on the machine may connect while we listen.
+pub fn pair() -> io::Result<(std::net::TcpStream, std::net::TcpStream)> {
+    let l = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    pair_at(&l)
+}
+
+fn pair_at(l: &std::net::TcpListener) -> io::Result<(std::net::TcpStream, std::net::TcpStream)> {
+    let theirs = std::net::TcpStream::connect_timeout(&l.local_addr()?, LOCAL_TIMEOUT)?;
+    let me = theirs.local_addr()?;
+    // It's connected, so it's in the queue, perhaps behind strangers.
+    let ours = loop {
+        let (s, from) = l.accept()?;
+        if from == me {
+            break s;
+        }
+    };
+    ours.set_nodelay(true)?;
+    theirs.set_nodelay(true)?;
+    Ok((ours, theirs))
+}
+
 /// Answer for a port with a local program, until the listener ends.
 pub(crate) fn expose(mut l: Listener, target: Target, callers: Arc<Callers>) -> Running {
     let task = tokio::spawn(async move {
@@ -177,4 +212,28 @@ where
 /// `127.0.0.1:port`; any free port for 0.
 pub(crate) async fn bind(port: u16) -> io::Result<TcpListener> {
     TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    #[test]
+    fn a_pair_is_ours_alone() {
+        let l = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut strangers: Vec<_> = (0..5)
+            .map(|_| std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap())
+            .collect();
+        strangers.iter_mut().for_each(|s| s.write_all(b"let me in").unwrap());
+        let (mut a, mut b) = pair_at(&l).unwrap();
+        assert_eq!(a.peer_addr().unwrap(), b.local_addr().unwrap());
+        assert_eq!(b.peer_addr().unwrap(), a.local_addr().unwrap());
+        b.write_all(b"us").unwrap();
+        let mut buf = [0; 9];
+        assert_eq!(a.read(&mut buf).unwrap(), 2);
+        for mut s in strangers {
+            assert!(!matches!(s.read(&mut buf), Ok(1..)), "they got something");
+        }
+    }
 }
