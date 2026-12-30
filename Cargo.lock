@@ -967,6 +967,7 @@ dependencies = [
  "cbindgen",
  "cc",
  "cxn",
+ "serde_json",
  "tokio",
 ]
 

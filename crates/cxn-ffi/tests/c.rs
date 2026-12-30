@@ -1,23 +1,36 @@
 //! The library from where it's meant to be used: a C program, a C++ compiler and
 //! Python. `CXN_SANITIZE=address` runs the C program under AddressSanitizer.
 
+use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 fn here() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
 }
 
-/// Where cargo put the library, next to this test.
-fn built() -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    exe.parent().unwrap().to_path_buf()
-}
-
+/// The library as a program would get it. Cargo is asked where it is: that
+/// changes between versions.
 fn library() -> PathBuf {
-    let name = format!("{}cxn_ffi{}", std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX);
-    let at = [built().join(&name), built().parent().unwrap().join(&name)];
-    at.iter().find(|p| p.exists()).unwrap_or_else(|| panic!("no {name}")).clone()
+    static AT: OnceLock<PathBuf> = OnceLock::new();
+    AT.get_or_init(|| {
+        let mut c = Command::new(std::env::var_os("CARGO").unwrap_or(env!("CARGO").into()));
+        c.args(["build", "--locked", "--lib", "--message-format=json"]).current_dir(here());
+        if !cfg!(debug_assertions) {
+            c.arg("--release");
+        }
+        let name = format!("{}cxn_ffi{}", DLL_PREFIX, DLL_SUFFIX);
+        done(&mut c)
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .filter_map(|m| m["filenames"].as_array().cloned())
+            .flatten()
+            .map(|f| PathBuf::from(f.as_str().unwrap()))
+            .find(|f| f.file_name().is_some_and(|n| *n == *name))
+            .unwrap_or_else(|| panic!("no {name}"))
+    })
+    .clone()
 }
 
 fn compiler(cpp: bool) -> cc::Tool {
