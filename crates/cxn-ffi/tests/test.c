@@ -356,6 +356,64 @@ static void leaving(cxn_net *bob, cxn_net *alice, cxn_node *hers) {
     cxn_listener_free(l);
 }
 
+struct knock {
+    cxn_node *node;
+    const char *invite;
+    cxn_net *net;
+    int got;
+};
+
+static THREAD(knock) {
+    struct knock *k = (struct knock *)arg;
+    k->got = cxn_join(k->node, "alice", k->invite, NULL, &k->net);
+    return 0;
+}
+
+/* The host lets people in by hand, and takes them out. */
+static void the_door(void) {
+    cxn_node *his, *hers;
+    cxn_net *bob;
+    cxn_options o;
+    cxn_event e;
+    cxn_key who;
+    struct knock k;
+    char *invite;
+    thread t;
+    int yes;
+    memset(&o, 0, sizeof o);
+    o.listen = "127.0.0.1:0";
+    o.flags = CXN_NO_UDP;
+    CHECK(cxn_start(&o, &his) == CXN_OK && cxn_start(&o, &hers) == CXN_OK);
+    CHECK(cxn_create(his, "bob", "lounge", CXN_APPROVE, &bob) == CXN_OK);
+    CHECK(cxn_answer(bob, "alice", 1) == CXN_FAILED); /* nobody's there */
+    for (yes = 0; yes < 2; yes++) {
+        invite = cxn_invite(bob, 0, 0);
+        CHECK(invite != NULL);
+        memset(&k, 0, sizeof k);
+        k.node = hers;
+        k.invite = invite;
+        START(t, knock, &k);
+        e = event(bob, CXN_EVENT_KNOCK);
+        CHECK(!strcmp(e.name, "alice") && strlen(e.text) > 0);
+        CHECK(cxn_members(bob, NULL, 0) == 1);
+        CHECK(cxn_answer(bob, "alice", yes) == CXN_OK);
+        JOIN(t);
+        CHECK(yes ? k.got == CXN_OK : k.got < 0 && k.net == NULL);
+        cxn_string_free(invite);
+    }
+    CHECK(cxn_find(bob, "alice", &who) == CXN_OK);
+    CHECK(cxn_remove(k.net, &who, 0) < 0); /* only the host */
+    CHECK(cxn_remove(bob, &who, 1) == CXN_OK);
+    event(k.net, CXN_EVENT_ENDED);
+    event(bob, CXN_EVENT_LEFT);
+    CHECK(cxn_members(bob, NULL, 0) == 1);
+    CHECK(cxn_remove(bob, &who, 1) == CXN_FAILED);
+    cxn_net_free(k.net);
+    cxn_net_free(bob);
+    cxn_node_free(hers);
+    cxn_node_free(his);
+}
+
 /* A node that goes takes its streams along, and its port. */
 static void a_node_goes(void) {
     cxn_node *his, *hers;
@@ -447,6 +505,8 @@ int main(void) {
     cxn_net_free(alice);
     cxn_net_free(bob);
     cxn_node_free(his);
+    the_door();
+    puts("the door");
     a_node_goes();
     puts("done");
     return 0;
