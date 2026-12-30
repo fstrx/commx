@@ -222,6 +222,20 @@ mod tests {
         assert_eq!(strip(&out).unwrap(), out);
     }
 
+    /// Found by fuzzing: too short to be right, but it can be read. The proper
+    /// block we write instead is longer.
+    #[test]
+    fn a_stunted_exif_still_says_which_way_up() {
+        let mut j = vec![0xFF, 0xD8];
+        j.extend(seg(0xE1, b"Exif\0\0\xff\x5b\x01\x12\0\0\0\0\0\0\0\x05"));
+        j.extend_from_slice(&[0xFF, 0xD9]);
+        let out = strip(&j).unwrap();
+        let at = out.windows(4).position(|w| w == b"Exif").unwrap();
+        assert_eq!(orientation(&out[at..]), Some(5));
+        assert!(out.len() > j.len() && out.len() <= 2 * j.len());
+        assert_eq!(strip(&out).unwrap(), out);
+    }
+
     #[test]
     fn png_and_webp_lose_text_and_exif() {
         let chunk =
