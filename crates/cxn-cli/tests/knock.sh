@@ -23,7 +23,7 @@ trap 'clean_up; rm -rf "$tmp"' EXIT
 fail() {
   echo "FAILED: $*" >&2
   for n in alice bob carol; do as "$n" ls >&2 || true; done
-  for n in bobsrouter carolsrouter; do in_net "$n" nft list ruleset >&2 || true; done
+  for n in inet bobsrouter carolsrouter; do in_net "$n" nft list ruleset >&2 || true; done
   exit 1
 }
 
@@ -69,8 +69,21 @@ table inet home {
 NFT
 }
 
+# UDP packets on their way from carol to bob.
+count() {
+  in_net inet nft -f - <<'NFT'
+table inet count {
+  chain forward {
+    type filter hook forward priority 0;
+    iifname "to-carolsrouter" oifname "to-bobsrouter" meta l4proto udp counter
+  }
+}
+NFT
+}
+
 # $1: alice's address
 meet() {
+  count
   as alice start --listen "[::]:4790" --advertise "$1:4790" > /dev/null 2>&1 || fail "alice's node"
   as alice new lounge > "$tmp/invite" 2> /dev/null || fail "new"
   as bob join "$(cat "$tmp/invite")" --direct > /dev/null 2>&1 || fail "bob can't join"
@@ -97,6 +110,11 @@ meet() {
   local got
   got=$(in_net bob curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:9000/) || true
   [ "$got" = 200 ] || fail "carol's page: $got"
+  # Both ping over UDP. Carol's only get to bob if she pings on her own accord:
+  # her router doesn't let his in before.
+  sleep 3
+  in_net inet nft list chain inet count forward | grep -q "udp counter packets [1-9]" \
+    || fail "no UDP"
   kill "$web" "$map" 2>/dev/null || true
   echo "ok"
 }

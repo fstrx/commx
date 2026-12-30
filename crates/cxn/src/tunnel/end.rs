@@ -323,6 +323,8 @@ impl<A: App> End<A> {
                         Frame::Direct(d) if !self.direct => {
                             direct::heard(&self.shared, self.id, &mux, d)
                         }
+                        // We never said that we know this.
+                        Frame::Knock(_) if !direct::knocks(&mux) => return Err(Gone::Broken),
                         Frame::Knock(k) if !self.direct => {
                             direct::knocked(&self.shared, self.id, &mux, k)
                         }

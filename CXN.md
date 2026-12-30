@@ -365,6 +365,7 @@ Knock { answer: bool, at: Vec<SocketAddr>, udp: Option<u16> }
   router in the way, two attempts could otherwise keep missing each other.
 - The connection is then like any other direct link, opened by the one who got
   the ticket. Whoever gave it MUST NOT take anything else there.
+- To an end that didn't set the bit, `Knock` is a protocol error.
 - `udp` is the port of the node's UDP socket. Both send pings there until they
   hear each other, which opens the way in the same manner.
 - A node MUST NOT knock at an address that isn't public, and the limits of §5.5
