@@ -343,6 +343,40 @@ mod tests {
         }
     }
 
+    /// The tables change while we read them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn ours_are_recognised_on_a_busy_machine() {
+        async fn connect(l: &TcpListener) -> (TcpStream, TcpStream) {
+            let (a, b) = tokio::join!(TcpStream::connect(l.local_addr().unwrap()), l.accept());
+            let a = a.unwrap();
+            // Or every port here would soon be used up.
+            a.set_zero_linger().unwrap();
+            (a, b.unwrap().0)
+        }
+        let mut others = tokio::task::JoinSet::new();
+        for _ in 0..4 {
+            others.spawn(async {
+                let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let mut open = std::collections::VecDeque::new();
+                loop {
+                    open.push_back(connect(&l).await);
+                    if open.len() > 8 {
+                        open.pop_front();
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            });
+        }
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut missed = 0;
+        for _ in 0..3000 {
+            let (_a, b) = connect(&l).await;
+            missed += u32::from(!is_ours(&b).await);
+        }
+        assert_eq!(missed, 0, "of 3000");
+        assert!(others.try_join_next().is_none(), "the others should still be at it");
+    }
+
     #[tokio::test]
     async fn our_own_datagrams_are_recognised() {
         let here = "127.0.0.1:9".parse().unwrap();
