@@ -382,7 +382,7 @@ fn pairs(transport: &Transport, spots: Vec<Spot>, knock: &Knock) -> Vec<(Spot, S
         let mut at = knock.at.iter().filter(|a| a.is_ipv4() == s.from.is_ipv4());
         at.next().copied().filter(|a| may_knock(transport, a))
     };
-    spots.into_iter().filter_map(|s| Some((s, there(&s)?))).collect()
+    spots.into_iter().filter_map(|s| there(&s).map(|to| (s, to))).collect()
 }
 
 /// Tell them where we are.

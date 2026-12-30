@@ -276,14 +276,15 @@ async fn two_who_knock_never_miss_each_other() {
     }
     let tcp = Transport::tcp("127.0.0.1:1".into());
     let all = (0..50).map(|i| {
-        let [a, b] = [0, 1].map(|_| tcp.spots(None)[0]);
+        let [a, b] = [0, 1].map(|_| tcp.spots(None).remove(0));
+        let (at_a, at_b) = (a.seen, b.seen);
         tokio::spawn(async move {
             // One is later than the other, by up to half a second.
             let late = async {
                 tokio::time::sleep(Duration::from_millis(i * 10)).await;
-                b.meet(a.seen, hi).await
+                b.meet(at_a, hi).await
             };
-            tokio::join!(a.meet(b.seen, hi), late)
+            tokio::join!(a.meet(at_b, hi), late)
         })
     });
     for t in all.collect::<Vec<_>>() {
@@ -298,12 +299,12 @@ async fn knocking_takes_the_ticket_too() {
     let bob = lock(&t.b).node.transport.clone();
     for (right, udp) in [(false, None), (true, Some(9))] {
         let (theirs, carols) = spot(&t.c);
-        let (ours, bobs) = spot(&t.b);
+        let (mut ours, bobs) = spot(&t.b);
         let ticket = ticket(&t);
         let knock = Knock { answer: true, at: vec![bobs], udp };
         tokio::spawn(direct::knock_back(t.c.clone(), t.id, theirs, ticket, knock));
         let shake = |s| async { bob.greet(Box::new(s)).await.ok() };
-        let mut conn = ours[0].meet(carols, shake).await.unwrap();
+        let mut conn = ours.remove(0).meet(carols, shake).await.unwrap();
         let ticket = if right { ticket } else { [7; 16] };
         conn.writer.send(&WireMsg::DirectHello { ticket }).await.unwrap();
         // With the right one, carol waits for the tunnel. Else it's over.
@@ -336,7 +337,7 @@ async fn nobody_makes_us_knock_just_anywhere() {
     }
     // Nobody here wants anything from her, and she gives up soon.
     let from = knocked().await.unwrap().unwrap().1;
-    for _ in 0..2 {
+    for _ in 0..4 {
         assert_eq!(knocked().await.unwrap().unwrap().1, from, "another try");
     }
     assert!(knocked().await.is_err(), "more than once");

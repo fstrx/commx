@@ -369,7 +369,7 @@ Knock { answer: bool, at: Vec<SocketAddr>, udp: Option<u16> }
 - `udp` is the port of the node's UDP socket. Both send pings there until they
   hear each other, which opens the way in the same manner.
 - A node MUST NOT knock at an address that isn't public, and the limits of §5.5
-  hold here too: once for each time it agreed, and after 3 connections that came
+  hold here too: once for each time it agreed, and after 5 connections that came
   to nothing it stops.
 
 It doesn't work if a router picks new port numbers, as those of providers that

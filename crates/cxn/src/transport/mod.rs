@@ -36,7 +36,7 @@ pub(crate) const MAX_ADDRS: usize = 4;
 /// itself repeats a knock after a second or more, which is too rarely.
 const KNOCK: Duration = Duration::from_millis(700);
 /// Connections that turned out to be no good, before we stop knocking.
-const MAX_SHAKES: u32 = 3;
+const MAX_SHAKES: u32 = 5;
 /// How long a connection we're done with may take to close.
 const LINGER: Duration = Duration::from_secs(2);
 
@@ -81,9 +81,11 @@ pub struct Onion {
 /// A free port to connect from, to someone who connects to us at the same
 /// moment. Not the one we listen on: a system that lets two sockets share a
 /// port lets others take it away from us, too.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub(crate) struct Spot {
     pub from: SocketAddr,
+    /// Keeps the port ours until we start.
+    held: TcpSocket,
     /// The same, from outside. For IPv4 that's a guess: most routers at home
     /// keep the number of the port.
     pub seen: SocketAddr,
@@ -91,8 +93,9 @@ pub(crate) struct Spot {
 
 impl Spot {
     fn at(ip: IpAddr, seen: IpAddr) -> Option<Self> {
-        let from = std::net::TcpListener::bind((ip, 0)).ok()?.local_addr().ok()?;
-        Some(Self { from, seen: SocketAddr::new(seen, from.port()) })
+        let held = Self::socket(SocketAddr::new(ip, 0)).ok()?;
+        let from = held.local_addr().ok()?;
+        Some(Self { from, held, seen: SocketAddr::new(seen, from.port()) })
     }
 
     /// Meet whoever is at `to`, who does the same. `shake` is what to do with
@@ -103,17 +106,22 @@ impl Spot {
     where
         F: std::future::Future<Output = Option<T>>,
     {
-        let mut failed = 0;
+        let Self { from, held, .. } = self;
+        let (mut held, mut failed) = (Some(held), 0);
         while failed < MAX_SHAKES {
-            let mut met = tokio::time::timeout(KNOCK, self.knock(to)).await;
+            let knock = async {
+                let s = held.take().map_or_else(|| Self::socket(from), Ok)?;
+                s.connect(to).await
+            };
+            let mut met = tokio::time::timeout(KNOCK, knock).await.ok().and_then(Result::ok);
             // Not in step with them, or both could keep missing.
             let pause = rand::Rng::gen_range(&mut rand::rngs::OsRng, 20..80);
             let pause = tokio::time::Instant::now() + Duration::from_millis(pause);
-            if !matches!(met, Ok(Ok(_))) {
+            if met.is_none() {
                 // Refused: they aren't there yet, or it's their turn to knock.
-                met = tokio::time::timeout_at(pause, self.listen(to)).await;
+                met = Self::listen(from, to, pause).await.ok().flatten();
             }
-            if let Ok(Ok(s)) = met {
+            if let Some(s) = met {
                 let _ = s.set_nodelay(true);
                 if let Some(t) = shake(s).await {
                     return Some(t);
@@ -125,28 +133,46 @@ impl Spot {
         None
     }
 
-    fn socket(self) -> std::io::Result<TcpSocket> {
-        let s = if self.from.is_ipv4() { TcpSocket::new_v4() } else { TcpSocket::new_v6() }?;
+    fn socket(from: SocketAddr) -> std::io::Result<TcpSocket> {
+        let s = if from.is_ipv4() { TcpSocket::new_v4() } else { TcpSocket::new_v6() }?;
         // Or an attempt that got somewhere keeps us off the port for a while.
         // On Windows it means something else, and there's no need.
         #[cfg(unix)]
         s.set_reuseaddr(true)?;
-        s.bind(self.from)?;
+        s.bind(from)?;
         Ok(s)
     }
 
-    async fn knock(self, to: SocketAddr) -> std::io::Result<TcpStream> {
-        self.socket()?.connect(to).await
-    }
-
-    async fn listen(self, to: SocketAddr) -> std::io::Result<TcpStream> {
-        let l = self.socket()?.listen(4)?;
-        loop {
-            let (s, from) = l.accept().await?;
-            if (from.ip().to_canonical(), from.port()) == (to.ip().to_canonical(), to.port()) {
-                return Ok(s);
+    async fn listen(
+        from: SocketAddr,
+        to: SocketAddr,
+        until: tokio::time::Instant,
+    ) -> std::io::Result<Option<TcpStream>> {
+        let l = Self::socket(from)?.listen(4)?;
+        let them = |from: SocketAddr| {
+            (from.ip().to_canonical(), from.port()) == (to.ip().to_canonical(), to.port())
+        };
+        let come = async {
+            loop {
+                let (s, from) = l.accept().await?;
+                if them(from) {
+                    return Ok(Some(s));
+                }
+            }
+        };
+        if let Ok(res) = tokio::time::timeout_at(until, come).await {
+            return res;
+        }
+        // They may have come just now, without the runtime having noticed.
+        // Hanging up on them would cost them one of their attempts.
+        let l = l.into_std()?;
+        while let Ok((s, from)) = l.accept() {
+            if them(from) {
+                s.set_nonblocking(true)?;
+                return TcpStream::from_std(s).map(Some);
             }
         }
+        Ok(None)
     }
 }
 
@@ -573,12 +599,12 @@ mod tests {
     #[tokio::test]
     async fn a_spot_is_for_one_visitor_only() {
         let tcp = Transport::tcp("127.0.0.1:1".into());
-        let [ours, theirs, stranger] = [0; 3].map(|_| tcp.spots(None)[0]);
+        let [ours, theirs, stranger] = [0; 3].map(|_| tcp.spots(None)[0].from);
         let visit = async {
             // Until we listen.
-            let come = |s: Spot| async move {
+            let come = |from: SocketAddr| async move {
                 loop {
-                    if let Ok(s) = s.knock(ours.seen).await {
+                    if let Ok(s) = Spot::socket(from).unwrap().connect(ours).await {
                         return s;
                     }
                     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -587,11 +613,12 @@ mod tests {
             let mut unwanted = come(stranger).await;
             (unwanted.read(&mut [0; 1]).await, come(theirs).await)
         };
-        let both = async { tokio::join!(visit, ours.listen(theirs.seen)) };
+        let until = tokio::time::Instant::now() + Duration::from_secs(4);
+        let both = async { tokio::join!(visit, Spot::listen(ours, theirs, until)) };
         let ((hung_up, _), s) =
             tokio::time::timeout(Duration::from_secs(5), both).await.expect("let a stranger in");
         assert!(!matches!(hung_up, Ok(n) if n > 0));
-        assert_eq!(s.unwrap().peer_addr().unwrap(), theirs.seen);
+        assert_eq!(s.unwrap().unwrap().peer_addr().unwrap(), theirs);
     }
 
     #[tokio::test]
