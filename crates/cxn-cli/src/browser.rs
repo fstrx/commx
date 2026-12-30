@@ -103,6 +103,9 @@ impl Browser {
         for v in ["MOZ_REMOTE_SETTINGS_DEVTOOLS", "XRE_PROFILE_PATH", "SSLKEYLOGFILE"] {
             c.env_remove(v);
         }
+        // With all its helpers in one group, none is left behind.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut c, 0);
         match c.spawn() {
             Ok(child) => Ok(Window { child, profile }),
             Err(e) => {
@@ -272,11 +275,20 @@ pub async fn closed(w: &mut Option<Window>) -> Result<()> {
 
 impl Drop for Window {
     fn drop(&mut self) {
+        // If it's over already, the number may be somebody else's by now.
+        #[cfg(unix)]
+        if matches!(self.child.try_wait(), Ok(None)) {
+            unsafe { libc::kill(-(self.child.id() as i32), libc::SIGKILL) };
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
-        // Its helpers may take a moment to let go of their files.
-        for _ in 0..20 {
-            if std::fs::remove_dir_all(&self.profile).is_ok() || !self.profile.exists() {
+        // Helpers may take a moment to let go of their files, and until then
+        // they may also put back what we've deleted.
+        let mut gone = 0;
+        for _ in 0..25 {
+            let _ = std::fs::remove_dir_all(&self.profile);
+            gone = if self.profile.exists() { 0 } else { gone + 1 };
+            if gone == 3 {
                 return;
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -288,6 +300,30 @@ impl Drop for Window {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A browser whose helper goes on writing when the browser is gone.
+    #[cfg(unix)]
+    #[test]
+    fn nothing_stays_of_a_window() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("cxnw-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("browser");
+        let helper = "#!/bin/sh\nfor i in $(seq 300); do mkdir -p \"$PLACE/late\"; sleep 0.01; done &\nwait\n";
+        let place = dir.join("browsers").join(std::process::id().to_string());
+        let helper = helper.replace("$PLACE", &place.to_string_lossy());
+        std::fs::write(&path, helper).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let b = Browser { path, kind: Kind::Firefox };
+        let window = b.open(&dir, "127.0.0.1:1".parse().unwrap(), "http://x/").unwrap();
+        while !place.join("late").exists() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(window);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!place.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// The settings the lock depends on.
     #[test]

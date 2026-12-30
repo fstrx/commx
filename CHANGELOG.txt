@@ -25,6 +25,10 @@ Unreleased
     to ports of its own machine, though without seeing what came of it. It now
     uses its IPv6 address, and never connects to itself because of a guess.
 
+  - Fixed: after "cxn open", a part of the browser that was slow to stop could
+    put its temporary profile back after it was deleted. All of the browser is
+    stopped now, and cxn checks that the profile stays gone.
+
   - Direct links between two members who are both behind routers: with "cxn
     direct" they now connect to each other at the same moment, which most
     routers let through. No server helps with that. It needs this version on
