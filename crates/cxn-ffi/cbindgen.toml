@@ -1,0 +1,37 @@
+language = "C"
+include_guard = "CXN_H"
+cpp_compat = true
+documentation_style = "c"
+style = "type"
+usize_is_size_t = true
+line_length = 80
+tab_width = 4
+no_includes = true
+sys_includes = ["stddef.h", "stdint.h"]
+header = """/* cxn: small private networks between people who trust each other.
+ *
+ * Generated from crates/cxn-ffi/src/lib.rs. Don't edit it here.
+ *
+ * Rules for all of it:
+ *
+ * - Functions that can fail return CXN_OK or more, or one of the negative codes
+ *   below. Those that return a pointer return NULL. cxn_last_error() has the
+ *   words.
+ * - Text is UTF-8 and ends with a zero.
+ * - Time limits are in milliseconds: 0 doesn't wait, a negative one waits for as
+ *   long as it takes.
+ * - Everything may be used from several threads at once, except that nothing may
+ *   be freed while another thread still uses it. To get a thread out of a call
+ *   that waits, leave the network: the call then returns CXN_ENDED.
+ * - The library has threads of its own, so a process that forks can use it on one
+ *   side only.
+ *
+ * Not stable yet: functions and structs may change with every 0.x version. Build
+ * against the header that came with the library.
+ *
+ * License: AGPL-3.0-or-later. A program that links this has to be under a
+ * compatible license.
+ */"""
+
+[enum]
+prefix_with_name = false

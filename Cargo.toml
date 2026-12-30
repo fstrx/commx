@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 exclude = ["fuzz"]
-members = ["crates/commx-core", "crates/commx-voice", "crates/commx-radio", "crates/cxn", "crates/cxn-cli", "crates/commxd", "crates/commx", "crates/commx-android", "crates/commx-web"]
+members = ["crates/commx-core", "crates/commx-voice", "crates/commx-radio", "crates/cxn", "crates/cxn-cli", "crates/cxn-ffi", "crates/commxd", "crates/commx", "crates/commx-android", "crates/commx-web"]
 
 [workspace.package]
 version = "0.9.0"
