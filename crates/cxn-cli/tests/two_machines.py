@@ -5,7 +5,9 @@
     alice$  python3 two_machines.py alice
 
 Bob hosts. Alice pastes his invite and does the measuring; Bob's side only has
-to stay open. It takes about five minutes. Needs `cxn` and Python 3.8, nothing
+to stay open. A third person, mika, also lives on Bob's machine: she's there to
+see whether two members get a link that doesn't go through the host. That tells
+Alice's and Bob's machines each other's IP address. It takes about five minutes. Needs `cxn` and Python 3.8, nothing
 else.
 
     --tor         everything over Tor, on both machines. Slower, needs `tor`
@@ -54,7 +56,7 @@ def note(what, result, ok=True):
 
 
 class Cxn:
-    def __init__(self, args):
+    def __init__(self, args, start=""):
         self.exe = shutil.which(args.cxn)
         if not self.exe:
             sys.exit("no cxn here: cargo install cxn-cli")
@@ -63,7 +65,7 @@ class Cxn:
         self.maps = []
         self.tor = args.tor
         try:
-            self.ok("start", *(["--tor"] if args.tor else []), *shlex.split(args.start))
+            self.ok("start", *(["--tor"] if args.tor else []), *shlex.split(start or args.start))
         except BaseException:
             self.close()
             raise
@@ -159,7 +161,7 @@ def echo(sock):
             pass  # Windows: an earlier answer found nobody
 
 
-def bob(cxn):
+def bob(cxn, mika):
     site = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Site)
     threading.Thread(target=site.serve_forever, daemon=True).start()
     game = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -167,6 +169,10 @@ def bob(cxn):
     threading.Thread(target=echo, args=(game,), daemon=True).start()
 
     invite = cxn.ok("new", "lounge", "--as", "bob")
+    if mika:
+        mika.ok("join", invite, "--as", "mika", "--direct")
+        mika.ok("expose", str(site.server_port), "--port", "80", "--as", "web")
+        invite = cxn.ok("invite")
     cxn.ok("expose", str(site.server_port), "--port", "80", "--as", "web")
     cxn.ok("expose", str(game.getsockname()[1]), "--port", "81", "--udp", "--as", "echo")
     say("\nGive this to alice. It's good for one person, for 10 minutes:\n")
@@ -289,7 +295,7 @@ def alice(cxn, args):
     invite = input("Bob's invite: ").strip()
 
     start = time.monotonic()
-    cxn.ok("join", invite, "--as", "alice")
+    cxn.ok("join", invite, "--as", "alice", *([] if slow else ["--direct"]))
     note("join", f"{time.monotonic() - start:.1f} s")
     say("\nBob should see this number too:\n")
     say("    " + cxn.ok("verify", "bob.lounge") + "\n")
@@ -345,6 +351,20 @@ def alice(cxn, args):
     attempt("a port that isn't shared", closed)
     attempt("UDP, 50 a second", lambda: game(play, 100 if slow else 500, 0.02))
 
+    def direct():
+        port, start = cxn.map("mika.lounge:80"), time.monotonic()
+        while True:
+            fetch(port, "/hello", limit)
+            if re.search(r"mika\.lounge .*direct link", cxn.ok("ls")):
+                took = time.monotonic() - start
+                return f"after {took:.1f} s, then {down(port, size, limit)}"
+            if time.monotonic() - start > 60:
+                raise RuntimeError("none after a minute, so it all goes through bob")
+            time.sleep(1)
+
+    if not slow:
+        attempt("a direct link to mika", direct)
+
     if not args.no_break:
         say("\nNow cut this machine's network (Wi-Fi off), count to ten, and turn it on again.")
         input("Press Enter once it's back on. ")
@@ -383,12 +403,16 @@ def main():
     p.add_argument("--cxn", default="cxn")
     p.add_argument("--start", default="", metavar='"..."')
     p.add_argument("--no-break", action="store_true")
+    p.add_argument("--mika", default="", help=argparse.SUPPRESS)  # for her `cxn start`
     args = p.parse_args()
     cxn = Cxn(args)
-    failed = None
+    failed = mika = None
     try:
         if args.who == "bob":
-            bob(cxn)
+            if not args.tor:
+                any_port = "0.0.0.0:0" if os.name == "nt" else "[::]:0"
+                mika = Cxn(args, args.mika or f"--listen {any_port}")
+            bob(cxn, mika)
         else:
             report.append(f"{cxn.ok('--version')}, {'Tor' if args.tor else 'direct'}, alice on "
                           f"{platform.system()} {platform.release()} {platform.machine()}")
@@ -399,6 +423,8 @@ def main():
         failed = scrub(f"{type(e).__name__}: {e}")
     finally:
         cxn.close()
+        if mika:
+            mika.close()
     if failed:
         report.append(f"FAIL  {failed}")
         say(f"\n{failed}")
