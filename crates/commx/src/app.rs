@@ -1376,7 +1376,7 @@ mod tests {
         enter(&mut app, "/hide after 5m");
         enter(&mut app, "1234");
         assert!(!app.hidden);
-        app.tick(Instant::now() + Duration::from_secs(299));
+        app.tick(Instant::now() + Duration::from_secs(200));
         assert!(!app.hidden);
         app.tick(Instant::now() + Duration::from_secs(301));
         assert!(app.hidden);

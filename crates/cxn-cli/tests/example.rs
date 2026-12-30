@@ -87,7 +87,8 @@ fn website() -> u16 {
     let port = l.local_addr().unwrap().port();
     std::thread::spawn(move || {
         for s in l.incoming() {
-            let mut s = s.unwrap();
+            // Some hang up before we get to them.
+            let Ok(mut s) = s else { continue };
             std::thread::spawn(move || {
                 let from = s.peer_addr().unwrap().port();
                 let mut first = String::new();

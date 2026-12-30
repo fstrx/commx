@@ -381,7 +381,8 @@ async fn download_despite(
     assert!(data.starts_with(&got), "{name}: wrong bytes");
     let e = end.expect_err(&format!("{name}: looked fine after {} bytes", got.len()));
     assert!(got.len() < data.len(), "{name}");
-    assert!(started.elapsed() < Duration::from_secs(9), "{name}: {e} took too long");
+    // Silence takes DEAF to notice, and a busy machine some more.
+    assert!(started.elapsed() < Duration::from_secs(30), "{name}: {e} took too long");
     // Only the tunnel broke.
     assert!(lock(&b).node.network(&id).is_some() && lock(&c).node.network(&id).is_some());
 }

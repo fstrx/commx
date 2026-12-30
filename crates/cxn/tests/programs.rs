@@ -468,6 +468,7 @@ async fn datagrams_by_key() {
 
     host.leave();
     assert_eq!(soon(game.recv()).await, None);
+    assert_eq!(soon(mine.recv()).await, None);
     assert!(matches!(mine.send_to(&m, 27015, b"hello").await, Err(Gone::Network(_))));
 }
 

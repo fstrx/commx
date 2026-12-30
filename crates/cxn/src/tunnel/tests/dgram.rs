@@ -93,17 +93,20 @@ fn keys_move_on_and_a_forgery_moves_nothing() {
         d[..8].copy_from_slice(&(n * 512).to_be_bytes());
         d
     };
+    // Made before the forgeries: sealing this many may take a second itself.
+    let next = a.seal(L, (1, 1), b"x").unwrap();
+    let mut ahead = Vec::new();
+    for _ in 0..10 * 512 {
+        ahead = a.seal(L, (1, 1), b"x").unwrap();
+    }
     assert!(b.open(L, &far(5)).is_none());
     assert!(b.open(L, &far(1 << 50)).is_none());
-    assert!(b.open(L, &far(4000)).is_none());
-    assert!(b.open(L, &a.seal(L, (1, 1), b"x").unwrap()).is_some(), "as if nothing happened");
+    assert!(b.open(L, &far(20)).is_none());
+    assert!(b.open(L, &next).is_some(), "as if nothing happened");
     // A real one from far ahead has to wait: the forged one used up our time.
-    for _ in 0..10 * 512 {
-        last = a.seal(L, (1, 1), b"x").unwrap();
-    }
-    assert!(b.open(L, &last).is_none());
+    assert!(b.open(L, &ahead).is_none());
     std::thread::sleep(Duration::from_millis(1050));
-    assert!(b.open(L, &last).is_some());
+    assert!(b.open(L, &ahead).is_some());
 }
 
 #[test]

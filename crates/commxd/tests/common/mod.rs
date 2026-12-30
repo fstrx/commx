@@ -41,11 +41,13 @@ impl Node {
 
     /// `None` if the daemon gives up, e.g. because the port is taken.
     pub fn try_spawn_at(dir: PathBuf, listen: &str, extra: &[&str]) -> Option<Self> {
+        // What it says is kept until it's up, to tell why if it never is.
+        let said = dir.with_extension("err");
         let mut child = Command::new(env!("CARGO_BIN_EXE_commxd"))
             .args(["--data-dir", dir.to_str().unwrap(), "--listen", listen, "--no-keep-awake"])
             .args(extra)
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(std::fs::File::create(&said).unwrap())
             .spawn()
             .unwrap();
         let sock = dir.join("commxd.sock");
@@ -54,12 +56,15 @@ impl Node {
             if let Ok(s) = UnixStream::connect(&sock) {
                 break s;
             }
-            if child.try_wait().unwrap().is_some() {
+            if let Some(status) = child.try_wait().unwrap() {
+                eprintln!("{status}: {}", std::fs::read_to_string(&said).unwrap());
+                let _ = std::fs::remove_file(&said);
                 return None;
             }
             assert!(Instant::now() < deadline, "daemon didn't start");
             std::thread::sleep(Duration::from_millis(50));
         };
+        let _ = std::fs::remove_file(&said);
         let (tx, rx) = mpsc::channel();
         let r = stream.try_clone().unwrap();
         std::thread::spawn(move || {
