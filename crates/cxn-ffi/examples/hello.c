@@ -34,15 +34,14 @@ static cxn_node *start(void) {
 static void answer(cxn_net *net, cxn_listener *listener, int wait) {
     cxn_member all[16];
     cxn_key who;
-    char text[200];
     int i, n;
     cxn_socket s = cxn_accept(listener, wait, &who);
     if (s < 0) die("accept");
     n = cxn_members(net, all, 16);
     for (i = 0; i < n && i < 16; i++) {
         if (memcmp(&who, &all[i].key, sizeof who)) continue;
-        snprintf(text, sizeof text, "hi %s", all[i].name);
-        send(s, text, (int)strlen(text), 0);
+        send(s, "hi ", 3, 0);
+        send(s, all[i].name, (int)strlen(all[i].name), 0);
     }
     close(s);
 }
