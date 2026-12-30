@@ -1,6 +1,10 @@
 //! Invites that name several addresses, not all of them the host's.
 
+use commx_core::crypto::{room_key_ctx, seal_to};
 use commx_core::invite::Invite;
+use commx_core::room::{KillMode, MemberInfo, RoomConfig};
+use commx_core::wire::{channel_binding, Caps, WireMsg};
+use cxn::engine::transport::Transport;
 use cxn::{Closed, Happening, Identity, Net, Node, Options};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -49,6 +53,37 @@ async fn mute() -> (String, Arc<AtomicUsize>) {
         }
     });
     (addr, seen)
+}
+
+/// Someone who says to be the host of `i`, but has only their own key to sign
+/// with. Lets everybody in.
+async fn impostor(i: &Invite) -> String {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    let (host, id) = (i.host, i.room_id);
+    tokio::spawn(async move {
+        loop {
+            let (s, _) = Transport::accept(&l).await.unwrap();
+            let t = Transport::tcp("127.0.0.1:1".into());
+            let Ok(mut c) = t.respond(Box::new(s)).await else { continue };
+            let Ok(WireMsg::JoinReq { member, .. }) = c.reader.recv().await else { continue };
+            let host = MemberInfo { name: "bob".into(), id: host };
+            let key = seal_to(&member.id.dh_pk, &[7; 32], &room_key_ctx(&id, 0)).unwrap();
+            let ok = WireMsg::JoinOk {
+                caps: Caps::OURS,
+                cfg: RoomConfig::new("lounge", KillMode::HostOnly, 15),
+                host_sig: me("bob").sign(&channel_binding(&c.handshake_hash, "host")),
+                epoch: 0,
+                sealed_key: key,
+                members: vec![host.clone(), member],
+                host,
+                next_seq: 1,
+                head: [0; 32],
+            };
+            let _ = c.writer.send(&ok).await;
+        }
+    });
+    addr
 }
 
 /// Another way to `to`, until it's cut.
@@ -107,6 +142,24 @@ async fn whoever_else_is_at_an_address_does_not_matter() {
     // Nobody gets to make us call the whole world.
     let many = ["127.0.0.1:1", "127.0.0.1:1", "127.0.0.1:1", "127.0.0.1:1", &host];
     assert!(node().await.join(me("alice"), &at(i, &many)).await.is_err());
+}
+
+#[tokio::test]
+async fn saying_to_be_the_host_is_not_enough() {
+    let net = hosted(Options::new("lounge")).await;
+    let (i, host) = invite(&net);
+    let liar = impostor(&i).await;
+    let e = soon(node().await.join(me("alice"), &at(i.clone(), &[&liar]))).await.err().unwrap();
+    assert!(format!("{e:#}").contains("host failed identity proof"), "{e:#}");
+    // And it doesn't keep us from the real one.
+    let there = soon(node().await.join(me("alice"), &at(i, &[&liar, &host]))).await.unwrap();
+    soon(async {
+        while net.members().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert_eq!(there.members().len(), 2);
 }
 
 #[tokio::test]

@@ -17,6 +17,8 @@ struct Manners {
     pcp: bool,
     /// Ports that are somebody else's already.
     taken: Vec<u16>,
+    /// The same, but only for UDP.
+    taken_udp: Vec<u16>,
     /// UPnP: only knows ports that stay open for good.
     forever: bool,
     /// UPnP: the answer comes in pieces.
@@ -30,10 +32,17 @@ impl Default for Manners {
             outside: OUTSIDE,
             pcp: false,
             taken: vec![],
+            taken_udp: vec![],
             forever: false,
             chunked: false,
             refuses: false,
         }
+    }
+}
+
+impl Manners {
+    fn taken(&self, udp: bool, port: u16) -> bool {
+        self.taken.contains(&port) || udp && self.taken_udp.contains(&port)
     }
 }
 
@@ -85,7 +94,7 @@ fn pmp_answer(m: &Manners, ports: &Ports, b: &[u8]) -> Option<Vec<u8>> {
             return 0;
         }
         let have = ports.iter().find(|(k, v)| k.0 == udp && v.0 == inside).map(|(k, _)| k.1);
-        let at = have.unwrap_or_else(|| (want..).find(|p| !m.taken.contains(p)).unwrap());
+        let at = have.unwrap_or_else(|| (want..).find(|p| !m.taken(udp, *p)).unwrap());
         ports.insert((udp, at), (inside, lease));
         at
     };
@@ -141,6 +150,13 @@ async fn pmp_router(m: Manners) -> Fake {
             // Nonsense first: it must be skipped.
             s.send_to(&[7; 3], from).await.unwrap();
             if let Some(a) = pmp_answer(&m, &p, &buf[..n]) {
+                if a[..2] == [2, 129] {
+                    // An answer to somebody else's question.
+                    let mut other = a.clone();
+                    other[24] ^= 1;
+                    other[42] ^= 1;
+                    s.send_to(&other, from).await.unwrap();
+                }
                 s.send_to(&a, from).await.unwrap();
             }
         }
@@ -178,7 +194,7 @@ fn soap(
         "GetExternalIPAddress" => {
             format!("<NewExternalIPAddress>{}</NewExternalIPAddress>", m.outside)
         }
-        "GetSpecificPortMappingEntry" if m.taken.contains(&key().1) => {
+        "GetSpecificPortMappingEntry" if m.taken(key().0, key().1) => {
             "<NewInternalPort>80</NewInternalPort><NewInternalClient>192.168.1.9</NewInternalClient>".into()
         }
         "GetSpecificPortMappingEntry" => {
@@ -186,7 +202,7 @@ fn soap(
             format!("<NewInternalPort>{inside}</NewInternalPort><NewInternalClient>{HERE}</NewInternalClient>")
         }
         "AddPortMapping" => {
-            assert!(!m.taken.contains(&key().1), "took somebody's port");
+            assert!(!m.taken(key().0, key().1), "took somebody's port");
             assert_eq!(arg("NewInternalClient"), HERE.to_string());
             let lease = arg("NewLeaseDuration").parse().unwrap();
             if m.refuses {
@@ -199,7 +215,7 @@ fn soap(
             String::new()
         }
         "DeletePortMapping" => {
-            assert!(!m.taken.contains(&key().1), "closed somebody's port");
+            assert!(!m.taken(key().0, key().1), "closed somebody's port");
             ports.remove(&key()).ok_or(714u16)?;
             String::new()
         }
@@ -336,7 +352,15 @@ async fn every_kind_of_router_opens_both_ports_and_closes_them() {
 #[tokio::test]
 async fn somebody_elses_port_stays_theirs() {
     let taken = Manners { taken: vec![PORT], ..Default::default() };
-    for fake in [pmp_router(taken.clone()).await, upnp_router(taken).await] {
+    // An invite names one port, so one that's only free for TCP is no use.
+    let half = Manners { taken_udp: vec![PORT], ..Default::default() };
+    let half_pcp = Manners { pcp: true, ..half.clone() };
+    for fake in [
+        pmp_router(taken.clone()).await,
+        upnp_router(taken).await,
+        pmp_router(half).await,
+        pmp_router(half_pcp).await,
+    ] {
         let open = fake.open();
         let at = open.reach().await.v4.unwrap();
         assert_ne!(at.port(), PORT);
