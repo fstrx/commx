@@ -95,8 +95,12 @@ meet() {
   local web=$!
   as carol expose 8000 > /dev/null 2>&1 || fail "expose"
   ip netns exec cxn-bob env CXN_DIR="$tmp/bob" "$cxn" map carol.lounge:8000 --local 9000 \
-    > /dev/null 2>&1 &
+    > "$tmp/map" 2>&1 &
   local map=$!
+  for _ in $(seq 100); do
+    grep -q "^127.0.0.1:9000 " "$tmp/map" && break
+    sleep 0.1
+  done
   local ok=
   for _ in $(seq 30); do
     in_net bob curl -s -m 5 -o /dev/null http://127.0.0.1:9000/ || true
