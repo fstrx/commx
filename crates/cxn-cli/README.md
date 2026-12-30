@@ -38,9 +38,12 @@ It isn't only for websites:
 
 ## Who can reach you
 
-- The host has to be reachable: on the same network, with a forwarded port
-  (`cxn start --listen '[::]:4790' --advertise your.address:4790`), or over Tor.
-  Forward the port for TCP and for UDP: without UDP games work, but not well.
+- The host has to be reachable: on the same network, through an open port, or
+  over Tor. `cxn new lounge --open-port` asks your router to open one, and says
+  whether it did. Whoever sees an invite then learns your IP address.
+- If your router doesn't do that, forward port 4790 in its settings, for TCP and
+  for UDP, and use `cxn start --advertise your.address:4790`. If your provider
+  shares one address among many customers, neither works; Tor does.
 - `cxn start --tor` does everything over Tor, if you have the `tor` program.
   Nobody needs a forwarded port then, and nobody learns anybody's IP address.
   Without it, the host sees the members' addresses and they see the host's.

@@ -20,6 +20,7 @@ use tokio::task::AbortHandle;
 use zeroize::Zeroizing;
 
 use crate::noise::{Handshake, Opener, Sealer, Session, MAX_NOISE_MSG, TAG_LEN};
+use crate::router::{Open, Reach};
 
 pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> Stream for T {}
@@ -29,12 +30,22 @@ const TCP_TIMEOUT: Duration = Duration::from_secs(10);
 /// publish its descriptor, so keep retrying for this long.
 const TOR_DIAL_WINDOW: Duration = Duration::from_secs(180);
 const TOR_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Most addresses anyone can make us try.
+pub(crate) const MAX_ADDRS: usize = 4;
 /// How long a connection we're done with may take to close.
 const LINGER: Duration = Duration::from_secs(2);
 
 enum Mode {
-    Tcp { advertise: String, also: Vec<SocketAddr> },
-    Tor { tor: std::sync::RwLock<Option<Arc<tor::Tor>>>, status: std::sync::Mutex<String> },
+    Tcp {
+        advertise: String,
+        also: Vec<SocketAddr>,
+        /// Set once we were asked to be reachable from the internet.
+        open: std::sync::OnceLock<Open>,
+    },
+    Tor {
+        tor: std::sync::RwLock<Option<Arc<tor::Tor>>>,
+        status: std::sync::Mutex<String>,
+    },
 }
 
 /// How this node reaches others: dialing peers, accepting them, and giving each room
@@ -62,7 +73,7 @@ pub struct Onion {
 
 impl Transport {
     pub fn tcp(advertise: String) -> Self {
-        Self { mode: Mode::Tcp { advertise, also: Vec::new() } }
+        Self { mode: Mode::Tcp { advertise, also: Vec::new(), open: std::sync::OnceLock::new() } }
     }
 
     /// More addresses to tell members who may connect directly.
@@ -75,13 +86,57 @@ impl Transport {
 
     /// Where a member could connect to us, as plain addresses. None over Tor.
     pub(crate) async fn addresses(&self) -> Vec<String> {
-        let Mode::Tcp { advertise, also } = &self.mode else { return Vec::new() };
+        let Mode::Tcp { advertise, also, .. } = &self.mode else { return Vec::new() };
         // A name is for us to look up: they'd have to tell a stranger.
         let first = tokio::time::timeout(TCP_TIMEOUT, tokio::net::lookup_host(advertise)).await;
         let first = first.ok().and_then(|r| r.ok()).into_iter().flatten();
         let mut all: Vec<SocketAddr> = first.take(2).chain(also.iter().copied()).collect();
-        all.dedup();
+        all.extend(self.reach().iter().flat_map(Reach::addrs));
+        let mut seen = std::collections::HashSet::new();
+        all.retain(|a| seen.insert(*a));
+        all.truncate(MAX_ADDRS);
         all.iter().map(|a| a.to_string()).collect()
+    }
+
+    /// Have the router let others in, from now until [`Self::close`], and
+    /// wait for its answer. `at` is what we listen on. Not over Tor, where
+    /// nobody needs it.
+    pub async fn open_port(&self, at: SocketAddr, udp: bool) -> Result<Reach> {
+        match &self.mode {
+            Mode::Tcp { open, .. } => Ok(open.get_or_init(|| Open::start(at, udp)).reach().await),
+            Mode::Tor { .. } => bail!("over Tor no port has to be open"),
+        }
+    }
+
+    /// How others get to us from the internet, if we asked the router and it
+    /// has answered.
+    pub fn reach(&self) -> Option<Reach> {
+        match &self.mode {
+            Mode::Tcp { open, .. } => open.get()?.now(),
+            Mode::Tor { .. } => None,
+        }
+    }
+
+    /// Ports that were opened don't stay open.
+    pub async fn close(&self) {
+        if let Mode::Tcp { open, .. } = &self.mode {
+            if let Some(open) = open.get() {
+                open.close().await;
+            }
+        }
+    }
+
+    /// Every address that may lead to us, for an invite. `None` over Tor,
+    /// where each network has its own.
+    pub(crate) fn invite_addr(&self) -> Option<String> {
+        let Mode::Tcp { advertise, .. } = &self.mode else { return None };
+        let mut all: Vec<String> =
+            self.reach().iter().flat_map(Reach::addrs).map(|a| a.to_string()).collect();
+        // Last: from the inside, a router may not lead back in.
+        if !all.contains(advertise) {
+            all.push(advertise.clone());
+        }
+        Some(all.join(","))
     }
 
     pub fn tor() -> Self {
@@ -154,8 +209,20 @@ impl Transport {
         }
     }
 
-    /// Our direct address (empty in Tor mode, where rooms have onions).
+    /// Our direct address (empty in Tor mode, where rooms have onions). The
+    /// one on the internet, if there is one.
     pub fn advertised(&self) -> String {
+        match &self.mode {
+            Mode::Tcp { advertise, .. } => match self.reach().map(|r| r.v4) {
+                Some(Ok(at)) => at.to_string(),
+                _ => advertise.clone(),
+            },
+            Mode::Tor { .. } => String::new(),
+        }
+    }
+
+    /// The same, as seen from this machine's own network.
+    pub fn at_home(&self) -> String {
         match &self.mode {
             Mode::Tcp { advertise, .. } => advertise.clone(),
             Mode::Tor { .. } => String::new(),
@@ -165,7 +232,7 @@ impl Transport {
     /// Short description for the status bar.
     pub fn label(&self) -> String {
         match &self.mode {
-            Mode::Tcp { advertise, .. } => format!("tcp {advertise}"),
+            Mode::Tcp { .. } => format!("tcp {}", self.advertised()),
             Mode::Tor { status, .. } => status.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         }
     }
@@ -174,7 +241,13 @@ impl Transport {
     /// connect (Tor only; browsers can't present the key, so not with --web).
     pub async fn room_endpoint(&self, private: bool) -> Result<Endpoint> {
         match &self.mode {
-            Mode::Tcp { advertise, .. } => Ok(Endpoint { addr: advertise.clone(), onion: None }),
+            Mode::Tcp { open, .. } => {
+                // The first invite should have the address already.
+                if let Some(open) = open.get() {
+                    open.reach().await;
+                }
+                Ok(Endpoint { addr: self.advertised(), onion: None })
+            }
             Mode::Tor { .. } => {
                 let tor = self.tor_ready()?;
                 let listener = TcpListener::bind("127.0.0.1:0").await?;

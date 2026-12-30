@@ -232,7 +232,8 @@ Network
 
   - Direct TCP (default). Port 4700. Use this on a LAN, or over
     Tailscale/WireGuard with "--advertise 100.x.y.z:4700", or with a port
-    forward. Peers see each other's IP.
+    forward. "commxd --open-port" asks your router for one. Peers see each
+    other's IP.
 
   - What a captured packet gives away. Anyone on a shared network (a mesh
     neighbour, café Wi-Fi, an ISP) can record your traffic; no software can stop

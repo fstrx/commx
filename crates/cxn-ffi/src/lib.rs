@@ -556,6 +556,36 @@ pub unsafe extern "C" fn cxn_status(node: *const cxn_node) -> *mut c_char {
     text(|| Ok(the_node(unsafe { get(node) }?)?.status()))
 }
 
+/// Ask the router to let people from the internet in, for the networks we host,
+/// until the node is freed. Do it before cxn_create() and cxn_invite(): invites
+/// made from then on have the address, so whoever sees one learns it. Takes a
+/// few seconds.
+///
+/// CXN_OK if it's open, and CXN_UNREACHABLE if not; asking again later may help.
+/// `said` gets a sentence for the user either way. It may be NULL; free it with
+/// cxn_string_free().
+///
+/// # Safety
+/// Pointers are NULL or valid.
+#[no_mangle]
+pub unsafe extern "C" fn cxn_open_port(node: *const cxn_node, said: *mut *mut c_char) -> c_int {
+    code(|| {
+        if !said.is_null() {
+            unsafe { put(said, std::ptr::null_mut()) }?;
+        }
+        let n = unsafe { get(node) }?;
+        let it = the_node(n)?;
+        let reach = n.rt.wait(async move { it.open_port().await })??;
+        if !said.is_null() {
+            unsafe { put(said, text(|| Ok(reach.to_string()))) }?;
+        }
+        if reach.v4.is_ok() || reach.v6_open {
+            return Ok(());
+        }
+        Err(Fail { code: CXN_UNREACHABLE, why: reach.to_string() })
+    })
+}
+
 // ---- networks ----
 
 fn entered(rt: &Arc<Rt>, net: Net) -> *mut cxn_net {

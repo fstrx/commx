@@ -74,9 +74,10 @@ pub(crate) enum JoinAuth {
 }
 
 impl Network {
-    fn invite(&self, token: [u8; 16], password: bool) -> String {
+    /// `addr`: where this machine is, unless the network has its own address.
+    fn invite(&self, addr: Option<String>, token: [u8; 16], password: bool) -> String {
         Invite {
-            addr: self.addr.clone(),
+            addr: addr.unwrap_or_else(|| self.addr.clone()),
             host: self.host.id,
             room_id: self.id,
             token,
@@ -108,6 +109,7 @@ impl Node {
         ttl: Option<Duration>,
         uses: Option<u32>,
     ) -> Result<String> {
+        let addr = self.transport.invite_addr();
         let net = self.nets.get(id).ok_or_else(|| anyhow!("no such room"))?;
         let Role::Host { peers } = &net.role else {
             bail!("only the room host can invite");
@@ -131,7 +133,7 @@ impl Node {
         }
         let mut token = [0u8; 16];
         OsRng.fill_bytes(&mut token);
-        let code = net.invite(token, false);
+        let code = net.invite(addr, token, false);
         self.invites
             .insert(token, PendingInvite { room_id: *id, expires: Instant::now() + ttl, uses });
         Ok(code)
@@ -162,9 +164,10 @@ impl Node {
         key: Zeroizing<[u8; 32]>,
     ) -> Result<(String, bool)> {
         self.can_pw_invite(id)?;
+        let addr = self.transport.invite_addr();
         let net = self.find(id)?;
         let old = net.pw_invite.replace(PwInvite { token, key, fails: VecDeque::new() });
-        Ok((net.invite(token, true), old.is_some()))
+        Ok((net.invite(addr, token, true), old.is_some()))
     }
 
     pub fn revoke_pw_invite(&mut self, id: &RoomId) -> Result<()> {

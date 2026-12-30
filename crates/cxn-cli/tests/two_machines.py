@@ -203,13 +203,18 @@ def fetch(port, path, timeout, body=None):
         c.close()
 
 
+def speed(size, start):
+    per_s = size / (time.monotonic() - start)
+    return f"{per_s / 1e6:.1f} MB/s" if per_s > 1e6 else f"{per_s / 1e3:.0f} KB/s"
+
+
 def down(port, size, timeout):
-    """MB/s of a download that arrived whole."""
+    """How fast a download went, if it arrived whole."""
     start = time.monotonic()
     n, told, got = fetch(port, f"/noise/{size}", timeout)
     if n != size + 32 or told != got:
         raise RuntimeError(f"it isn't what bob sent ({n} bytes)")
-    return size / 1e6 / (time.monotonic() - start)
+    return speed(size, start)
 
 
 def up(port, size, timeout):
@@ -218,7 +223,7 @@ def up(port, size, timeout):
     _, told, _ = fetch(port, "/", timeout, data)
     if told != hashlib.sha256(data).digest():
         raise RuntimeError("bob got something else")
-    return size / 1e6 / (time.monotonic() - start)
+    return speed(size, start)
 
 
 def game(port, count, every):
@@ -334,8 +339,8 @@ def alice(cxn, args):
         raise RuntimeError("something answered at a port bob doesn't share")
 
     attempt("a small page", small)
-    attempt("download", lambda: f"{down(web, size, limit):.1f} MB/s")
-    attempt("upload", lambda: f"{up(web, size // 2, limit):.1f} MB/s")
+    attempt("download", lambda: down(web, size, limit))
+    attempt("upload", lambda: up(web, size // 2, limit))
     attempt("ten downloads at once", many)
     attempt("a port that isn't shared", closed)
     attempt("UDP, 50 a second", lambda: game(play, 100 if slow else 500, 0.02))

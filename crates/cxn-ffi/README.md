@@ -56,8 +56,8 @@ written next to it.
   socket. Ignore that signal, or use `send()` with `MSG_NOSIGNAL`.
 - Datagrams are for games and calls: they arrive soon or not at all. The first
   one to a member can take seconds, so send one before it matters.
-- The host has to be reachable: on the same network, with a forwarded port, or
-  over Tor.
+- The host has to be reachable: on the same network, through an open port, or
+  over Tor. `cxn_open_port` asks the router to open one.
 
 **Early, and not stable.** Functions and structs may change with every version,
 so build against the header that came with the library. Nobody outside the

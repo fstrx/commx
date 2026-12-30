@@ -26,6 +26,10 @@ struct Args {
     /// Address put in invites, if peers reach you differently (port forward, Tailscale IP...).
     #[arg(long)]
     advertise: Option<String>,
+    /// Ask the router to let people from the internet in, for the rooms you
+    /// host, until the daemon stops. Invites then have your address.
+    #[arg(long, conflicts_with = "tor")]
+    open_port: bool,
     /// Don't hold a sleep inhibitor while rooms are live.
     #[arg(long)]
     no_keep_awake: bool,
@@ -133,6 +137,7 @@ async fn main() -> Result<()> {
         data_dir,
         listen: args.listen,
         advertise: args.advertise,
+        open_port: args.open_port,
         keep_awake: !args.no_keep_awake,
         tor: args.tor,
         tor_bin: args.tor_bin,

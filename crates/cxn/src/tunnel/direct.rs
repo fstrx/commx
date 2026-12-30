@@ -25,11 +25,9 @@ use super::{Gone, Ports};
 use crate::app::{lock, App, Shared};
 use crate::network::Network;
 use crate::node::{serve_onion, Node};
-use crate::transport::{tor, Conn, SecureReader, SecureWriter, Transport};
+use crate::transport::{tor, Conn, SecureReader, SecureWriter, Transport, MAX_ADDRS};
 use crate::udp::{UdpPath, Via};
 
-/// Most addresses anyone can make us try.
-const MAX_ADDRS: usize = 4;
 /// To connect to one of them, and for the other end to hear about it.
 pub(super) const REACH: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 5 });
 /// A new onion service takes a while to be found.

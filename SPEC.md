@@ -145,7 +145,12 @@ Invite { addr: String, host: PublicIdentity, room_id: [u8; 16], token: [u8; 16],
 code = prefix || base32_lower(postcard(Invite))
 ```
 
-- `addr` is `host:port`: a direct address, or `<onion>.onion:4700` for Tor.
+- `addr` is `host:port`: a direct address, or `<onion>.onion:4700` for Tor. It
+  can also be several direct addresses, separated by commas. A joiner tries at
+  most the first four, and SHOULD give public ones a head start of a second, so
+  that whoever has the same private address in the joiner's own network doesn't
+  hear their name. Any of them may lead to somebody else: a refusal only counts
+  once whoever gave it proved to be the host, or asked the joiner to wait.
 - `host` pins the host's alias keys. A joiner MUST abort if the host proves
   any other identity.
 - `onion_key` (Tor only) is the X25519 private key for the onion service's

@@ -24,6 +24,7 @@ use crate::log::warn;
 use crate::names::{self, Host};
 use crate::network::Network;
 use crate::node::{self, Tasks};
+use crate::router::{public_v6, Reach};
 use crate::transport::tor::TorOpts;
 use crate::transport::{Endpoint, Transport};
 use crate::tunnel::{self, Allow, Datagram, Gone, Life, Listener, Stream};
@@ -140,6 +141,7 @@ pub struct Builder {
     tor: Option<(TorOpts, PathBuf)>,
     any_local_user: bool,
     no_udp: bool,
+    open_port: bool,
 }
 
 impl Builder {
@@ -178,6 +180,12 @@ impl Builder {
         self
     }
 
+    /// See [`Node::open_port`], which this calls right after the start.
+    pub fn open_port(mut self) -> Self {
+        self.open_port = true;
+        self
+    }
+
     pub async fn start(self) -> Result<Node> {
         let (transport, tcp, tor) = match self.tor {
             Some((opts, dir)) => {
@@ -200,6 +208,7 @@ impl Builder {
         let mut node = node::Node::new(transport.clone());
         node.allow_tunnels();
         let shared = Arc::new(Mutex::new(Plain { node, nets: HashMap::new() }));
+        let at = tcp.as_ref().map(|t| t.local_addr()).transpose()?;
         let udp = match &tcp {
             Some(tcp) if !self.no_udp => {
                 let at = tcp.local_addr()?;
@@ -209,14 +218,19 @@ impl Builder {
             _ => None,
         };
         let tasks = node::start(&shared, tcp, udp);
-        Ok(Node(Arc::new(Inner {
+        let node = Node(Arc::new(Inner {
             shared,
             transport,
+            at,
             callers: Arc::default(),
             anyone: self.any_local_user,
             tasks,
             _tor: tor,
-        })))
+        }));
+        if self.open_port {
+            node.open_port().await?;
+        }
+        Ok(node)
     }
 }
 
@@ -254,11 +268,7 @@ fn reachable_by_v6(tcp: &TcpListener) -> Option<SocketAddr> {
     if !at.ip().is_unspecified() || !at.is_ipv6() {
         return None;
     }
-    let s = std::net::UdpSocket::bind("[::]:0").ok()?;
-    s.connect("[2001:db8::1]:9").ok()?;
-    let ip = s.local_addr().ok()?.ip();
-    let public = matches!(ip, IpAddr::V6(v6) if v6.segments()[0] & 0xe000 == 0x2000);
-    public.then_some(SocketAddr::new(ip, at.port()))
+    public_v6().map(|ip| SocketAddr::new(ip.into(), at.port()))
 }
 
 /// What a new network is like.
@@ -293,6 +303,8 @@ impl Options {
 struct Inner {
     shared: Shared<Plain>,
     transport: Arc<Transport>,
+    /// What we listen on. Not over Tor.
+    at: Option<SocketAddr>,
     callers: Arc<Callers>,
     anyone: bool,
     tasks: Tasks,
@@ -322,6 +334,24 @@ impl Node {
     /// Where others reach us, or how far Tor is.
     pub fn status(&self) -> String {
         self.0.transport.label()
+    }
+
+    /// Ask the router to let people from the internet in, for the networks we
+    /// host, and keep it that way until this node is closed. Invites made
+    /// from then on have the address, so whoever sees one learns it.
+    ///
+    /// Returns what came of it; calling it again returns the latest. It goes
+    /// on trying, so it may work later. An error means that there's nothing to
+    /// open, since everything goes over Tor.
+    pub async fn open_port(&self) -> Result<Reach> {
+        let at = self.0.at.context("over Tor no port has to be open")?;
+        let udp = lock(&self.0.shared).node.has_udp();
+        self.0.transport.open_port(at, udp).await
+    }
+
+    /// What came of [`Self::open_port`], if it was called.
+    pub fn reach(&self) -> Option<Reach> {
+        self.0.transport.reach()
     }
 
     /// Host a new network as `me`. Use a new identity for each network, unless
@@ -407,7 +437,7 @@ impl Node {
             app.node.end_all("the program stopped");
             pump(&mut *app);
         }
-        tokio::time::sleep(GOODBYE).await;
+        tokio::join!(tokio::time::sleep(GOODBYE), self.0.transport.close());
     }
 
     /// Every network we're in, by its local name.

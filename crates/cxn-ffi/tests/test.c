@@ -369,6 +369,24 @@ static THREAD(knock) {
     return 0;
 }
 
+/* There's no router to ask for a node that only listens here. */
+static void no_port(void) {
+    cxn_node *node;
+    cxn_options o;
+    char *said = (char *)&o;
+    memset(&o, 0, sizeof o);
+    o.listen = "127.0.0.1:0";
+    CHECK(cxn_start(&o, &node) == CXN_OK);
+    CHECK(cxn_open_port(node, &said) == CXN_UNREACHABLE);
+    CHECK(said && strstr(said, "only takes connections from this machine"));
+    CHECK(!strcmp(said, cxn_last_error()));
+    cxn_string_free(said);
+    CHECK(cxn_open_port(node, NULL) == CXN_UNREACHABLE);
+    said = (char *)&o;
+    CHECK(cxn_open_port(NULL, &said) == CXN_BAD_ARGUMENT && said == NULL);
+    cxn_node_free(node);
+}
+
 /* The host lets people in by hand, and takes them out. */
 static void the_door(void) {
     cxn_node *his, *hers;
@@ -507,6 +525,8 @@ int main(void) {
     cxn_node_free(his);
     the_door();
     puts("the door");
+    no_port();
+    puts("no port");
     a_node_goes();
     puts("done");
     return 0;

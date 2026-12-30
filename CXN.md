@@ -31,7 +31,7 @@ alice$ cxn open bob.lounge:8080
 
 No domain, no account, no company in the middle. Alice needs no open port. Bob
 hosts, so Alice must be able to reach him: on the same LAN, through one
-forwarded port, or with `--tor`, which needs neither. When Bob closes the
+open port (§5.6), or with `--tor`, which needs neither. When Bob closes the
 network, the address stops existing.
 
 ## 2. Goals and non-goals
@@ -338,6 +338,34 @@ either user no longer allows it. If a member's connection to the host breaks,
 the direct link stays for as long as that member may come back. In that time
 the member doesn't hear of anyone's removal, so a direct link to someone who
 was removed can last that long at that end.
+
+### 5.6 An open port for the host
+
+At home, a router usually stands between the host and the internet, and lets
+nothing in. `cxn new --open-port` asks it to: with PCP (RFC 6887), NAT-PMP (RFC
+6886) or UPnP, whichever it speaks. Code: `crates/cxn/src/router/`.
+
+- It's off unless asked for. It changes something on a device that isn't ours
+  alone, and it puts the host's address into invites, so whoever sees an invite
+  learns where the host is.
+- Only the router is asked, never a server on the internet. So we can tell what
+  the router says, but not whether anyone really gets through.
+- The port is asked for an hour at a time, renewed every ten minutes, and closed
+  when the node stops. If the node dies, it closes by itself within the hour,
+  except on routers that only know ports that stay open for good.
+- A port that already leads to somebody else MUST be left alone. TCP and UDP
+  have to get the same number, since an invite names only one.
+- Answers from the local network can't be trusted. Only the default router's
+  own count, and no URL in them may lead anywhere but to that router.
+- The host's IPv6 address, if it has a public one, goes into invites as well,
+  and with UPnP the router is asked to let others in there.
+
+An invite then has up to three addresses: the router's, the IPv6 one, and the
+one at home, because many routers don't lead back in from the inside (SPEC §6).
+
+It can't help behind a provider that puts many customers behind one IPv4 address
+(CGNAT). The router's own address gives that away, and the node says so. What's
+left then is IPv6 or Tor.
 
 ## 6. Streams
 

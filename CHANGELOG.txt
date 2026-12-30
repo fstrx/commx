@@ -9,8 +9,18 @@ Unreleased
     it. Streams are ordinary sockets. Its README (crates/cxn-ffi/README.md)
     says how to build and use it.
 
+  - Hosting from home: "cxn new lounge --open-port" (and "commxd --open-port")
+    asks your router to let friends in, over PCP, NAT-PMP or UPnP, and closes
+    the port again at the end. It's off unless you ask, because invites then
+    have your IP address. It can't help if your provider shares one address
+    among many customers; cxn tells you if so.
+
+  - An invite can name several addresses, and a member who comes back tries all
+    of them. Only invites made with --open-port do, and 0.9.0 can't read those:
+    "can't reach" there means that your friend has to update.
+
   - For Rust programs: Stream::into_socket, for code that wants a
-    std::net::TcpStream.
+    std::net::TcpStream, and Node::open_port.
 
 
 0.9.0

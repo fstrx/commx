@@ -21,7 +21,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 
-use ask::{Answer, Ask, Expose};
+use ask::{Answer, Ask, Expose, New};
 
 /// For a node started in the background to be up.
 const STARTUP: Duration = Duration::from_secs(10);
@@ -60,6 +60,10 @@ enum Cmd {
         /// and it's on anyway.
         #[arg(long)]
         direct: bool,
+        /// Ask your router to let people from the internet in, until the node
+        /// stops. Invites then have your address.
+        #[arg(long)]
+        open_port: bool,
     },
     /// Join a network.
     Join {
@@ -240,9 +244,13 @@ pub struct Start {
     /// forwarded port, say).
     #[arg(long)]
     advertise: Option<String>,
+    /// Ask your router to let people from the internet in, for the networks
+    /// you host, until the node stops. Invites then have your address.
+    #[arg(long)]
+    open_port: bool,
     /// Do everything over Tor: nobody learns your IP address, and no port has
     /// to be open. Needs `tor` installed.
-    #[arg(long, conflicts_with_all = ["listen", "advertise"])]
+    #[arg(long, conflicts_with_all = ["listen", "advertise", "open_port"])]
     tor: bool,
     #[arg(long, default_value = "tor", requires = "tor")]
     tor_bin: String,
@@ -347,15 +355,19 @@ async fn command(cmd: Cmd, dir: &Path) -> Result<()> {
     let mut with = None;
     let (ask, start) = match cmd {
         Cmd::Start(s) if s.foreground => return serve::run(s, dir).await,
-        Cmd::Start(_) => {
+        Cmd::Start(s) => {
             if local_ipc::connect(&endpoint(dir)).await.is_ok() {
                 bail!("the node is already running (`cxn stop` stops it)");
             }
             launch(dir, &std::env::args().skip(1).collect::<Vec<_>>()).await?;
+            if s.open_port {
+                ask(dir, Ask::OpenPort, None).await?;
+            }
             return ask(dir, Ask::List { who: None, long: false }, None).await;
         }
-        Cmd::New { name, alias: a, approve, any_member_ends_it, direct } => {
-            (Ask::New { name, alias: alias(a)?, approve, any_member_ends_it, direct }, true)
+        Cmd::New { name, alias: a, approve, any_member_ends_it, direct, open_port } => {
+            let alias = alias(a)?;
+            (Ask::New(New { name, alias, approve, any_member_ends_it, direct, open_port }), true)
         }
         Cmd::Join { invite, alias: a, call, direct } => {
             let invite = match invite {

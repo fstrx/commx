@@ -3,10 +3,10 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use commx_core::chain::Chain;
-use commx_core::crypto::{open_sealed, room_key_ctx, RoomKey};
+use commx_core::crypto::{open_sealed, room_key_ctx, RoomKey, Sealed};
 use commx_core::identity::{verify, Identity};
 use commx_core::invite::{password_key, password_proof, Invite};
-use commx_core::room::{MemberInfo, MAX_GRACE_SECS, MAX_MEMBERS};
+use commx_core::room::{MemberInfo, RoomConfig, MAX_GRACE_SECS, MAX_MEMBERS};
 use commx_core::secmem::Locked;
 use commx_core::text::clean;
 use commx_core::wire::{channel_binding, resume_bytes, Caps, WireMsg};
@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
+use tokio::task::JoinSet;
 use zeroize::Zeroizing;
 
 use crate::admit::JoinAuth;
@@ -23,8 +24,9 @@ use crate::app::{lock, pump, with, App, Event, PeerKind, Shared};
 use crate::door::{Door, Pass};
 use crate::link::{lanes, reader_loop, writer_task, Peer};
 use crate::network::{Base, Network, Role};
+use crate::router::is_public;
 use crate::supervise::{io_backoff, Panicked};
-use crate::transport::{Conn, SecureReader, Transport};
+use crate::transport::{Conn, SecureReader, SecureWriter, Transport, MAX_ADDRS};
 use crate::udp::{UdpPath, Via};
 
 const JOIN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -33,6 +35,8 @@ const JOIN_TIMEOUT: Duration = Duration::from_secs(10);
 const FIRST_WORD: Duration = Duration::from_secs(3);
 /// Tor delivers the first bytes a round trip or two after the connection.
 const FIRST_WORD_TOR: Duration = Duration::from_secs(15);
+/// For the public addresses in an invite, before trying private ones.
+const HEAD_START: Duration = Duration::from_secs(1);
 /// How long a joiner waits for the host to let them in by hand.
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
@@ -271,6 +275,167 @@ async fn host_udp_addr<A: App>(shared: &Shared<A>, addr: &str) -> Option<SocketA
     tokio::net::lookup_host(addr).await.ok()?.next()
 }
 
+/// Calls to every address that may lead to the host, all at once.
+struct Calls {
+    tries: JoinSet<(Result<Conn>, String)>,
+    failed: Option<anyhow::Error>,
+}
+
+impl Calls {
+    /// `addrs`: one or several, separated by commas.
+    fn to(transport: &Arc<Transport>, addrs: &str, onion_key: Option<[u8; 32]>) -> Self {
+        let addrs: Vec<&str> = addrs.split(',').take(MAX_ADDRS).collect();
+        let private = |a: &str| a.parse::<SocketAddr>().is_ok_and(|a| !is_public(a.ip()));
+        let any_public = addrs.iter().any(|a| !private(a));
+        let mut tries = JoinSet::new();
+        for addr in addrs {
+            let (transport, addr, key) = (transport.clone(), addr.to_string(), onion_key);
+            // Whoever has a private address here may not be the host: don't
+            // tell them our name if the host answers at a public one.
+            let wait = any_public && private(&addr);
+            tries.spawn(async move {
+                if wait {
+                    tokio::time::sleep(HEAD_START).await;
+                }
+                (transport.dial(&addr, key.as_ref()).await, addr)
+            });
+        }
+        Self { tries, failed: None }
+    }
+
+    /// The next one that was answered, by whomever.
+    async fn next(&mut self) -> Option<(Conn, String)> {
+        while let Some(res) = self.tries.join_next().await {
+            match res {
+                Ok((Ok(conn), addr)) => return Some((conn, addr)),
+                Ok((Err(e), _)) => self.failed = self.failed.take().or(Some(e)),
+                Err(_) => {}
+            }
+        }
+        None
+    }
+
+    /// Why there was nobody.
+    fn why(&mut self) -> anyhow::Error {
+        self.failed.take().unwrap_or_else(|| anyhow!("no answer that was the host's"))
+    }
+}
+
+/// The same addresses, with the one that worked in front.
+fn first(addrs: &str, used: &str) -> String {
+    let others = addrs.split(',').filter(|a| *a != used);
+    std::iter::once(used).chain(others).collect::<Vec<_>>().join(",")
+}
+
+/// Why we didn't get in.
+enum Miss {
+    /// That's the host's answer. Asking again at another address of theirs
+    /// would only be a second question.
+    Host(anyhow::Error),
+    /// Whoever it was, they didn't prove to be the host.
+    Someone(anyhow::Error),
+}
+
+struct Joined {
+    caps: Caps,
+    cfg: RoomConfig,
+    host: MemberInfo,
+    epoch: u32,
+    sealed_key: Sealed,
+    members: Vec<MemberInfo>,
+    next_seq: u64,
+    head: [u8; 32],
+}
+
+struct Welcome {
+    reader: SecureReader,
+    writer: SecureWriter,
+    secret: Locked<32>,
+    reply: Joined,
+}
+
+/// Ask whoever answered to let us in. Only the host the invite names can.
+async fn ask_to_join(
+    conn: Conn,
+    me: &Identity,
+    invite: &Invite,
+    caps: Caps,
+    pw_key: Option<&[u8; 32]>,
+    on_wait: &impl Fn(),
+) -> std::result::Result<Welcome, Miss> {
+    let someone = |e: &str| Miss::Someone(anyhow!("{e}"));
+    let denied = |reason: String| anyhow!("join denied: {}", clean(&reason));
+    let Conn { mut reader, mut writer, handshake_hash: hash, secret } = conn;
+    let member = MemberInfo { name: me.name.clone(), id: me.public() };
+    let sig = me.sign(&channel_binding(&hash, "member"));
+    let (token, room_id) = (invite.token, invite.room_id);
+    let is_host = |host: &MemberInfo, sig: &[u8]| {
+        host.id == invite.host && host_proven(&host.id.sign_pk, &hash, sig)
+    };
+    let mut proven = false;
+    let first = match pw_key {
+        None => WireMsg::JoinReq { caps, room_id, token, member, sig },
+        Some(key) => {
+            // Nothing derived from the password leaves until the far end has
+            // proven, on this very channel, that it is the invite's host.
+            let hello = WireMsg::JoinHello { room_id, token };
+            writer.send(&hello).await.map_err(|e| Miss::Someone(e.into()))?;
+            match recv(&mut reader).await {
+                Some(WireMsg::HostProof { host, sig }) if is_host(&host, &sig) => proven = true,
+                Some(WireMsg::HostProof { .. }) => {
+                    return Err(someone("host failed identity proof"))
+                }
+                Some(WireMsg::JoinDenied { reason }) => return Err(Miss::Someone(denied(reason))),
+                Some(_) => return Err(someone("unexpected reply from host")),
+                None => return Err(someone("host didn't answer")),
+            }
+            let proof = password_proof(key, &hash);
+            WireMsg::JoinReqPw { caps, room_id, token, member, sig, proof }
+        }
+    };
+    // Once the password is checked, or a person was asked, the answer stands.
+    let miss = |last: bool, e| if last { Miss::Host(e) } else { Miss::Someone(e) };
+    writer.send(&first).await.map_err(|e| miss(proven, e.into()))?;
+
+    let mut reply = recv(&mut reader).await;
+    if matches!(reply, Some(WireMsg::JoinWait)) {
+        on_wait();
+        proven = true;
+        let limit = APPROVAL_TIMEOUT + JOIN_TIMEOUT;
+        reply = match tokio::time::timeout(limit, reader.recv()).await {
+            Ok(res) => Some(res.map_err(Miss::Host)?),
+            Err(_) => return Err(Miss::Host(anyhow!("the host didn't answer the request"))),
+        };
+    }
+    match reply {
+        // The invite pins the host's keys; the signature pins them to this
+        // channel.
+        Some(WireMsg::JoinOk { host, .. }) if host.id != invite.host => {
+            Err(miss(proven, anyhow!("host identity doesn't match the invite")))
+        }
+        Some(WireMsg::JoinOk { host, host_sig, .. }) if !is_host(&host, &host_sig) => {
+            Err(miss(proven, anyhow!("host failed identity proof")))
+        }
+        Some(WireMsg::JoinOk {
+            caps,
+            cfg,
+            host,
+            epoch,
+            sealed_key,
+            members,
+            next_seq,
+            head,
+            ..
+        }) => {
+            let reply = Joined { caps, cfg, host, epoch, sealed_key, members, next_seq, head };
+            Ok(Welcome { reader, writer, secret, reply })
+        }
+        Some(WireMsg::JoinDenied { reason }) => Err(miss(proven, denied(reason))),
+        Some(_) => Err(miss(proven, anyhow!("unexpected reply from host"))),
+        None => Err(miss(proven, anyhow!("host didn't answer"))),
+    }
+}
+
 /// Member side: dial the host an invite names and join its network as `me`.
 /// `on_wait` is called if that takes the host's decision.
 pub async fn join<A: App>(
@@ -302,61 +467,23 @@ pub async fn join<A: App>(
         }
     };
 
-    let conn = transport.dial(&invite.addr, invite.onion_key.as_ref()).await?;
-    let (mut reader, mut writer) = (conn.reader, conn.writer);
-    let hash = conn.handshake_hash;
-    let member = MemberInfo { name: me.name.clone(), id: me.public() };
-    let sig = me.sign(&channel_binding(&hash, "member"));
-    let (token, room_id) = (invite.token, id);
-    let first = match &pw_key {
-        None => WireMsg::JoinReq { caps, room_id, token, member, sig },
-        Some(key) => {
-            // Nothing derived from the password leaves until the far end has
-            // proven, on this very channel, that it is the invite's host.
-            writer.send(&WireMsg::JoinHello { room_id, token }).await?;
-            match recv(&mut reader).await.context("host didn't answer")? {
-                WireMsg::HostProof { host, sig: host_sig }
-                    if host.id == invite.host
-                        && host_proven(&host.id.sign_pk, &hash, &host_sig) => {}
-                WireMsg::HostProof { .. } => bail!("host failed identity proof"),
-                WireMsg::JoinDenied { reason } => bail!("join denied: {}", clean(&reason)),
-                _ => bail!("unexpected reply from host"),
-            }
-            let proof = password_proof(key, &hash);
-            WireMsg::JoinReqPw { caps, room_id, token, member, sig, proof }
+    let mut calls = Calls::to(&transport, &invite.addr, invite.onion_key);
+    let mut failed = None;
+    let (welcome, used) = loop {
+        let Some((conn, addr)) = calls.next().await else {
+            return Err(failed.unwrap_or_else(|| calls.why()));
+        };
+        match ask_to_join(conn, &me, &invite, caps, pw_key.as_deref(), &on_wait).await {
+            Ok(w) => break (w, addr),
+            Err(Miss::Host(e)) => return Err(e),
+            // Perhaps not the host at all, but somebody else at a private
+            // address that's also in use here.
+            Err(Miss::Someone(e)) => failed = failed.or(Some(e)),
         }
     };
-    writer.send(&first).await?;
-
-    let mut reply = recv(&mut reader).await.context("host didn't answer")?;
-    if matches!(reply, WireMsg::JoinWait) {
-        on_wait();
-        reply = tokio::time::timeout(APPROVAL_TIMEOUT + JOIN_TIMEOUT, reader.recv())
-            .await
-            .context("the host didn't answer the request")??;
-    }
-    let (caps, mut cfg, host, host_sig, epoch, sealed_key, members, next_seq, head) = match reply {
-        WireMsg::JoinOk {
-            caps,
-            cfg,
-            host,
-            host_sig,
-            epoch,
-            sealed_key,
-            members,
-            next_seq,
-            head,
-        } => (caps, cfg, host, host_sig, epoch, sealed_key, members, next_seq, head),
-        WireMsg::JoinDenied { reason } => bail!("join denied: {}", clean(&reason)),
-        _ => bail!("unexpected reply from host"),
-    };
-    // The invite pins the host's keys; the signature pins them to this channel.
-    if host.id != invite.host {
-        bail!("host identity doesn't match the invite");
-    }
-    if !host_proven(&host.id.sign_pk, &hash, &host_sig) {
-        bail!("host failed identity proof");
-    }
+    drop(calls);
+    let Welcome { reader, writer, secret, reply } = welcome;
+    let Joined { caps, mut cfg, host, epoch, sealed_key, members, next_seq, head } = reply;
     // A host could otherwise switch our kill switch off with a huge number.
     if cfg.grace_secs > MAX_GRACE_SECS {
         bail!("the room's grace window is too long to be a kill switch ({}s)", cfg.grace_secs);
@@ -368,7 +495,7 @@ pub async fn join<A: App>(
         &open_sealed(&me, &sealed_key, &room_key_ctx(&id, epoch))
             .map_err(|_| anyhow!("can't open room key"))?,
     )?;
-    let host_udp = host_udp_addr(shared, &invite.addr).await;
+    let host_udp = host_udp_addr(shared, &used).await;
 
     // Settings are signed as the host sent them...
     let chain = Chain::resume(id, host.id.sign_pk, &cfg, next_seq, head);
@@ -389,7 +516,7 @@ pub async fn join<A: App>(
             bail!("already in that room");
         }
         let out = node.udp_out.clone();
-        let udp = out.map(|out| UdpPath::new(conn.secret.bytes(), true, host_udp, out));
+        let udp = out.map(|out| UdpPath::new(secret.bytes(), true, host_udp, out));
         if let Some(u) = &udp {
             node.udp_index.insert(u.id, (id, Via::Link(PeerKind::Host)));
         }
@@ -410,7 +537,7 @@ pub async fn join<A: App>(
         net.tunnels.features.insert(net.host.id.sign_pk, caps.features);
         if net.cfg.resume {
             let key = invite.onion_key.map(|k| Locked::from_bytes(&k));
-            net.dial = Some((invite.addr.clone(), key));
+            net.dial = Some((first(&invite.addr, &used), key));
         }
         net.tell(Event::Entered);
         node.nets.insert(id, net);
@@ -449,18 +576,27 @@ async fn try_resume<A: App>(shared: &Shared<A>, id: RoomId) -> Result<bool> {
         let (me, host_pk) = (net.me.clone(), net.chain.host_pk);
         (node.transport.clone(), addr.clone(), key, me, host_pk, net.chain.next_seq)
     };
-    let conn = transport.dial(&addr, onion_key.as_ref().map(|k| k.bytes())).await?;
-    let (mut reader, mut writer) = (conn.reader, conn.writer);
-    let sig = me.sign(&resume_bytes(&conn.handshake_hash, &id, next_seq));
-    let member = me.public().sign_pk;
-    writer.send(&WireMsg::Resume { room_id: id, member, next_seq, sig }).await?;
-    match recv(&mut reader).await {
-        Some(WireMsg::ResumeOk { host_sig })
-            if host_proven(&host_pk, &conn.handshake_hash, &host_sig) => {}
-        // Whoever said no hasn't proven to be the host: keep trying.
-        _ => bail!("not let back in"),
-    }
-    let host_udp = host_udp_addr(shared, &addr).await;
+    let mut calls = Calls::to(&transport, &addr, onion_key.as_ref().map(|k| *k.bytes()));
+    let (reader, writer, secret, used) = loop {
+        let Some((conn, used)) = calls.next().await else { return Err(calls.why()) };
+        let (mut reader, mut writer) = (conn.reader, conn.writer);
+        let sig = me.sign(&resume_bytes(&conn.handshake_hash, &id, next_seq));
+        let member = me.public().sign_pk;
+        if writer.send(&WireMsg::Resume { room_id: id, member, next_seq, sig }).await.is_err() {
+            continue;
+        }
+        match recv(&mut reader).await {
+            Some(WireMsg::ResumeOk { host_sig })
+                if host_proven(&host_pk, &conn.handshake_hash, &host_sig) =>
+            {
+                break (reader, writer, conn.secret, used)
+            }
+            // Whoever said no hasn't proven to be the host: keep trying.
+            _ => {}
+        }
+    };
+    drop(calls);
+    let host_udp = host_udp_addr(shared, &used).await;
     let (lanes, rxs) = lanes();
     let (cancel_tx, cancel_rx) = oneshot::channel();
     let conn_id = {
@@ -470,12 +606,15 @@ async fn try_resume<A: App>(shared: &Shared<A>, id: RoomId) -> Result<bool> {
             return Ok(true);
         };
         let out = node.udp_out.clone();
-        let udp = out.map(|out| UdpPath::new(conn.secret.bytes(), true, host_udp, out));
+        let udp = out.map(|out| UdpPath::new(secret.bytes(), true, host_udp, out));
         let udp_id = udp.as_ref().map(|u| u.id);
         let peer = Peer::new(lanes, cancel_tx, udp);
         let conn_id = peer.conn;
         net.role = Role::Member { host: peer };
         net.lost = None;
+        if let Some((addr, _)) = &mut net.dial {
+            *addr = first(addr, &used);
+        }
         // If Tor was restarted meanwhile, our own onion service is gone.
         net.listener = None;
         if let Some(onion) = net.onion.take() {

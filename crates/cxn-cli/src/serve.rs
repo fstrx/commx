@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{broadcast, Notify};
 
-use crate::ask::{Answer, Ask, Expose, Life};
+use crate::ask::{Answer, Ask, Expose, Life, New};
 use crate::{endpoint, Start};
 
 /// Fixed, so a router can forward it.
@@ -120,6 +120,17 @@ pub async fn run(s: Start, dir: &Path) -> Result<()> {
         stop: Notify::new(),
     });
     log(&format!("up: {}", served.node.status()));
+    if s.open_port {
+        let node = served.node.clone();
+        tokio::spawn(async move {
+            match node.open_port().await {
+                Ok(reach) => log(&reach.to_string()),
+                Err(e) => log(&format!("{e:#}")),
+            }
+        });
+        // Its turn first: whoever hosts next waits for the router's answer.
+        tokio::task::yield_now().await;
+    }
 
     let commands = async {
         loop {
@@ -334,11 +345,14 @@ impl Served {
 
     async fn answer(self: &Arc<Self>, ask: Ask, out: &mut Out) -> Result<()> {
         match ask {
-            Ask::New { name, alias, approve, any_member_ends_it, direct } => {
+            Ask::New(New { name, alias, approve, any_member_ends_it, direct, open_port }) => {
                 let mut o = Options::new(name);
                 o.approve = approve;
                 o.any_member_ends_it = any_member_ends_it;
                 self.ready(out).await?;
+                if open_port {
+                    self.open_port(out).await?;
+                }
                 let net = self.node.create(Identity::generate(alias), o).await?;
                 if direct {
                     net.allow_direct(true);
@@ -347,6 +361,7 @@ impl Served {
                 out.note(format!("{} is up, at {}", net.label(), self.node.status())).await?;
                 self.invite(&net, None, None, out).await
             }
+            Ask::OpenPort => self.open_port(out).await,
             Ask::Join { invite, alias, call, direct } => {
                 self.ready(out).await?;
                 let (tx, mut waiting) = tokio::sync::mpsc::unbounded_channel();
@@ -403,6 +418,9 @@ impl Served {
             }
             Ask::List { who: None, long } => {
                 out.note(self.node.status()).await?;
+                if let Some(reach) = self.node.reach() {
+                    out.note(reach.to_string()).await?;
+                }
                 for net in self.node.networks() {
                     self.show(&net, long, out).await?;
                 }
@@ -512,6 +530,13 @@ impl Served {
             }
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
+    }
+
+    async fn open_port(&self, out: &mut Out) -> Result<()> {
+        if self.node.reach().is_none() {
+            out.note("asking your router...").await?;
+        }
+        out.note(self.node.open_port().await?.to_string()).await
     }
 
     async fn invite(

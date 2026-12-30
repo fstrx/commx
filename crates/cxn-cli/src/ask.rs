@@ -6,7 +6,8 @@ use std::net::SocketAddr;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Ask {
-    New { name: String, alias: String, approve: bool, any_member_ends_it: bool, direct: bool },
+    New(New),
+    OpenPort,
     Join { invite: String, alias: String, call: Option<String>, direct: bool },
     Invite { net: Option<String>, uses: Option<u32>, secs: Option<u64> },
     Let { name: String, net: Option<String>, yes: bool },
@@ -24,6 +25,16 @@ pub enum Ask {
     Env,
     Watch,
     Stop,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct New {
+    pub name: String,
+    pub alias: String,
+    pub approve: bool,
+    pub any_member_ends_it: bool,
+    pub direct: bool,
+    pub open_port: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

@@ -43,6 +43,8 @@ pub struct Config {
     pub listen: String,
     /// Address put in invites, if peers reach us differently.
     pub advertise: Option<String>,
+    /// Have the router let others in.
+    pub open_port: bool,
     /// Hold an OS sleep inhibitor while rooms are live (desktop only; on
     /// Android the app holds a wake lock instead).
     pub keep_awake: bool,
@@ -191,6 +193,18 @@ pub async fn run(cfg: Config, control: Control, shutdown: impl Future<Output = (
 
     // Peers, reconnecting and the kill switch; then the clients.
     engine::start(&shared, tcp, udp);
+    if let (Some(bound), true) = (bound, cfg.open_port) {
+        let net = transport.clone();
+        let udp = lock(&shared).node().has_udp();
+        tokio::spawn(async move {
+            if let Ok(reach) = net.open_port(bound, udp).await {
+                eprintln!("{reach}");
+            }
+        });
+        // Its turn first: whoever hosts next waits for the router's answer.
+        tokio::task::yield_now().await;
+    }
+    let net = transport.clone();
     {
         let shared = shared.clone();
         supervise::supervise("control channel", move || {
@@ -201,6 +215,6 @@ pub async fn run(cfg: Config, control: Control, shutdown: impl Future<Output = (
     shutdown.await;
     // Going down is a node drop: take our rooms with us, loudly.
     lock(&shared).change(|n| n.end_all("node shut down"));
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::join!(tokio::time::sleep(Duration::from_millis(300)), net.close());
     Ok(())
 }

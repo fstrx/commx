@@ -225,7 +225,9 @@ fn save_path(dest: &std::path::Path, name: &str) -> Result<std::path::PathBuf> {
 fn web_link(d: &crate::state::Daemon, id: &RoomId, code: &str) -> Option<String> {
     let net = d.node().network(id)?;
     let web = d.web.as_ref()?;
-    Some(format!("{}://{}/#{code}", if web.https { "https" } else { "http" }, net.addr()))
+    let here = d.node().transport().advertised();
+    let at = if here.is_empty() { net.addr() } else { &here };
+    Some(format!("{}://{at}/#{code}", if web.https { "https" } else { "http" }))
 }
 
 fn web_cert(d: &crate::state::Daemon) -> Option<String> {
@@ -272,15 +274,22 @@ async fn doctor(shared: &Shared, transport: &Transport) -> Vec<(bool, String)> {
     if transport.is_tor() {
         say(label == "tor ready", format!("tor: {label}"));
     } else {
-        let addr = transport.advertised();
+        // Many routers don't lead back in from the inside, so not that one.
+        let addr = transport.at_home();
         // Only proves this machine reaches it; a firewall or router in front
         // may still block others.
         let dial = tokio::net::TcpStream::connect(&addr);
         let up = matches!(tokio::time::timeout(Duration::from_secs(3), dial).await, Ok(Ok(_)));
+        let reach = transport.reach();
+        if let Some(r) = &reach {
+            say(r.v4.is_ok() || r.v6_open, r.to_string());
+        }
         say(
             up,
-            if up {
-                format!("invites point at {addr}, which answers from here; friends outside your network need a port forward or VPN")
+            if up && reach.is_some() {
+                format!("{addr} answers from here")
+            } else if up {
+                format!("invites point at {addr}, which answers from here; friends outside your network need --open-port, a port forward or a VPN")
             } else {
                 format!("invites point at {addr}, but it doesn't answer even from here (--advertise wrong, or a firewall?)")
             },

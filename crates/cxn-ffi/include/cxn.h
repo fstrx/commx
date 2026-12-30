@@ -209,6 +209,16 @@ void cxn_node_free(cxn_node *node);
 /* Where others reach us, or how far Tor is. */
 char *cxn_status(const cxn_node *node);
 
+/* Ask the router to let people from the internet in, for the networks we host,
+ * until the node is freed. Do it before cxn_create() and cxn_invite(): invites
+ * made from then on have the address, so whoever sees one learns it. Takes a
+ * few seconds.
+ *
+ * CXN_OK if it's open, and CXN_UNREACHABLE if not; asking again later may help.
+ * `said` gets a sentence for the user either way. It may be NULL; free it with
+ * cxn_string_free(). */
+int cxn_open_port(const cxn_node *node, char **said);
+
 /* Host a new network called `name`, as `me`. It ends when we leave. */
 int cxn_create(const cxn_node *node,
                const char *me,
