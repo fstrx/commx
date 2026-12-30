@@ -1,6 +1,6 @@
 # Security
 
-commx is unaudited by third parties. This file records the internal review and the limits we know about. For a short version without the jargon, read [docs/what-commx-protects.md](docs/what-commx-protects.md).
+commx is unaudited by third parties. This file records the internal review and the limits we know about. For a short version without the jargon, read [docs/what-commx-protects.txt](docs/what-commx-protects.txt).
 
 ## Reporting a vulnerability
 
@@ -95,7 +95,7 @@ Also new in this round: every frame is padded to a few fixed sizes (README → N
 
 A daemon crash is a denial of service against every room on that node, since the kill switch nukes them all. So the daemon treats "a peer can crash me" as a security bug:
 - Peer-controlled counters are checked: chain sequence numbers and key epochs. A hostile host sending `next_seq = u64::MAX` used to overflow.
-- Every peer/room/IPC boundary contains panics, and core loops are supervised. See [README → Reliability](README.md#reliability).
+- Every peer/room/IPC boundary contains panics, and core loops are supervised. See [README → Reliability](README.txt).
 - Release builds switched from `panic = "abort"` to `"unwind"`. Under abort, any panic killed the daemon outright and skipped the destructors that wipe keys.
 
 ## Android

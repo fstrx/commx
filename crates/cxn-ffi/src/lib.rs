@@ -1,4 +1,4 @@
-//! cxn for programs that aren't written in Rust (CXN.txt §9.1). The header for
+//! cxn for programs that aren't written in Rust (CXN.md §9.1). The header for
 //! them is `include/cxn.h`, made from this file by `tests/header.rs`.
 //!
 //! Every function here catches panics, checks its pointers for null, and leaves

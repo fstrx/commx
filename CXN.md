@@ -688,7 +688,7 @@ cxn_socket c = cxn_accept(listener, -1, &who);  /* who: a verified key */
   verified key of the member at the other end.
 - Errors are codes, with `cxn_last_error()` for the words.
 - A Rust panic MUST NOT cross into C; it becomes an error code. Nothing the
-  other end does may raise a signal in the program.
+  other end does may raise a signal on the library's own threads.
 - Everything else is an opaque pointer with one matching `_free`. Freeing the
   node ends all of its networks; the other handles stay valid, and say so.
 - About 30 functions. What `cxn expose` and `cxn map` do isn't among them: a
