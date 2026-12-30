@@ -86,7 +86,10 @@ uuid=00000000-0000-0000-0000-000000000001
 allow 1024-65535 192.168.77.0/24 1024-65535
 deny 0-65535 0.0.0.0/0 0-65535
 CONF
-  in_net router miniupnpd -d -f "$tmp/upnpd.conf" -P "$tmp/upnpd.pid" > "$tmp/upnpd.log" 2>&1 &
+  # Not with in_net: that's a shell of its own, and killing it isn't enough.
+  rm -f "$tmp/upnpd.pid"
+  ip netns exec cxn-router miniupnpd -d -f "$tmp/upnpd.conf" -P "$tmp/upnpd.pid" \
+    > "$tmp/upnpd.log" 2>&1 &
   router_pid=$!
   sleep 1
   kill -0 "$router_pid" || fail "miniupnpd didn't start"
