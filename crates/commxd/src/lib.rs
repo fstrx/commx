@@ -154,7 +154,7 @@ pub async fn run(cfg: Config, control: Control, shutdown: impl Future<Output = (
                 Some(a) => a.clone(),
                 None => engine::reachable_at(tcp)?,
             };
-            Arc::new(Transport::tcp(advertise))
+            Arc::new(Transport::tcp(advertise).listening_at(tcp.local_addr()?))
         }
     };
 

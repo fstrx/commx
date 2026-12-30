@@ -419,7 +419,7 @@ async fn offer<A: App>(shared: Shared<A>, id: RoomId, mux: Arc<Mux>) {
     mux.say(Frame::Direct(Direct::Reach(Reach { addrs, onion_key, ticket })));
 }
 
-fn knocks(mux: &Mux) -> bool {
+pub(super) fn knocks(mux: &Mux) -> bool {
     mux.knocks.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -478,8 +478,9 @@ pub(super) async fn reach_out<A: App>(
 }
 
 /// Is this somewhere a member may send us? Only plain addresses: looking up a
-/// name would tell others about it. And not this machine or what's plugged
-/// into it, unless that's where our networks live anyway (as in tests).
+/// name would tell others about it. And not this machine, unless that's where
+/// our networks live anyway (as in tests), or what's plugged into it, unless
+/// that's how we are connected.
 pub(super) fn may_dial(transport: &Transport, addr: &str) -> bool {
     if transport.is_tor() {
         return addr.split_once(".onion:").is_some_and(|(id, port)| {
@@ -488,20 +489,23 @@ pub(super) fn may_dial(transport: &Transport, addr: &str) -> bool {
                 && port.parse::<u16>().is_ok()
         });
     }
-    let local = |a: &SocketAddr| match a.ip().to_canonical() {
-        IpAddr::V4(ip) => ip.is_loopback() || ip.is_link_local() || ip.is_broadcast(),
-        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unicast_link_local(),
+    let plugged = |ip: IpAddr| match ip.to_canonical() {
+        IpAddr::V4(ip) => ip.is_link_local(),
+        IpAddr::V6(ip) => ip.is_unicast_link_local(),
     };
     let Ok(a) = addr.parse::<SocketAddr>() else { return false };
-    let home = transport.advertised().parse().is_ok_and(|a| local(&a));
     let ip = a.ip().to_canonical();
-    a.port() != 0 && !ip.is_unspecified() && !ip.is_multicast() && (home || !local(&a))
+    let to_all = matches!(ip, IpAddr::V4(ip) if ip.is_broadcast());
+    let home = || transport.at_home().parse().is_ok_and(|a: SocketAddr| plugged(a.ip()));
+    a.port() != 0
+        && !(ip.is_unspecified() || ip.is_multicast() || to_all)
+        && (!ip.is_loopback() || transport.here_only())
+        && (!plugged(ip) || home())
 }
 
 /// Knocking is for getting through routers, so only at public addresses.
 pub(super) fn may_knock(transport: &Transport, a: &SocketAddr) -> bool {
-    let home = transport.advertised().parse().is_ok_and(|h: SocketAddr| h.ip().is_loopback());
-    may_dial(transport, &a.to_string()) && (home || is_public(a.ip()))
+    may_dial(transport, &a.to_string()) && (transport.here_only() || is_public(a.ip()))
 }
 
 async fn dial<A: App>(

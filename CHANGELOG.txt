@@ -19,6 +19,12 @@ Unreleased
     of them. Only invites made with --open-port do, and 0.9.0 can't read those:
     "can't reach" there means that your friend has to update.
 
+  - Fixed: a node that had no IPv4 address when it started (offline, or in a
+    network with IPv6 only) took 127.0.0.1 for its own address. Invites from it
+    led nowhere, and a member it allowed direct links with could make it connect
+    to ports of its own machine, though without seeing what came of it. It now
+    uses its IPv6 address, and never connects to itself because of a guess.
+
   - Direct links between two members who are both behind routers: with "cxn
     direct" they now connect to each other at the same moment, which most
     routers let through. No server helps with that. It needs this version on

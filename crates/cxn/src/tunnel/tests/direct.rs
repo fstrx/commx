@@ -69,22 +69,18 @@ impl Town {
 
     /// With bob and carol `ms` away from everyone.
     async fn far(open: [bool; 2], resume: bool, ms: u64) -> Self {
-        Self::made(open, resume, ms, false, KNOCKS).await
+        Self::made(open, resume, ms, false, 0).await
     }
 
-    /// Carol's cxn doesn't know how to knock.
-    async fn old(open: [bool; 2]) -> Self {
-        Self::made(open, false, 0, false, 0).await
-    }
-
-    /// Nobody can be reached.
+    /// Nobody can be reached, but both know how to knock. Everywhere else
+    /// carol doesn't, or that would sometimes be faster than the road.
     pub async fn shut(udp: bool) -> Self {
         Self::made([false; 2], false, 0, udp, KNOCKS).await
     }
 
     /// Both can be reached, over UDP as well if `udp`.
     pub async fn with_udp(udp: bool) -> Self {
-        Self::made([true; 2], false, 0, udp, KNOCKS).await
+        Self::made([true; 2], false, 0, udp, 0).await
     }
 
     async fn made(open: [bool; 2], resume: bool, ms: u64, udp: bool, knocks: u64) -> Self {
@@ -97,10 +93,18 @@ impl Town {
             if ms > 0 {
                 here = delayed(here, ms / 2).await;
             }
-            let road = Road::to(here).await;
-            let at = if open { road.addr.clone() } else { dead_end().await };
-            // Next to the road, which is where the other end looks for it.
-            let udp = if udp { tokio::net::UdpSocket::bind(&at).await.ok() } else { None };
+            let (road, at, udp) = loop {
+                let road = Road::to(here.clone()).await;
+                let at = if open { road.addr.clone() } else { dead_end().await };
+                if !udp {
+                    break (road, at, None);
+                }
+                // Next to the road, which is where the other end looks for it.
+                // Somebody may have that port already.
+                if let Ok(udp) = tokio::net::UdpSocket::bind(&at).await {
+                    break (road, at, Some(udp));
+                }
+            };
             let mut node = Node::new(Arc::new(Transport::tcp(at)));
             node.allow_tunnels();
             if name == "carol" {
@@ -228,7 +232,7 @@ async fn one_who_does_not_want_it_is_never_connected_to_or_told_on() {
 
 #[tokio::test]
 async fn whoever_can_be_reached_is() {
-    let t = Town::old([true, false]).await;
+    let t = Town::new([true, false], false).await;
     echo(listen(&t.c, &t.id, 5));
     t.talk(5).await;
     until(|| t.direct()).await;
@@ -238,7 +242,7 @@ async fn whoever_can_be_reached_is() {
 
 #[tokio::test]
 async fn if_nobody_can_be_reached_there_is_still_the_host() {
-    let t = Town::old([false, false]).await;
+    let t = Town::new([false, false], false).await;
     echo(listen(&t.c, &t.id, 5));
     let started = Instant::now();
     assert!(t.talk(5).await > 600_000);
@@ -312,7 +316,7 @@ async fn knocking_takes_the_ticket_too() {
 
 #[tokio::test]
 async fn nobody_makes_us_knock_just_anywhere() {
-    let t = Town::new([true, true], false).await;
+    let t = Town::shut(false).await;
     lock(&t.b).node.allow_direct(&t.id, false);
     let mux = bobs_mux(&t).await;
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -600,6 +604,19 @@ fn a_member_can_not_send_us_just_anywhere() {
     ] {
         assert!(!direct::may_dial(&tcp, bad), "{bad}");
     }
+    // Offline when it started, so it had no better address to advertise.
+    let any = "[::]:4790".parse().unwrap();
+    let offline = Transport::tcp("127.0.0.1:4790".into()).listening_at(any);
+    assert!(!direct::may_dial(&offline, "127.0.0.1:80"));
+    assert!(!direct::may_knock(&offline, &"127.0.0.1:80".parse().unwrap()));
+    assert!(offline.spots(None).iter().all(|s| !s.seen.ip().is_loopback()));
+    let here = "127.0.0.1:4790".parse().unwrap();
+    let here = Transport::tcp("127.0.0.1:4790".into()).listening_at(here);
+    assert!(direct::may_dial(&here, "127.0.0.1:80"));
+    assert!(!direct::may_dial(&here, "169.254.169.254:80"));
+    let cable = Transport::tcp("169.254.7.7:4790".into()).listening_at(any);
+    assert!(direct::may_dial(&cable, "169.254.8.8:4790"));
+    assert!(!direct::may_dial(&cable, "127.0.0.1:80"));
     let tor = Transport::tor();
     let onion = format!("{}.onion:4700", "a".repeat(56));
     assert!(direct::may_dial(&tor, &onion));

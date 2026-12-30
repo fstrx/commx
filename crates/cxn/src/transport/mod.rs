@@ -43,6 +43,8 @@ const LINGER: Duration = Duration::from_secs(2);
 enum Mode {
     Tcp {
         advertise: String,
+        /// Nobody outside this machine can reach us, on purpose.
+        here_only: bool,
         also: Vec<SocketAddr>,
         /// Set once we were asked to be reachable from the internet.
         open: std::sync::OnceLock<Open>,
@@ -150,7 +152,23 @@ impl Spot {
 
 impl Transport {
     pub fn tcp(advertise: String) -> Self {
-        Self { mode: Mode::Tcp { advertise, also: Vec::new(), open: std::sync::OnceLock::new() } }
+        let here_only = advertise.parse().is_ok_and(|a: SocketAddr| a.ip().is_loopback());
+        let open = std::sync::OnceLock::new();
+        Self { mode: Mode::Tcp { advertise, here_only, also: Vec::new(), open } }
+    }
+
+    /// What we listen on. The address we advertise can be this machine's own
+    /// just because we were offline when we looked.
+    pub fn listening_at(mut self, at: SocketAddr) -> Self {
+        if let Mode::Tcp { here_only, .. } = &mut self.mode {
+            *here_only &= at.ip().is_loopback();
+        }
+        self
+    }
+
+    /// Do our networks live on this machine alone (as in tests)?
+    pub(crate) fn here_only(&self) -> bool {
+        matches!(self.mode, Mode::Tcp { here_only: true, .. })
     }
 
     /// More addresses to tell members who may connect directly.
@@ -178,11 +196,12 @@ impl Transport {
     /// Where to knock from: at most one spot for IPv6 and one for IPv4. `seen`
     /// is our IPv4 address outside, if somebody has told us.
     pub(crate) fn spots(&self, seen: Option<Ipv4Addr>) -> Vec<Spot> {
-        let Mode::Tcp { advertise, .. } = &self.mode else { return Vec::new() };
-        // Everything happens on this machine.
-        let here = advertise.parse::<SocketAddr>().ok().filter(|a| a.ip().is_loopback());
-        if let Some(a) = here {
-            return Spot::at(a.ip(), a.ip()).into_iter().collect();
+        if self.is_tor() {
+            return Vec::new();
+        }
+        if self.here_only() {
+            let here = Ipv4Addr::LOCALHOST.into();
+            return Spot::at(here, here).into_iter().collect();
         }
         let v6 = public_v6().and_then(|ip| Spot::at(ip.into(), ip.into()));
         let v4 = seen.and_then(|ip| Spot::at(Ipv4Addr::UNSPECIFIED.into(), ip.into()));
@@ -549,6 +568,30 @@ mod tests {
         let (a, b) = tokio::io::duplex(1 << 20);
         let (x, y) = tokio::join!(handshake(Box::new(a), true), handshake(Box::new(b), false));
         (x.unwrap(), y.unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_spot_is_for_one_visitor_only() {
+        let tcp = Transport::tcp("127.0.0.1:1".into());
+        let [ours, theirs, stranger] = [0; 3].map(|_| tcp.spots(None)[0]);
+        let visit = async {
+            // Until we listen.
+            let come = |s: Spot| async move {
+                loop {
+                    if let Ok(s) = s.knock(ours.seen).await {
+                        return s;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            let mut unwanted = come(stranger).await;
+            (unwanted.read(&mut [0; 1]).await, come(theirs).await)
+        };
+        let both = async { tokio::join!(visit, ours.listen(theirs.seen)) };
+        let ((hung_up, _), s) =
+            tokio::time::timeout(Duration::from_secs(5), both).await.expect("let a stranger in");
+        assert!(!matches!(hung_up, Ok(n) if n > 0));
+        assert_eq!(s.unwrap().peer_addr().unwrap(), theirs.seen);
     }
 
     #[tokio::test]

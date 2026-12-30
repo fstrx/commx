@@ -201,7 +201,9 @@ impl Builder {
                     Some(a) => (a, None),
                     None => (reachable_at(&tcp)?, reachable_by_v6(&tcp)),
                 };
-                let t = Transport::tcp(addr).also_at(also.into_iter().collect());
+                let t = Transport::tcp(addr)
+                    .listening_at(tcp.local_addr()?)
+                    .also_at(also.into_iter().collect());
                 (Arc::new(t), Some(tcp), None)
             }
         };
@@ -243,20 +245,23 @@ pub async fn bind(listen: &str) -> Result<TcpListener> {
     res.with_context(|| format!("listen on {listen}"))
 }
 
-/// Best guess at our LAN address. A UDP "connect" picks a route without
-/// sending anything.
-fn guess_ip() -> IpAddr {
-    std::net::UdpSocket::bind("0.0.0.0:0")
-        .and_then(|s| s.connect("192.0.2.1:9").map(|_| s))
-        .and_then(|s| s.local_addr())
-        .map(|a| a.ip())
+/// Best guess at our LAN address, or the IPv6 one if there's no other and we
+/// listen there. A UDP "connect" picks a route without sending anything.
+fn guess_ip(v6: bool) -> IpAddr {
+    let route = |from: &str, to: &str| {
+        let s = std::net::UdpSocket::bind(from).ok()?;
+        s.connect(to).ok()?;
+        s.local_addr().ok().map(|a| a.ip())
+    };
+    route("0.0.0.0:0", "192.0.2.1:9")
+        .or_else(|| route("[::]:0", "[2001:db8::1]:9").filter(|_| v6))
         .unwrap_or(IpAddr::from([127, 0, 0, 1]))
 }
 
 /// What to put in invites for this listener, as far as we can tell.
 pub fn reachable_at(tcp: &TcpListener) -> Result<String> {
     let at = tcp.local_addr()?;
-    let ip = if at.ip().is_unspecified() { guess_ip() } else { at.ip() };
+    let ip = if at.ip().is_unspecified() { guess_ip(at.is_ipv6()) } else { at.ip() };
     Ok(SocketAddr::new(ip, at.port()).to_string())
 }
 
