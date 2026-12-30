@@ -42,6 +42,7 @@ Functions are named rather than given line numbers, so search for them
 | [`commx-core`](crates/commx-core/src) | Formats, crypto, identities, the chain, memory hygiene. No I/O; also builds to WebAssembly. | `lib.rs`, then `wire.rs` |
 | [`cxn`](crates/cxn/src) | The network under a room: encrypted links over TCP or Tor, joining, members, keys, the chain, the kill switch. Meant to be useful without commx one day ([CXN.md](CXN.md)). | `app.rs`, then `node.rs` |
 | [`cxn-cli`](crates/cxn-cli/src) | The `cxn` program: a node in the background, commands that talk to it, and the locked browser. | `main.rs`, then `serve.rs` |
+| [`cxn-ffi`](crates/cxn-ffi/src) | The C library: `cxn`'s API for programs in other languages. | `include/cxn.h`, then `lib.rs` |
 | [`commxd`](crates/commxd/src) | The daemon: messages, files, calls, browser serving, radio handover, the control socket. A library plus a thin `main.rs`. | `lib.rs::run` |
 | [`commx`](crates/commx/src) | Terminal UI (ratatui). Talks to commxd over the control socket. | `main.rs::main` |
 | [`commx-voice`](crates/commx-voice/src) | Audio: mic → Opus → daemon, daemon → jitter buffer → speakers. Shared by the TUI and Android. | `engine.rs` |
@@ -87,6 +88,7 @@ Dependencies point one way: `commx-core` ← everything; `cxn`, `commx-radio` �
 10. **[`cxn/src/api.rs`](crates/cxn/src/api.rs)** and
    [`cxn/src/local/`](crates/cxn/src/local): the API for programs, and the ways in
    for programs that don't know cxn. commx uses neither.
+   [`cxn-ffi/src/lib.rs`](crates/cxn-ffi/src/lib.rs) is the same API for C.
 11. Pick a feature: messages (`lines.rs`), calls (`call.rs`, `cxn/udp.rs`), files
    (`transfer.rs`, `files.rs`), Tor (`cxn/transport/tor.rs`), browsers (`web.rs` +
    `commx-web`), radio (`radio.rs` + `commx-radio`).
@@ -194,6 +196,7 @@ a panic costs at most one room, never the daemon.
 | Network, before auth | `cxn/join.rs::handle_inbound`, `web.rs::sniff` / `read_head` | `cxn/door.rs` (64 connections, 8 per address), handshake timeouts, frame size limits |
 | Tunnels (off in commx) | `cxn/tunnel/mod.rs::on_tunnel` (host), `end.rs` and `mux.rs::on_frame` (ends) | credit and tunnel limits per member, sender's key taken from the link; between the ends: own handshake, signatures, compared member lists |
 | Datagrams (off in commx) | `cxn/tunnel/dgram.rs::on_dgram` (host), `Dgrams::open` (ends) | only along a tunnel that exists, bytes per second per member, sizes and lifetimes that exist; between the ends: AEAD, replay window, ratchet |
+| C programs (not in commx) | every function in `cxn-ffi/src/lib.rs` | null, UTF-8 and size checks, panics become codes; streams are handed over through a private loopback connection |
 | Direct links (off in commx) | `cxn/tunnel/direct.rs::admit` (incoming), `heard` (what a member says) | tickets that work once and for one member, then the tunnel handshake; limits on which addresses a member can send us to, and how often |
 | Local ports (not in commx) | `cxn/local/guard.rs`, then `socks.rs`, `web.rs`, `udp.rs` | the operating system says who owns the other end; only cxn names lead anywhere |
 | Noise channel | `cxn/noise.rs`, `cxn/transport/mod.rs::handshake` | prologue `commx-noise-v4`, exact payload lengths, ML-KEM key validation |
@@ -213,6 +216,7 @@ a panic costs at most one room, never the daemon.
 | [`crates/cxn/tests/network.rs`](crates/cxn/tests/network.rs) | Networks with no chat on them, several nodes in one process: one order for all, the kill modes, and the order things are said in when someone leaves. |
 | [`crates/cxn/tests/programs.rs`](crates/cxn/tests/programs.rs) | The API, and ordinary programs on both ends: what gets through, what's refused, and that a cut never looks like the end. |
 | [`crates/cxn-cli/tests/`](crates/cxn-cli/tests) | The real program: the example from CXN.md, over Tor (ignored), as another user (ignored, in CI), and a hostile website in a real browser (ignored, in CI). |
+| [`crates/cxn-ffi/tests/`](crates/cxn-ffi/tests) | The C library, from C (also under AddressSanitizer, in CI), C++ and Python, and that the header matches the code. |
 | [`crates/commxd/tests/rooms.rs`](crates/commxd/tests/rooms.rs) | End to end with real `commxd` processes: kill modes, SIGKILL/SIGSTOP drops, files, calls (UDP and TCP), Tor, IPv6, fault containment, password invites, radio handover. |
 | [`crates/commxd/tests/features.rs`](crates/commxd/tests/features.rs) | Kicks, approval, replies and edits, expiry, reconnecting, photos, aliases. |
 | [`crates/commxd/tests/hostile.rs`](crates/commxd/tests/hostile.rs) | A member who skips every local check (debug-only requests), and strangers at the door. |

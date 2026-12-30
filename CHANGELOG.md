@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **cxn from C:** the new library `cxn-ffi`, for C and every language that can call it. Streams are ordinary sockets. [Its README](crates/cxn-ffi/README.txt) says how to build and use it.
+- **For Rust programs:** `Stream::into_socket`, for code that wants a `std::net::TcpStream`.
+
 ## 0.9.0
 
 commx itself changed little. This release is mostly about cxn, the network layer under it, which is now a program and a library of its own.

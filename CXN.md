@@ -661,24 +661,40 @@ A separate crate, `cxn-ffi`, builds a C library and its header. It's what
 Python, Go, Swift, C++ and game engines can call.
 
 ```c
+cxn_node *node;
 cxn_net *net;
-int err = cxn_join(node, "cx1:...", &net);
+cxn_start(NULL, &node);
+int err = cxn_join(node, "alice", "cx1:...", NULL, &net);
 
-int fd = cxn_connect(net, "bob", 8080);   /* an ordinary socket */
-write(fd, "hi", 2);                       /* read, poll and close work too */
+cxn_socket fd = cxn_connect(net, "bob", 8080);  /* an ordinary socket */
+send(fd, "hi", 2, 0);                  /* recv, poll and shutdown work too */
 
-cxn_peer who;
-int c = cxn_accept(listener, &who);       /* who: a verified key */
+cxn_key who;
+cxn_socket c = cxn_accept(listener, -1, &who);  /* who: a verified key */
 ```
 
 - A stream is handed over as an ordinary local socket, so there are no
   callbacks and no runtime to learn, and it fits an existing `poll` loop. On
   Windows it's a `SOCKET`.
-- Calls block. Errors are codes, with `cxn_last_error()` for the words.
-- A Rust panic MUST NOT cross into C; it becomes an error code.
-- Everything else is an opaque pointer with one matching `_free`.
-- Small on purpose: about 15 functions. The header is generated from the code.
-- It's tested by a C program, under AddressSanitizer.
+- That socket is one end of a TCP connection over loopback, on every system. A
+  `socketpair` would do on Unix, but there a stream that was cut looks like one
+  that ended, and a program MUST NOT take one for the other. Over TCP a cut is a
+  reset (`ECONNRESET`). The library makes both ends itself and drops any
+  connection that isn't from its own other end, so no other program gets in.
+- Calls block, most with a time limit of the caller's choice. For `poll` loops,
+  whatever can be waited for (streams coming in, datagrams, events) has a socket
+  that is readable while something is there. It's only for waiting.
+- Datagrams (§6.1) are sent and taken with calls of their own, each with the
+  verified key of the member at the other end.
+- Errors are codes, with `cxn_last_error()` for the words.
+- A Rust panic MUST NOT cross into C; it becomes an error code. Nothing the
+  other end does may raise a signal in the program.
+- Everything else is an opaque pointer with one matching `_free`. Freeing the
+  node ends all of its networks; the other handles stay valid, and say so.
+- About 30 functions. What `cxn expose` and `cxn map` do isn't among them: a
+  program that links the library doesn't need it. The header is generated from
+  the code, and a test compares the two.
+- It's tested by a C program, under AddressSanitizer, and from Python.
 
 Linking it counts as linking `cxn`, so the license in §13 applies. A program
 that can't accept that still has `cxn map`.
@@ -798,8 +814,9 @@ Each step is useful if the next one never happens.
    repeat, alter and redirect them, members who flood, and programs that only
    know UDP. Done when a real game is playable over it on a LAN and across the
    internet.
-6. **C library** (§9.1). It wraps the API as it is after step 3, so it can come
-   any time after that.
+6. **C library. Built** (§9.1), in `crates/cxn-ffi`. Tested by a C program that
+   uses every function, also wrongly, and under AddressSanitizer, and from
+   Python. Done when somebody has used it in a program of their own.
 7. **Several hops.** Only if real networks outgrow one host. Routing among
    people who don't trust each other is a research problem, so not a promise.
 
