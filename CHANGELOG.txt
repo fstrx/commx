@@ -29,6 +29,10 @@ Unreleased
     put its temporary profile back after it was deleted. All of the browser is
     stopped now, and cxn checks that the profile stays gone.
 
+  - Android: an invite or message you copy is taken off the clipboard after 60
+    s, as the desktop client does with invites. If you're in another app by
+    then, it happens when you come back.
+
   - Updated curve25519-dalek to 4.1.4 (RUSTSEC-2026-0620). The bug needs a build
     with a nightly compiler, which ours aren't.
 

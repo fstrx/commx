@@ -135,7 +135,7 @@ A daemon crash is a denial of service against every room on that node, since the
 - **Deleting is a request.** `/delete`, `/edit` and disappearing messages work on honest clients. A modified one keeps everything.
 - **Bans are only as strong as the door.** A new alias is free. Combine `/ban` with `/room lock` or `--approve`.
 - **The screen lock hides, it doesn't encrypt.** `/hide` asks for a PIN before showing content again. The daemon still has the keys, and anyone who can run programs as you can ask it.
-- **The clipboard** is cleared 60 s after copying from commx where the terminal allows it. A clipboard manager may have kept a copy.
+- **The clipboard** is cleared 60 s after copying from commx where the terminal allows it. A clipboard manager may have kept a copy. The Android app clears it after 60 s too, if it still holds what commx put there; but Android shows the clipboard only to the app in front, so if you switched to another app, that happens when you come back to commx.
 - **Dropped messages are flagged, not prevented.** A host can discard a member's valid message, file or call. The author gets a warning when it hasn't come back within 10 s; other members see nothing, and the host's own rate limit (5/s, burst 20) looks the same. An honest host says why it refuses a message.
 - **Voice frames aren't signed per sender.** They're authenticated as "someone holding the call key". A malicious participant, or the host, could inject audio attributed to someone else. Chat messages and files *are* signed. Per-frame signatures would roughly double call bandwidth.
 - **UDP fast path (direct mode only).**

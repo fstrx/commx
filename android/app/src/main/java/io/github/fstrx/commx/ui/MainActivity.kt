@@ -9,7 +9,10 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.PersistableBundle
+import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.view.WindowManager
@@ -20,6 +23,16 @@ import io.github.fstrx.commx.Commx
 import io.github.fstrx.commx.CommxService
 import io.github.fstrx.commx.NativeBridge
 import io.github.fstrx.commx.inviteIn
+
+/** How long something copied here stays on the clipboard, like in the desktop client. */
+private const val CLIPBOARD_MS = 60_000L
+
+/** What we last put on the clipboard. Outlives the screen, which Android may rebuild any time. */
+private object Copied {
+    var label = ""
+    var text: String? = null
+    var until = 0L
+}
 
 class MainActivity : ComponentActivity() {
     private var onMicResult: ((Boolean) -> Unit)? = null
@@ -112,6 +125,30 @@ class MainActivity : ComponentActivity() {
             clip.description.extras = PersistableBundle().apply { putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true) }
         }
         (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(clip)
+        Copied.label = label
+        Copied.text = text
+        Copied.until = SystemClock.elapsedRealtime() + CLIPBOARD_MS
+        Handler(Looper.getMainLooper()).postDelayed(::wipeCopied, CLIPBOARD_MS)
+    }
+
+    /**
+     * Clear the clipboard if it's time and it still holds what we put there. Android shows it only
+     * to the app in front, so if that isn't us, it waits until we are.
+     */
+    private fun wipeCopied() {
+        val text = Copied.text ?: return
+        if (SystemClock.elapsedRealtime() < Copied.until || !hasWindowFocus()) return
+        Copied.text = null
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        // The label first: Android tells the user when an app reads what another one copied.
+        if (cm.primaryClipDescription?.label?.toString() != Copied.label) return
+        if (cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString() != text) return
+        if (Build.VERSION.SDK_INT >= 28) cm.clearPrimaryClip() else cm.setPrimaryClip(ClipData.newPlainText("", ""))
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) wipeCopied()
     }
 
     private fun pasteText(): String? {
