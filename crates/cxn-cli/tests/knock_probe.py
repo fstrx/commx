@@ -4,26 +4,54 @@
     python3 knock_probe.py      on both, at about the same time
 
 Each prints a code. Paste it into the other one. It takes up to five minutes,
-or two with --udp or --whisper, which try less.
+or two with --udp, --whisper or --ipv4, which try less.
+
+Both go by the clock, so it has to be right to within a second on both. If it
+isn't and you know by how much: --clock SECONDS is added to this machine's.
+
+    --ipv4 HOST   over IPv4 and UDP. A machine can't know its own IPv4 address
+                  outside, so this asks a STUN server, which then knows it too:
+                  --ipv4 stun.cloudflare.com
 Needs Python 3.8 and nothing else, not even cxn.
 
 The code has this machine's IPv6 address in it, so send it privately. What's
 printed at the end has no addresses in it.
 """
 
+import argparse
 import base64
 import errno
 import ipaddress
 import json
+import os
 import platform
 import random
 import select
 import socket
+import struct
+import subprocess
 import sys
 import threading
 import time
 
 ROUNDS = 4
+clock_off = 0.0
+
+
+def now():
+    return time.time() + clock_off
+
+
+def in_step():
+    """Does the system know that its clock is right? None if it doesn't say."""
+    try:
+        out = subprocess.run(["timedatectl", "show", "-p", "NTPSynchronized", "--value"],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5)
+        return {b"yes": True, b"no": False}.get(out.stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
 report = {}
 errors = {}
 
@@ -41,6 +69,43 @@ def our_ip():
         sys.exit("This machine has IPv6, but no public address: that's why. "
                  "Please report this line.")
     return ip
+
+
+class Outside:
+    """An IPv4 UDP socket, and where others see it."""
+
+    def __init__(self, server):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(("0.0.0.0", 0))
+        self.server = socket.getaddrinfo(server, 3478, socket.AF_INET, socket.SOCK_DGRAM)[0][4]
+        self.at = self.ask()
+        self.stop = threading.Event()
+        threading.Thread(target=self.keep, daemon=True).start()
+
+    def send(self):
+        self.sock.sendto(struct.pack(">HHI", 1, 0, 0x2112A442) + os.urandom(12), self.server)
+
+    def ask(self):
+        self.sock.settimeout(1)
+        for _ in range(5):
+            self.send()
+            try:
+                data, who = self.sock.recvfrom(1000)
+            except socket.timeout:
+                continue
+            i = 20
+            while who == self.server and i + 4 <= len(data):
+                kind, size = struct.unpack(">HH", data[i:i + 4])
+                if kind == 0x20 and data[i + 5] == 1:
+                    port, ip = struct.unpack(">HI", data[i + 6:i + 12])
+                    return (socket.inet_ntoa(struct.pack(">I", ip ^ 0x2112A442)), port ^ 0x2112)
+                i += 4 + size + -size % 4
+        sys.exit("The STUN server doesn't answer. Please report this line.")
+
+    def keep(self):
+        """Routers forget."""
+        while not self.stop.wait(10):
+            self.send()
 
 
 def udp(ip, port=0):
@@ -87,14 +152,21 @@ def trouble(what, e):
     seen[name] = seen.get(name, 0) + 1
 
 
+def heard_within(sock, secs):
+    """Anything there after `secs`? Always takes that long: two that answer each
+    other at once would flood the line."""
+    time.sleep(secs)
+    return select.select([sock], [], [], 0)[0]
+
+
 def beat(sock, to, hear, until, what):
     """Send now and then, and see whether anything comes in at `hear`."""
-    while time.time() < until:
+    while now() < until:
         try:
             sock.sendto(b"probe", to)
         except OSError as e:
             trouble(what, e)
-        if select.select([hear], [], [], 0.2)[0]:
+        if heard_within(hear, 0.2):
             try:
                 data, who = hear.recvfrom(100)
                 if data == b"probe" and who[0] == to[0]:
@@ -107,13 +179,13 @@ def seen(sock, to, until):
     """Like `beat`, but also answers to wherever the other one's packets really
     come from: something on the way may change their port."""
     froms = set()
-    while time.time() < until:
+    while now() < until:
         for data, where in [(b"named", to)] + [(b"seen", f) for f in froms]:
             try:
                 sock.sendto(data, where)
             except OSError as e:
                 trouble("UDP, sending", e)
-        if select.select([sock], [], [], 0.2)[0]:
+        if heard_within(sock, 0.2):
             try:
                 data, who = sock.recvfrom(100)
             except OSError:
@@ -141,14 +213,14 @@ def hops(s, n):
 
 def whisper_udp(sock, to, until, whisper, what):
     n, heard, normal = 0, False, sock.getsockopt(socket.IPPROTO_IPV6, socket.IPV6_UNICAST_HOPS)
-    while time.time() < until:
+    while now() < until:
         n += 1
         try:
             hops(sock, HOPS[n % len(HOPS)] if whisper and not heard else normal)
             sock.sendto(b"both" if heard else b"one", to)
         except OSError as e:
             trouble(what, e)
-        if select.select([sock], [], [], 0.2)[0]:
+        if heard_within(sock, 0.2):
             try:
                 data, who = sock.recvfrom(100)
             except OSError:
@@ -161,7 +233,7 @@ def whisper_udp(sock, to, until, whisper, what):
 
 def whisper_tcp(ip, port, to, until, whisper, what):
     n = 0
-    while time.time() < until and what not in report:
+    while now() < until and what not in report:
         n += 1
         s = tcp(ip, port)
         try:
@@ -196,17 +268,17 @@ def whispers(start, ip, them, mine, ours, ports, first):
     for turn in (0, 1):
         we = (turn == 0) == first
         who = "we whisper" if we else "they whisper"
-        time.sleep(max(0, start + 28 * turn - time.time()))
+        time.sleep(max(0, start + 28 * turn - now()))
         u, t = ("u-open", "t-both") if turn == 0 else ("u-both", "t-long")
         whisper_udp(mine[u], (them, ports[u]), start + 28 * turn + 10, we, "UDP, " + who)
         if mine[t].fileno() != -1:
             mine[t].close()
-        time.sleep(max(0, start + 28 * turn + 12 - time.time()))
+        time.sleep(max(0, start + 28 * turn + 12 - now()))
         whisper_tcp(ip, ours[t], (them, ports[t]), start + 28 * turn + 26, we, "TCP, " + who)
 
 
 def call(ip, to, until, what):
-    while time.time() < until and what + ", out" not in report:
+    while now() < until and what + ", out" not in report:
         s = tcp(ip)
         s.settimeout(3)
         try:
@@ -221,7 +293,7 @@ def call(ip, to, until, what):
 
 def answer(listener, them, until, what):
     listener.settimeout(0.3)
-    while time.time() < until:
+    while now() < until:
         try:
             s, who = listener.accept()
         except OSError:
@@ -232,11 +304,11 @@ def answer(listener, them, until, what):
 
 def knock(ip, port, to, until, what, patience):
     """What cxn does: connect, and listen for a moment, from the same port."""
-    while time.time() < until and what not in report:
+    while now() < until and what not in report:
         s = None
         try:
             s = tcp(ip, port)
-            s.settimeout(min(patience, max(0.1, until - time.time())))
+            s.settimeout(min(patience, max(0.1, until - now())))
             s.connect(to)
             if shake(s, b"probe"):
                 return worked(what)
@@ -260,7 +332,7 @@ def knock(ip, port, to, until, what, patience):
 
 def one_round(start, ip, mine, them, ports):
     at = lambda name: (them, ports[name])
-    wait = lambda t: time.sleep(max(0, start + t - time.time()))
+    wait = lambda t: time.sleep(max(0, start + t - now()))
     wait(0)
     beat(mine["u-both"], at("u-open"), mine["u-open"], start + 6, "UDP, uninvited")
     beat(mine["u-both"], at("u-both"), mine["u-both"], start + 14, "UDP, both at once")
@@ -284,36 +356,58 @@ def one_round(start, ip, mine, them, ports):
 
 
 def main():
-    whisper = "--whisper" in sys.argv[1:]
-    less = "--udp" in sys.argv[1:] or whisper
-    ip = our_ip()
-    mine = {n: (udp if n[0] == "u" else tcp)(ip)
+    global clock_off
+    p = argparse.ArgumentParser(description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--udp", action="store_true")
+    p.add_argument("--whisper", action="store_true")
+    p.add_argument("--ipv4", metavar="HOST")
+    p.add_argument("--clock", type=float, metavar="SECONDS")
+    args = p.parse_args()
+    whisper, less = args.whisper, args.udp or args.whisper or args.ipv4
+    if args.clock is not None:
+        clock_off = args.clock
+    elif in_step() is False:
+        sys.exit("This machine's clock isn't synchronized, and the probe goes by it. "
+                 "`sudo timedatectl set-ntp true` turns that on.")
+    outside = Outside(args.ipv4) if args.ipv4 else None
+    ip = outside.at[0] if outside else our_ip()
+    mine = {"u-both": outside.sock} if outside else {n: (udp if n[0] == "u" else tcp)(ip)
             for n in ("u-open", "u-both", "t-open", "t-both", "t-long")}
-    mine["t-open"].listen(8)
+    if not outside:
+        mine["t-open"].listen(8)
     ours = {n: s.getsockname()[1] for n, s in mine.items()}
+    if outside:
+        ours["u-both"] = outside.at[1]
     print("\nPaste this into the other one:\n")
-    print(base64.b64encode(json.dumps([ip, ours, time.time()]).encode()).decode() + "\n")
+    print(base64.b64encode(json.dumps([ip, ours, now()]).encode()).decode() + "\n")
     while True:
         try:
-            them, ports, _ = json.loads(base64.b64decode(input("Its code: ").strip()))
+            them, ports, their_time = json.loads(base64.b64decode(input("Its code: ").strip()))
             break
         except ValueError:
             print("That's not one. Once more.")
-    net = lambda a: ipaddress.ip_network(a + "/64", strict=False)
+    if their_time > now() + 2:
+        sys.exit(f"The two clocks are at least {their_time - now():.0f} s apart, "
+                 "so this would tell nothing.")
+    net = lambda a: ipaddress.ip_network(a + ("/32" if outside else "/64"), strict=False)
     same = net(ip) == net(them)
     if ports == ours:
         sys.exit("That's this machine's own code.")
     # Both go by the clock, so nobody has to press anything at the same time.
-    start = (int(time.time() + 3) // 60 + 1) * 60
+    start = (int(now() + 3) // 60 + 1) * 60
     rounds = 2 if less else ROUNDS
     for n in range(rounds):
-        print(f"round {n + 1} of {rounds}, at {time.strftime('%H:%M', time.localtime(start + 60 * n))}"
-              ", takes a minute ...", flush=True)
+        at = time.strftime("%H:%M", time.localtime(start + 60 * n - clock_off))
+        print(f"round {n + 1} of {rounds}, at {at}, takes a minute ...", flush=True)
         if whisper:
-            whispers(start + 60 * n, ip, them, mine, ours, ports, (ip, ours["u-open"]) < (them, ports["u-open"]))
+            first = (ip, ours["u-open"]) < (them, ports["u-open"])
+            whispers(start + 60 * n, ip, them, mine, ours, ports, first)
             continue
         if less:
-            time.sleep(max(0, start + 60 * n - time.time()))
+            time.sleep(max(0, start + 60 * n - now()))
+            if outside:
+                outside.stop.set()
             seen(mine["u-both"], (them, ports["u-both"]), start + 60 * n + 30)
             continue
         one_round(start + 60 * n, ip, mine, them, ports)
