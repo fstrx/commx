@@ -383,7 +383,8 @@ def alice(cxn, args):
     # What was cut starts over Tor again.
     slow = cxn.tor
     if not args.no_break:
-        say("\nNow cut this machine's network (Wi-Fi off), count to ten, and turn it on again.")
+        say("\nNow cut the network of this machine, Alice's, not Bob's: Wi-Fi off, count to ten, "
+            "and on again.")
         input("Press Enter once it's back on. ")
 
         def again():
