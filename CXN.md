@@ -404,6 +404,30 @@ It can't help behind a provider that puts many customers behind one IPv4 address
 (CGNAT). The router's own address gives that away, and the node says so. What's
 left then is IPv6 or Tor.
 
+### 5.8 Reaching the host by knocking
+
+A host whom nobody can reach, and whose router opens no port, can still be
+reached over Tor. That's slow, so Tor is only used to meet: with `--show-ip`,
+the host and a member knock (§5.6), and what they send each other takes the
+direct link that comes of it. Nobody else is needed, and nothing is asked of a
+server.
+
+- It's off unless asked for, on both ends, for each network. It gives away what
+  Tor is there to hide: each of the two learns the other's IP address, and that
+  it belongs to this onion service. Members who don't allow it keep going over
+  Tor, and learn nobody's address.
+- In a network over Tor, an end MUST NOT set `KNOCKS` in its `Hello` unless its
+  user allowed this. So neither end ever says where it is to one that doesn't
+  want to be found. After a change, new streams get new tunnels.
+- Between the host and a member, `Reach` has no addresses: they're connected
+  over Tor already. A `ticket` from there is good for the knock alone. The host
+  MUST refuse it at its onion service.
+- Between two other members, knocking comes first, and an onion service (§5.5)
+  if nothing came of it within 15 s.
+- Only IPv6, since over Tor nobody can tell a node its IPv4 address (§5.6).
+- Joining, the member list, credit and signs of life stay on the link over Tor.
+  If that one ends, the direct link has no more rights than any other (§5.5).
+
 ## 6. Streams
 
 Inside a tunnel, each Noise message holds one of:
@@ -774,7 +798,7 @@ and not require callers to implement traits.
 |---|---|---|
 | Someone on the network path | see that a node talks to the host, sizes (padded) and times | read anything, or tell cxn from commx |
 | The host | see which members talk and, unless they have a direct link, how much, when, and how urgent their datagrams are; refuse to carry it; drop datagrams | read or change a tunnel, pose as a key you know, or lie about names to someone who then talks to an honest member |
-| A member | reach what others exposed to them; attack those programs; with a direct link, learn your IP address (not over Tor), and be the one who sees when you talk | reach anything else, or learn that it exists |
+| A member | reach what others exposed to them; attack those programs; with a direct link, learn your IP address (not over Tor, unless you use `--show-ip`), and be the one who sees when you talk | reach anything else, or learn that it exists |
 | A removed member | keep what they already received | open or keep tunnels: they end with the membership |
 | A member's website, in the locked browser | talk to its own server and other cxn sites | reach the viewer's machine, LAN or the internet |
 | A website in your normal browser | try to send requests to the local ports | get an answer from the browser's proxy (§8.1) or SOCKS5; what you `cxn map` is an ordinary local port to it |
@@ -783,6 +807,11 @@ and not require callers to implement traits.
 - **Over Tor**, members and host don't learn each other's IP address. The
   programs you use may still give you away: a browser has a fingerprint, and
   a git commit has your name in it.
+- **`--show-ip`** gives up what Tor hides, towards every member who uses it too.
+  They learn that you, at your IP address, are in this network, and if you host
+  it, that its onion service is yours. One who lies about their own address
+  still learns yours. Someone who watches your line sees that you talk to them.
+  Use it to get through routers, not to hide.
 - **Direct links over Tor** mean that every member who uses them runs an onion
   service for as long as the network lasts. Whoever got its address can tell
   whether it's still up, also after being removed, and an onion service is
@@ -811,7 +840,7 @@ and not require callers to implement traits.
 | datagrams waiting for a link that's busy | 512, the oldest goes first |
 | tunnel without streams or datagrams | closed after 5 min |
 | stream waiting for `Accept` | 10 s (60 s over Tor) |
-| direct link, to connect | 5 s each way (120 s over Tor) |
+| direct link, to connect | 5 s each way (120 s over Tor, 15 s for knocking) |
 
 These are first guesses, except the credit. It caps speed at about 200 KiB
 per round trip to the host. Measured on one machine, with the distance

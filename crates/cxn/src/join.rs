@@ -150,6 +150,7 @@ async fn greet<A: App>(
                 ticket,
                 Conn { reader, writer, handshake_hash, secret },
                 None,
+                false,
             )
             .await;
             if let Err(mut writer) = res {

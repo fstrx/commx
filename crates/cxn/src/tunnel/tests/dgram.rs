@@ -174,7 +174,7 @@ async fn udp_node() -> Program {
     }
 }
 
-async fn join(a: &Program, id: &RoomId, name: &str, p: &Program) {
+pub(super) async fn join(a: &Program, id: &RoomId, name: &str, p: &Program) {
     let code = lock(a).node.make_invite(id, None, None).unwrap();
     let me = Arc::new(Identity::generate(name));
     crate::join::join(p, me, Invite::decode(&code).unwrap(), None, || ()).await.unwrap();
@@ -505,10 +505,7 @@ async fn an_old_tunnel_is_replaced_without_a_gap() {
     let ends =
         || lock(&b).node.network(&id).unwrap().tunnels.ends.keys().copied().collect::<Vec<_>>();
     let before = ends();
-    lock(&b).node.network(&id).unwrap().tunnels.ends[&before[0]]
-        .mux
-        .aged
-        .store(true, Ordering::Relaxed);
+    lock(&b).node.network(&id).unwrap().tunnels.ends[&before[0]].mux.retire();
     let start = Instant::now();
     send(&b, &id, &c, 5, b"at once").await.unwrap();
     assert!(start.elapsed() < Duration::from_millis(20));

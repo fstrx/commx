@@ -263,7 +263,7 @@ async fn two_whom_nobody_can_reach_meet_halfway() {
 
 /// A place to knock from, and one's address there.
 fn spot(p: &Program) -> (Vec<Spot>, SocketAddr) {
-    let spots = lock(p).node.transport.spots(None);
+    let spots = lock(p).node.transport.spots(None, false);
     let at = spots[0].seen;
     (spots, at)
 }
@@ -276,7 +276,7 @@ async fn two_who_knock_never_miss_each_other() {
     }
     let tcp = Transport::tcp("127.0.0.1:1".into());
     let all = (0..50).map(|i| {
-        let [a, b] = [0, 1].map(|_| tcp.spots(None).remove(0));
+        let [a, b] = [0, 1].map(|_| tcp.spots(None, false).remove(0));
         let (at_a, at_b) = (a.seen, b.seen);
         tokio::spawn(async move {
             // One is later than the other, by up to half a second.
@@ -356,11 +356,217 @@ fn knocks_only_go_where_everyone_could_go() {
         ("[fd00::1]:80", false),
         ("93.184.216.34:0", false),
     ] {
-        assert_eq!(direct::may_knock(&tcp, &at.parse().unwrap()), good, "{at}");
+        assert_eq!(direct::may_knock(&tcp, &at.parse().unwrap(), false), good, "{at}");
     }
     let tor = Transport::tor();
-    assert!(tor.spots(Some([93, 184, 216, 34].into())).is_empty());
-    assert!(!direct::may_knock(&tor, &"93.184.216.34:80".parse().unwrap()));
+    assert!(tor.spots(Some([93, 184, 216, 34].into()), false).is_empty());
+    assert!(!direct::may_knock(&tor, &"93.184.216.34:80".parse().unwrap(), false));
+}
+
+/// The way to someone in a network over Tor. Here that's only a word: tests
+/// have no Tor, and whatever isn't a knock stands in for an onion service.
+struct OverTor {
+    a: Program,
+    b: Program,
+    id: RoomId,
+}
+
+impl OverTor {
+    /// alice hosts, bob is in. Who may show their address?
+    async fn new(alice: bool, bob: bool) -> Self {
+        let (a, b) = (node(true).await, node(true).await);
+        let id = found(&a, false);
+        super::dgram::join(&a, &id, "bob", &b).await;
+        for (p, show) in [(&a, alice), (&b, bob)] {
+            over_tor(p, &id);
+            lock(p).node.show_ip(&id, show);
+        }
+        Self { a, b, id }
+    }
+
+    /// Bob's first stream, which is too early for anything but Tor.
+    async fn first(&self) {
+        echo(listen(&self.a, &self.id, 5));
+        assert_eq!(there_and_back(self.stream(5).await, b"hi").await.unwrap(), b"hi");
+    }
+
+    async fn stream(&self, port: u16) -> Stream {
+        connect(&self.b, &self.id, &me(&self.a, &self.id), port).await.unwrap()
+    }
+
+    fn shown(&self) -> [bool; 2] {
+        [(&self.a, &self.b), (&self.b, &self.a)].map(|(p, o)| {
+            let who = me(o, &self.id);
+            lock(p).node.network(&self.id).is_some_and(|n| n.is_shown(&who) && n.is_direct(&who))
+        })
+    }
+}
+
+fn over_tor(p: &Program, id: &RoomId) {
+    let mut p = lock(p);
+    let net = p.node.network_mut(id).unwrap();
+    net.over_tor = true;
+    net.tunnels.direct = true;
+}
+
+async fn before_long(what: impl Fn() -> bool) -> bool {
+    for _ in 0..100 {
+        if what() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
+#[tokio::test]
+async fn over_tor_the_host_can_be_met_by_knocking() {
+    let t = OverTor::new(true, true).await;
+    t.first().await;
+    assert!(before_long(|| t.shown() == [true; 2]).await);
+    // New streams take it, from either end.
+    let on = |p: &Program, o: &Program| {
+        let mut p = lock(p);
+        let net = p.node.network_mut(&t.id).unwrap();
+        let who = me(o, &t.id);
+        net.ends_with(&who).filter(|e| e.shown()).map(|e| e.mux.streams()).sum::<usize>()
+    };
+    let before = on(&t.b, &t.a);
+    let s = t.stream(5).await;
+    assert_eq!(on(&t.b, &t.a), before + 1);
+    assert_eq!(there_and_back(s, b"hi").await.unwrap(), b"hi");
+    let mut l = listen(&t.b, &t.id, 6);
+    let bob = me(&t.b, &t.id);
+    let (s, r) = tokio::join!(connect(&t.a, &t.id, &bob, 6), l.accept());
+    let (mut s, _r) = (s.unwrap(), r.unwrap());
+    assert_eq!(on(&t.a, &t.b), 1);
+    // Whoever takes it back cuts it, and Tor is still there.
+    lock(&t.b).node.show_ip(&t.id, false);
+    broken(&mut s).await;
+    assert!(before_long(|| t.shown() == [false; 2]).await);
+    assert_eq!(there_and_back(t.stream(5).await, b"hi").await.unwrap(), b"hi");
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(t.shown(), [false; 2]);
+    // And if they change their mind once more, it's soon back.
+    lock(&t.b).node.show_ip(&t.id, true);
+    t.stream(5).await;
+    assert!(before_long(|| t.shown() == [true; 2]).await);
+}
+
+#[tokio::test]
+async fn over_tor_nobody_knocks_unless_both_allow_it() {
+    for (alice, bob) in [(true, false), (false, true), (false, false)] {
+        let t = OverTor::new(alice, bob).await;
+        t.first().await;
+        for (p, o) in [(&t.a, &t.b), (&t.b, &t.a)] {
+            let who = me(o, &t.id);
+            let mut p = lock(p);
+            let net = p.node.network_mut(&t.id).unwrap();
+            let muxes: Vec<_> = net.ends_with(&who).map(|e| e.mux.clone()).collect();
+            assert!(!muxes.is_empty() && muxes.iter().all(|m| !direct::knocks(m)));
+        }
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert_eq!(t.shown(), [false; 2], "{alice} {bob}");
+        assert!(lock(&t.a).node.tickets.is_empty() && lock(&t.b).node.tickets.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn members_over_tor_knock_first_and_have_onions_to_fall_back_on() {
+    // Both could be reached "over Tor".
+    let t = Town::made([true; 2], false, 0, false, KNOCKS).await;
+    [&t.a, &t.b, &t.c].into_iter().for_each(|p| over_tor(p, &t.id));
+    lock(&t.b).node.show_ip(&t.id, true);
+    lock(&t.c).node.show_ip(&t.id, true);
+    echo(listen(&t.c, &t.id, 5));
+    t.to_carol(5).await.unwrap();
+    assert!(before_long(|| t.direct()).await);
+    assert_eq!(t.taken(), [0, 0]);
+    let shown =
+        |p: &Program, o: &Program| lock(p).node.network(&t.id).unwrap().is_shown(&me(o, &t.id));
+    assert!(shown(&t.b, &t.c) && shown(&t.c, &t.b));
+
+    // Carol doesn't want to be seen: then it's an onion service.
+    lock(&t.c).node.show_ip(&t.id, false);
+    assert!(before_long(|| !shown(&t.b, &t.c) && !shown(&t.c, &t.b)).await);
+    t.to_carol(5).await.unwrap();
+    assert!(before_long(|| t.direct()).await);
+    assert!(!shown(&t.b, &t.c) && !shown(&t.c, &t.b));
+    assert_eq!(t.taken(), [0, 1]);
+}
+
+#[tokio::test]
+async fn a_change_of_mind_counts_at_once() {
+    // A tunnel from before it was allowed doesn't stand in the way.
+    let t = OverTor::new(true, false).await;
+    t.first().await;
+    lock(&t.b).node.show_ip(&t.id, true);
+    assert_eq!(there_and_back(t.stream(5).await, b"hi").await.unwrap(), b"hi");
+    assert!(before_long(|| t.shown() == [true; 2]).await);
+
+    // And a knock under way when it's taken back comes to nothing.
+    let t = Town::made([true; 2], false, 0, false, KNOCKS).await;
+    let carol = me(&t.c, &t.id);
+    let takes = |knocked| lock(&t.b).node.network(&t.id).unwrap().takes_direct(&carol, knocked);
+    assert!(takes(true));
+    over_tor(&t.b, &t.id);
+    assert!(!takes(true) && takes(false));
+    lock(&t.b).node.show_ip(&t.id, true);
+    assert!(takes(true));
+    lock(&t.b).node.show_ip(&t.id, false);
+    assert!(!takes(true) && takes(false));
+}
+
+#[tokio::test]
+async fn without_tor_the_way_to_the_host_is_the_direct_one() {
+    let (a, b) = (node(true).await, node(true).await);
+    let id = found(&a, false);
+    super::dgram::join(&a, &id, "bob", &b).await;
+    [&a, &b].into_iter().for_each(|p| lock(p).node.allow_direct(&id, true));
+    lock(&b).node.show_ip(&id, true);
+    echo(listen(&a, &id, 5));
+    let s = connect(&b, &id, &me(&a, &id), 5).await.unwrap();
+    assert_eq!(there_and_back(s, b"hi").await.unwrap(), b"hi");
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    for (p, o) in [(&a, &b), (&b, &a)] {
+        let who = me(o, &id);
+        let p = lock(p);
+        let net = p.node.network(&id).unwrap();
+        assert!(net.is_direct(&who) && !net.ip_shown());
+        assert!(net.ends_with(&who).count() == 1 && !net.ends_with(&who).any(|e| e.direct()));
+    }
+}
+
+/// The host's door is for joining. A ticket for the knock is no good there.
+#[tokio::test]
+async fn a_ticket_from_the_host_is_no_good_at_its_door() {
+    let t = OverTor::new(true, true).await;
+    let ticket = [7; 16];
+    let bob = me(&t.b, &t.id);
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    lock(&t.a).node.tickets.insert(ticket, direct::Ticket::new(t.id, bob, until));
+    let (at, transport) = {
+        let p = lock(&t.a);
+        (p.node.transport.advertised(), p.node.transport.clone())
+    };
+    let mut conn = transport.dial(&at, None).await.unwrap();
+    conn.writer.send(&WireMsg::DirectHello { ticket }).await.unwrap();
+    assert!(denied(&mut conn).await);
+}
+
+#[test]
+fn with_tor_knocking_takes_permission_and_a_public_address() {
+    let tor = Transport::tor();
+    assert!(tor.spots(None, false).is_empty());
+    let seen: Vec<_> = tor.spots(None, true).iter().map(|s| s.seen.ip()).collect();
+    assert!(seen.iter().all(|ip| ip.is_ipv6() && crate::router::is_public(*ip)), "{seen:?}");
+    let knock = |a: &str| direct::may_knock(&tor, &a.parse().unwrap(), true);
+    assert!(knock("[2a00:1450:4001:801::200e]:443"));
+    for a in ["127.0.0.1:80", "[::1]:80", "192.168.1.1:80", "[fe80::1]:80", "[fd00::1]:80"] {
+        assert!(!knock(a), "{a}");
+    }
+    // What's named as an address is still only an onion service.
+    assert!(!direct::may_dial(&tor, "[2a00:1450:4001:801::200e]:443"));
 }
 
 #[tokio::test]
@@ -609,8 +815,8 @@ fn a_member_can_not_send_us_just_anywhere() {
     let any = "[::]:4790".parse().unwrap();
     let offline = Transport::tcp("127.0.0.1:4790".into()).listening_at(any);
     assert!(!direct::may_dial(&offline, "127.0.0.1:80"));
-    assert!(!direct::may_knock(&offline, &"127.0.0.1:80".parse().unwrap()));
-    assert!(offline.spots(None).iter().all(|s| !s.seen.ip().is_loopback()));
+    assert!(!direct::may_knock(&offline, &"127.0.0.1:80".parse().unwrap(), false));
+    assert!(offline.spots(None, false).iter().all(|s| !s.seen.ip().is_loopback()));
     let here = "127.0.0.1:4790".parse().unwrap();
     let here = Transport::tcp("127.0.0.1:4790".into()).listening_at(here);
     assert!(direct::may_dial(&here, "127.0.0.1:80"));
@@ -673,7 +879,7 @@ async fn the_wrong_machine_at_a_private_address_is_passed_over() {
         let mut p = lock(&t.b);
         p.node.allow_direct(&t.id, true);
         // So that bob's node doesn't ask by itself.
-        assert!(p.node.network_mut(&t.id).unwrap().ask_direct(&mux.who).is_some());
+        assert!(p.node.network_mut(&t.id).unwrap().ask_direct(&mux).is_some());
     }
     // Somebody else's cxn answers there, and sooner.
     let other = lock(&node(true).await).node.transport.advertised();

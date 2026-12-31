@@ -341,6 +341,12 @@ impl Node {
         self.0.transport.label()
     }
 
+    /// Does everything here go over Tor, except for what [`Net::show_ip`]
+    /// allows?
+    pub fn over_tor(&self) -> bool {
+        self.0.transport.is_tor()
+    }
+
     /// Ask the router to let people from the internet in, for the networks we
     /// host, and keep it that way until this node is closed. Invites made
     /// from then on have the address, so whoever sees one learns it.
@@ -544,6 +550,8 @@ pub struct Member {
     /// What we send each other doesn't go through the host right now; see
     /// [`Net::allow_direct`].
     pub direct: bool,
+    /// The same outside Tor, though this node uses Tor; see [`Net::show_ip`].
+    pub shown: bool,
 }
 
 /// A port another member lets us use.
@@ -669,6 +677,7 @@ impl Net {
                 confirmed_by: n.confirmed_by(&m.id.sign_pk),
                 verified: verified.is_some_and(|v| v.contains(&m.id.sign_pk)),
                 direct: n.is_direct(&m.id.sign_pk),
+                shown: n.is_shown(&m.id.sign_pk),
             };
             n.members().iter().map(one).collect::<Vec<_>>()
         });
@@ -685,6 +694,27 @@ impl Net {
     /// open on them.
     pub fn allow_direct(&self, yes: bool) {
         lock(&self.node.0.shared).node.allow_direct(&self.id, yes);
+    }
+
+    /// Over Tor only: let members who allow the same learn your IP address, the
+    /// host included, and learn theirs. Then streams and datagrams to them can
+    /// go straight there, much faster, and even to a host whom nobody could
+    /// reach without Tor: both ends connect to each other at the same moment.
+    /// It takes a public IPv6 address on both sides; false if there's none here
+    /// right now. Joining, and everything else, stays on Tor.
+    ///
+    /// Without Tor it's an error, since [`Self::allow_direct`] is all it takes.
+    pub fn show_ip(&self, yes: bool) -> Result<bool> {
+        if !self.node.over_tor() {
+            bail!("this node doesn't use Tor, so direct links are all it takes");
+        }
+        let mut app = lock(&self.node.0.shared);
+        app.node.show_ip(&self.id, yes);
+        Ok(app.node.transport.can_show_ip())
+    }
+
+    pub fn ip_shown(&self) -> bool {
+        self.view(|n| n.ip_shown()).unwrap_or(false)
     }
 
     pub fn direct_allowed(&self) -> bool {

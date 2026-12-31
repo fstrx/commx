@@ -486,7 +486,7 @@ impl Network {
         }
         let (who, tunnel) = at;
         match &e.way {
-            Way::Direct { queue, udp } => match udp.as_ref().filter(|u| u.fresh()) {
+            Way::Direct { queue, udp, .. } => match udp.as_ref().filter(|u| u.fresh()) {
                 Some(u) => u.send_dgram(tunnel, [0; 32], life, data),
                 None => {
                     let (room_id, peer) = ([0; 16], [0; 32]);

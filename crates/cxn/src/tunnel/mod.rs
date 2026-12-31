@@ -222,12 +222,18 @@ enum Way {
         /// For datagrams, if UDP doesn't get through.
         queue: dgram::Queue,
         udp: Option<Box<UdpPath>>,
+        /// Outside Tor, though the network is over Tor.
+        shown: bool,
     },
 }
 
 impl EndHandle {
     fn direct(&self) -> bool {
         matches!(self.way, Way::Direct { .. })
+    }
+
+    fn shown(&self) -> bool {
+        matches!(self.way, Way::Direct { shown: true, .. })
     }
 
     fn inbox(&self) -> Option<mpsc::Sender<In>> {
@@ -254,6 +260,8 @@ pub(crate) struct Tunnels {
     confirmed: HashMap<[u8; 32], u64>,
     /// Direct links wanted, if the other member does too.
     direct: bool,
+    /// Over Tor: also ones that aren't, which show our IP address.
+    show_ip: bool,
     talks: HashMap<[u8; 32], direct::Talk>,
     /// Our IPv4 address outside, as the host sees it.
     pub seen_at: Option<std::net::Ipv4Addr>,
@@ -277,6 +285,7 @@ impl Tunnels {
             joined: HashMap::new(),
             confirmed: HashMap::new(),
             direct: over_tor,
+            show_ip: false,
             talks: HashMap::new(),
             seen_at: None,
             dgrams_out: Bucket::new(dgram::RATE, dgram::BURST),
@@ -629,7 +638,10 @@ impl Network {
                 // A direct link doesn't need ours to the host. If that's gone
                 // for good, the network ends, and this with it.
                 let fine = if e.direct() {
-                    self.moved.is_none() && self.tunnels.direct && self.is_member(who)
+                    self.moved.is_none()
+                        && self.tunnels.direct
+                        && (!e.shown() || self.tunnels.show_ip)
+                        && self.is_member(who)
                 } else {
                     up(self, who, &e.lane)
                 };
@@ -699,10 +711,10 @@ impl Network {
     fn start_direct<A: App>(
         &mut self,
         shared: &Shared<A>,
-        who: [u8; 32],
-        tunnel: [u8; 16],
+        (who, tunnel): ([u8; 32], [u8; 16]),
         first: Option<Vec<u8>>,
         udp: Option<UdpPath>,
+        knocked: bool,
     ) -> direct::Road {
         // Whoever listens in on the handshake of the link learns nothing about
         // us from these.
@@ -712,7 +724,8 @@ impl Network {
         let mux = Mux::new(first.is_none(), who);
         let (tx, inbox) = mpsc::channel(INBOX);
         let queue = dgram::Queue::new(dgram::QUEUE);
-        let way = Way::Direct { queue: queue.clone(), udp: udp.map(Box::new) };
+        let shown = knocked && self.over_tor;
+        let way = Way::Direct { queue: queue.clone(), udp: udp.map(Box::new), shown };
         let handle = EndHandle { mux: mux.clone(), lane: lane.clone(), way };
         self.tunnels.ends.insert((who, tunnel), handle);
         let end = End {

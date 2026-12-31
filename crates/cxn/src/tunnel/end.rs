@@ -220,7 +220,10 @@ impl<A: App> End<A> {
         let (greeting, features) = {
             let mut app = lock(&self.shared);
             let node = app.node();
-            (node.network(&self.id).ok_or(Gone::Closed)?.greeting(), node.features)
+            let net = node.network(&self.id).ok_or(Gone::Closed)?;
+            // Over Tor it would show our IP address.
+            let not = if net.over_tor && !net.ip_shown() { KNOCKS } else { 0 };
+            (net.greeting(), node.features & !not)
         };
         let sig = self.me.sign(&channel_binding(&hash, role(self.opener)));
         let hello = Hello { sig, greeting: greeting.clone(), features };
@@ -348,7 +351,7 @@ impl<A: App> End<A> {
                         let ask = lock(&self.shared)
                             .node()
                             .network_mut(&self.id)
-                            .and_then(|n| n.ask_direct(&mux.who));
+                            .and_then(|n| n.ask_direct(&mux));
                         if let Some(ask) = ask {
                             mux.say(Frame::Direct(ask));
                         }

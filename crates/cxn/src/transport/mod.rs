@@ -220,9 +220,10 @@ impl Transport {
     }
 
     /// Where to knock from: at most one spot for IPv6 and one for IPv4. `seen`
-    /// is our IPv4 address outside, if somebody has told us.
-    pub(crate) fn spots(&self, seen: Option<Ipv4Addr>) -> Vec<Spot> {
-        if self.is_tor() {
+    /// is our IPv4 address outside, if somebody has told us. Over Tor nowhere,
+    /// unless it's fine that they learn our address (`shown`).
+    pub(crate) fn spots(&self, seen: Option<Ipv4Addr>, shown: bool) -> Vec<Spot> {
+        if self.is_tor() && !shown {
             return Vec::new();
         }
         if self.here_only() {
@@ -232,6 +233,11 @@ impl Transport {
         let v6 = public_v6().and_then(|ip| Spot::at(ip.into(), ip.into()));
         let v4 = seen.and_then(|ip| Spot::at(Ipv4Addr::UNSPECIFIED.into(), ip.into()));
         v6.into_iter().chain(v4).collect()
+    }
+
+    /// Is there any address that others could knock at, though we use Tor?
+    pub(crate) fn can_show_ip(&self) -> bool {
+        self.here_only() || public_v6().is_some()
     }
 
     /// Have the router let others in, from now until [`Self::close`], and
@@ -599,7 +605,7 @@ mod tests {
     #[tokio::test]
     async fn a_spot_is_for_one_visitor_only() {
         let tcp = Transport::tcp("127.0.0.1:1".into());
-        let [ours, theirs, stranger] = [0; 3].map(|_| tcp.spots(None)[0].from);
+        let [ours, theirs, stranger] = [0; 3].map(|_| tcp.spots(None, false)[0].from);
         let visit = async {
             // Until we listen.
             let come = |from: SocketAddr| async move {

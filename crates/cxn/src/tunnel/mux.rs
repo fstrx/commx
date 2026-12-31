@@ -224,8 +224,7 @@ pub(crate) struct Mux {
     opener: bool,
     pub who: [u8; 32],
     pub born: Instant,
-    #[cfg(test)]
-    pub aged: std::sync::atomic::AtomicBool,
+    retired: AtomicBool,
     phase: watch::Sender<Phase>,
     st: Mutex<State>,
     /// For the task: something may be ready to go out.
@@ -242,8 +241,7 @@ impl Mux {
             opener,
             who,
             born: Instant::now(),
-            #[cfg(test)]
-            aged: Default::default(),
+            retired: AtomicBool::new(false),
             phase: watch::Sender::new(Phase::Setup),
             st: Mutex::new(State {
                 credit: TUNNEL_CREDIT,
@@ -267,11 +265,17 @@ impl Mux {
 
     /// It only finishes what it has.
     pub fn old(&self) -> bool {
-        #[cfg(test)]
-        if self.aged.load(std::sync::atomic::Ordering::Relaxed) {
-            return true;
-        }
-        self.born.elapsed() >= MAX_AGE
+        self.retired.load(std::sync::atomic::Ordering::Relaxed) || self.born.elapsed() >= MAX_AGE
+    }
+
+    /// No matter its age.
+    pub fn retire(&self) {
+        self.retired.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub fn streams(&self) -> usize {
+        self.st().active()
     }
 
     pub fn opener(&self) -> bool {

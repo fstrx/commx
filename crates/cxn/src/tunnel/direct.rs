@@ -10,6 +10,10 @@
 //! Two members behind routers that let nothing in can still meet: a router
 //! lets in what looks like an answer, so if both connect to each other at the
 //! same moment, each takes the other for one ("knocking", §5.6).
+//!
+//! In a network over Tor, a direct link goes over Tor too, unless both ends say
+//! that the other may learn their IP address. Then they knock, and that also
+//! goes for the host: it can be reached without an open port (§5.8).
 
 use commx_core::wire::WireMsg;
 use commx_core::RoomId;
@@ -37,6 +41,8 @@ use crate::udp::{UdpPath, Via};
 pub(super) const REACH: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 5 });
 /// A new onion service takes a while to be found.
 const REACH_TOR: Duration = Duration::from_secs(120);
+/// To meet by knocking, when what's said about it goes over Tor.
+const KNOCK_TOR: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 15 });
 /// How long a first stream waits for a direct link, rather than go through
 /// the host for the rest of its life. Tor is too slow to wait for.
 pub(super) const WAIT: Duration = Duration::from_millis(if cfg!(test) { 10_000 } else { 1500 });
@@ -160,41 +166,88 @@ impl Network {
     }
 
     /// Is there a link to this member that isn't the host's right now?
+    /// Without Tor, the host's own links always are.
     pub fn is_direct(&self, who: &[u8; 32]) -> bool {
-        let up = |p: Phase| p == Phase::Ready;
-        let to_host = self.is_host() || *who == self.host.id.sign_pk;
-        let open = |((pk, _), e): (&([u8; 32], [u8; 16]), &super::EndHandle)| {
-            pk == who && e.direct() && up(e.mux.phase())
-        };
-        *who != self.my_pk() && (to_host || self.tunnels.ends.iter().any(open))
+        let up = |e: &super::EndHandle| e.direct() && e.mux.phase() == Phase::Ready;
+        *who != self.my_pk()
+            && (self.with_host(who) && !self.over_tor || self.ends_with(who).any(up))
     }
 
-    fn reach_limit(&self) -> Duration {
+    /// Is there one outside Tor, though the network is over Tor?
+    pub fn is_shown(&self, who: &[u8; 32]) -> bool {
+        self.ends_with(who).any(|e| e.shown() && e.mux.phase() == Phase::Ready)
+    }
+
+    /// Over Tor: may members learn our IP address if we learn theirs?
+    pub fn ip_shown(&self) -> bool {
+        self.over_tor && self.tunnels.show_ip
+    }
+
+    pub(super) fn ends_with<'a>(
+        &'a self,
+        who: &'a [u8; 32],
+    ) -> impl Iterator<Item = &'a super::EndHandle> {
+        self.tunnels.ends.iter().filter(move |((pk, _), _)| pk == who).map(|(_, e)| e)
+    }
+
+    /// Is one of the two of us the host?
+    fn with_host(&self, who: &[u8; 32]) -> bool {
+        self.is_host() || *who == self.host.id.sign_pk
+    }
+
+    fn reach_limit(&self, who: &[u8; 32]) -> Duration {
+        match self.over_tor {
+            false => REACH,
+            true if self.with_host(who) => KNOCK_TOR,
+            true => REACH_TOR,
+        }
+    }
+
+    fn knock_limit(&self) -> Duration {
         if self.over_tor {
-            REACH_TOR
+            KNOCK_TOR
         } else {
             REACH
         }
     }
 
+    /// Do both ends of this tunnel know how, and not mind what it shows?
+    pub(super) fn may_knock_on(&self, mux: &Mux) -> bool {
+        knocks(mux) && (!self.over_tor || self.tunnels.show_ip)
+    }
+
     /// Would a direct link to them make sense, and don't we have one? The way
-    /// to and from the host is direct already.
+    /// to and from the host is direct already, unless it's over Tor and
+    /// needn't be.
     fn wants_direct(&self, who: &[u8; 32]) -> bool {
         let good = |m: &Mux| !matches!(m.phase(), Phase::Over(_)) && !m.old();
         self.tunnels.direct
             && self.moved.is_none()
-            && !self.is_host()
-            && *who != self.host.id.sign_pk
+            && (!self.with_host(who) || self.ip_shown())
+            && *who != self.my_pk()
             && self.is_member(who)
             && !self.tunnels.ends.iter().any(|((pk, _), e)| pk == who && e.direct() && good(&e.mux))
     }
 
+    /// May a link start now? `knocked`: by knocking. Over Tor somebody may just
+    /// have changed their mind about that.
+    pub(super) fn takes_direct(&self, who: &[u8; 32], knocked: bool) -> bool {
+        self.wants_direct(who) && (!knocked || !self.over_tor || self.tunnels.show_ip)
+    }
+
+    /// The same, given what the other end of this tunnel can do. With the host
+    /// knocking is the only way: over Tor we're connected already.
+    fn wants_direct_on(&self, mux: &Mux) -> bool {
+        self.wants_direct(&mux.who) && (!self.with_host(&mux.who) || self.may_knock_on(mux))
+    }
+
     /// The opener of a tunnel, every second: is it time to ask?
-    pub(super) fn ask_direct(&mut self, who: &[u8; 32]) -> Option<Direct> {
-        if !self.wants_direct(who) {
+    pub(super) fn ask_direct(&mut self, mux: &Mux) -> Option<Direct> {
+        if !self.wants_direct_on(mux) {
             return None;
         }
-        let limit = self.reach_limit();
+        let who = &mux.who;
+        let limit = self.reach_limit(who);
         let t = self.tunnels.talks.entry(*who).or_insert_with(Talk::new);
         let now = Instant::now();
         if t.busy(limit) || now < t.next {
@@ -211,7 +264,7 @@ impl Network {
         if self.over_tor {
             return false;
         }
-        let limit = self.reach_limit();
+        let limit = self.reach_limit(&mux.who);
         // Connected, but still shaking hands?
         let nearly = |((pk, _), e): (&([u8; 32], [u8; 16]), &super::EndHandle)| {
             *pk == mux.who && e.direct() && e.mux.phase() == Phase::Setup
@@ -256,6 +309,23 @@ impl Node {
         }
     }
 
+    /// In a network over Tor: may members who allow the same learn our IP
+    /// address, and we theirs? It's what a link that isn't over Tor takes.
+    /// Turning it off cuts those there are.
+    pub fn show_ip(&mut self, id: &RoomId, yes: bool) {
+        let Some(net) = self.network_mut(id) else { return };
+        if !net.over_tor || net.tunnels.show_ip == yes {
+            return;
+        }
+        net.tunnels.show_ip = yes;
+        net.tunnels.direct |= yes;
+        net.tunnels.talks.clear();
+        // Both ends say it when a tunnel starts, so new streams get new ones.
+        net.tunnels.ends.values().for_each(|e| e.mux.retire());
+        net.sweep_tunnels();
+        self.tickets.retain(|_, t| t.id != *id);
+    }
+
     /// Used up, whether it was any good or not.
     pub(super) fn take_ticket(
         &mut self,
@@ -275,8 +345,8 @@ pub(super) fn heard<A: App>(shared: &Shared<A>, id: RoomId, mux: &Arc<Mux>, msg:
     let who = mux.who;
     let mut app = lock(shared);
     let Some(net) = app.node().network_mut(&id) else { return };
-    let limit = net.reach_limit();
-    let wants = net.wants_direct(&who);
+    let limit = net.reach_limit(&who);
+    let wants = net.wants_direct_on(mux);
     match msg {
         Direct::Willing => {
             // Only the opener asks.
@@ -322,7 +392,7 @@ pub(super) fn heard<A: App>(shared: &Shared<A>, id: RoomId, mux: &Arc<Mux>, msg:
 pub(super) fn knocked<A: App>(shared: &Shared<A>, id: RoomId, mux: &Arc<Mux>, knock: Knock) {
     let mut app = lock(shared);
     let Some(net) = app.node().network_mut(&id) else { return };
-    let wants = net.wants_direct(&mux.who);
+    let wants = net.wants_direct(&mux.who) && net.may_knock_on(mux);
     let Some(t) = net.tunnels.talks.get_mut(&mux.who).filter(|_| wants) else { return };
     if !knock.answer {
         // For the `Reach` that follows.
@@ -347,14 +417,15 @@ pub(super) async fn knock_back<A: App>(
     ticket: [u8; 16],
     knock: Knock,
 ) {
-    let (transport, limit) = {
+    let (transport, limit, shown) = {
         let mut app = lock(&shared);
         let node = app.node();
-        let Some(limit) = node.network(&id).map(|n| n.reach_limit()) else { return };
-        (node.transport.clone(), limit)
+        let Some(net) = node.network(&id) else { return };
+        let (limit, shown) = (net.knock_limit(), net.ip_shown());
+        (node.transport.clone(), limit, shown)
     };
     let mut tries = JoinSet::new();
-    for (spot, to) in pairs(&transport, spots, &knock) {
+    for (spot, to) in pairs(&transport, spots, &knock, shown) {
         let transport = transport.clone();
         tries.spawn(async move {
             let shake = |s| async { transport.respond(Box::new(s)).await.ok() };
@@ -369,7 +440,7 @@ pub(super) async fn knock_back<A: App>(
         while let Some(res) = tries.join_next().await {
             let Ok(Some((conn, to))) = res else { continue };
             let udp = knock.udp.map(|port| SocketAddr::new(to.ip(), port));
-            let _ = admit(&shared, Some(id), ticket, conn, udp).await;
+            let _ = admit(&shared, Some(id), ticket, conn, udp, true).await;
             return;
         }
     };
@@ -377,29 +448,41 @@ pub(super) async fn knock_back<A: App>(
 }
 
 /// Our spots, each with the one it should knock at.
-fn pairs(transport: &Transport, spots: Vec<Spot>, knock: &Knock) -> Vec<(Spot, SocketAddr)> {
+fn pairs(
+    transport: &Transport,
+    spots: Vec<Spot>,
+    knock: &Knock,
+    shown: bool,
+) -> Vec<(Spot, SocketAddr)> {
     let there = |s: &Spot| {
         let mut at = knock.at.iter().filter(|a| a.is_ipv4() == s.from.is_ipv4());
-        at.next().copied().filter(|a| may_knock(transport, a))
+        at.next().copied().filter(|a| may_knock(transport, a, shown))
     };
     spots.into_iter().filter_map(|s| there(&s).map(|to| (s, to))).collect()
 }
 
 /// Tell them where we are.
 async fn offer<A: App>(shared: Shared<A>, id: RoomId, mux: Arc<Mux>) {
-    let found = whereabouts(&shared, id).await;
+    // Over Tor, the way between the host and us isn't one more onion service.
+    let with_host = lock(&shared).node().network(&id).is_some_and(|n| n.with_host(&mux.who));
+    let found = if with_host { Some((Vec::new(), None)) } else { whereabouts(&shared, id).await };
     let mut app = lock(&shared);
     let node = app.node();
     let (transport, udp_port) = (node.transport.clone(), node.udp_port);
     let Some(net) = node.network_mut(&id) else { return };
-    let limit = net.reach_limit();
+    let limit = net.reach_limit(&mux.who);
+    let spots = if net.may_knock_on(&mux) && net.wants_direct(&mux.who) {
+        transport.spots(net.tunnels.seen_at, net.ip_shown())
+    } else {
+        Vec::new()
+    };
+    let found = found.filter(|(addrs, _)| !addrs.is_empty() || !spots.is_empty());
     let (Some((addrs, onion_key)), true) = (found, net.wants_direct(&mux.who)) else {
         net.talk_over(&mux.who, false);
         return mux.say(Frame::Direct(Direct::Unwilling));
     };
     let mut ticket = [0u8; 16];
     OsRng.fill_bytes(&mut ticket);
-    let spots = if knocks(&mux) { transport.spots(net.tunnels.seen_at) } else { Vec::new() };
     let knock = (!spots.is_empty()).then(|| Knock {
         answer: false,
         at: spots.iter().map(|s| s.seen).collect(),
@@ -460,7 +543,7 @@ pub(super) async fn reach_out<A: App>(
     reach: Reach,
     knock: Option<Knock>,
 ) {
-    let limit = lock(&shared).node().network(&id).map_or(REACH, |n| n.reach_limit());
+    let limit = lock(&shared).node().network(&id).map_or(REACH, |n| n.reach_limit(&mux.who));
     let started = Instant::now();
     let worked = dial(&shared, id, &mux, reach, knock, limit).await.is_some();
     if !worked {
@@ -489,11 +572,16 @@ pub(super) fn may_dial(transport: &Transport, addr: &str) -> bool {
                 && port.parse::<u16>().is_ok()
         });
     }
+    let Ok(a) = addr.parse::<SocketAddr>() else { return false };
+    may_connect(transport, &a)
+}
+
+/// The same for an address that isn't an onion service's.
+fn may_connect(transport: &Transport, a: &SocketAddr) -> bool {
     let plugged = |ip: IpAddr| match ip.to_canonical() {
         IpAddr::V4(ip) => ip.is_link_local(),
         IpAddr::V6(ip) => ip.is_unicast_link_local(),
     };
-    let Ok(a) = addr.parse::<SocketAddr>() else { return false };
     let ip = a.ip().to_canonical();
     let to_all = matches!(ip, IpAddr::V4(ip) if ip.is_broadcast());
     let home = || transport.at_home().parse().is_ok_and(|a: SocketAddr| plugged(a.ip()));
@@ -503,9 +591,12 @@ pub(super) fn may_dial(transport: &Transport, addr: &str) -> bool {
         && (!plugged(ip) || home())
 }
 
-/// Knocking is for getting through routers, so only at public addresses.
-pub(super) fn may_knock(transport: &Transport, a: &SocketAddr) -> bool {
-    may_dial(transport, &a.to_string()) && (transport.here_only() || is_public(a.ip()))
+/// Knocking is for getting through routers, so only at public addresses. With
+/// Tor only if our own may be seen (`shown`).
+pub(super) fn may_knock(transport: &Transport, a: &SocketAddr, shown: bool) -> bool {
+    (shown || !transport.is_tor())
+        && may_connect(transport, a)
+        && (transport.here_only() || is_public(a.ip()))
 }
 
 async fn dial<A: App>(
@@ -516,23 +607,33 @@ async fn dial<A: App>(
     knock: Option<Knock>,
     limit: Duration,
 ) -> Option<()> {
-    let (transport, udp_port, seen) = {
+    let (transport, udp_port, spots, with_host, knock_limit, over_tor, shown) = {
         let mut app = lock(shared);
         let node = app.node();
-        let seen: Option<Ipv4Addr> = node.network(&id)?.tunnels.seen_at;
-        (node.transport.clone(), node.udp_port, seen)
+        let net = node.network(&id)?;
+        let seen: Option<Ipv4Addr> = net.tunnels.seen_at;
+        let knock = knock.is_some() && net.may_knock_on(mux);
+        let spots = if knock { node.transport.spots(seen, net.ip_shown()) } else { Vec::new() };
+        let with_host = net.with_host(&mux.who);
+        let limit = net.knock_limit();
+        let (over_tor, shown) = (net.over_tor, net.ip_shown());
+        (node.transport.clone(), node.udp_port, spots, with_host, limit, over_tor, shown)
     };
-    let mut tries: JoinSet<Option<(Conn, Option<SocketAddr>)>> = JoinSet::new();
-    for addr in reach.addrs.into_iter().take(MAX_ADDRS).filter(|a| may_dial(&transport, a)) {
+    let mut tries: JoinSet<Option<(Conn, Option<SocketAddr>, bool)>> = JoinSet::new();
+    let ours = knock.as_ref().map(|k| pairs(&transport, spots, k, shown)).unwrap_or_default();
+    // What isn't over Tor is so much faster that it's worth a try alone.
+    let wait = if over_tor && !ours.is_empty() { knock_limit } else { Duration::ZERO };
+    let addrs = reach.addrs.into_iter().take(MAX_ADDRS);
+    for addr in addrs.filter(|a| !with_host && may_dial(&transport, a)) {
         let (transport, key) = (transport.clone(), reach.onion_key);
         tries.spawn(async move {
+            tokio::time::sleep(wait).await;
             let conn = transport.dial(&addr, key.as_ref()).await.ok()?;
             // Over Tor it isn't one, and there's no UDP.
-            Some((conn, addr.parse().ok()))
+            Some((conn, addr.parse().ok(), false))
         });
     }
-    if let Some(knock) = knock.filter(|_| knocks(mux)) {
-        let ours = pairs(&transport, transport.spots(seen), &knock);
+    if let Some(knock) = knock {
         if !ours.is_empty() {
             let at = ours.iter().map(|(s, _)| s.seen).collect();
             mux.say(Frame::Knock(Knock { answer: true, at, udp: udp_port }));
@@ -541,10 +642,9 @@ async fn dial<A: App>(
             let transport = transport.clone();
             tries.spawn(async move {
                 let shake = |s| async { transport.greet(Box::new(s)).await.ok() };
-                Some((
-                    spot.meet(to, shake).await?,
-                    knock.udp.map(|port| SocketAddr::new(to.ip(), port)),
-                ))
+                let meet = tokio::time::timeout(knock_limit, spot.meet(to, shake));
+                let udp = knock.udp.map(|port| SocketAddr::new(to.ip(), port));
+                Some((meet.await.ok()??, udp, true))
             });
         }
     }
@@ -552,8 +652,9 @@ async fn dial<A: App>(
     // The first that's really them. A private address may well be somebody
     // else's here.
     while let Ok(Some(res)) = tokio::time::timeout_at(give_up.into(), tries.join_next()).await {
-        let Ok(Some((conn, at))) = res else { continue };
-        if tunnel_over(shared, id, mux.who, reach.ticket, conn, at).await.is_some() {
+        let Ok(Some((conn, at, knocked))) = res else { continue };
+        let to = (mux.who, reach.ticket);
+        if tunnel_over(shared, id, to, conn, at, knocked).await.is_some() {
             return Some(());
         }
     }
@@ -563,10 +664,10 @@ async fn dial<A: App>(
 async fn tunnel_over<A: App>(
     shared: &Shared<A>,
     id: RoomId,
-    who: [u8; 32],
-    ticket: [u8; 16],
+    (who, ticket): ([u8; 32], [u8; 16]),
     conn: Conn,
     at: Option<SocketAddr>,
+    knocked: bool,
 ) -> Option<()> {
     let Conn { reader, mut writer, secret, .. } = conn;
     writer.send(&WireMsg::DirectHello { ticket }).await.ok()?;
@@ -578,8 +679,8 @@ async fn tunnel_over<A: App>(
         let udp = node.udp_out.clone().zip(at);
         let udp = udp.map(|(out, at)| UdpPath::new(secret.bytes(), true, Some(at), out));
         let path = udp.as_ref().map(|u| u.id);
-        let net = node.nets.get_mut(&id).filter(|n| n.wants_direct(&who))?;
-        let road = net.start_direct(shared, who, tunnel, None, udp);
+        let net = node.nets.get_mut(&id).filter(|n| n.takes_direct(&who, knocked))?;
+        let road = net.start_direct(shared, (who, tunnel), None, udp, knocked);
         net.tunnels.ping_direct();
         node.udp_index.extend(path.map(|p| (p, (id, Via::Direct(who, tunnel)))));
         let mux = road.mux.clone();
@@ -590,20 +691,25 @@ async fn tunnel_over<A: App>(
 }
 
 /// Someone came with a ticket. `udp_at`: where their UDP is, if we know before
-/// they say. Without one that's good, they get the answer
-/// that everyone gets who has no business here.
+/// they say. `knocked`: they came where only they could, not to our door.
+/// Without a ticket that's good, they get the answer that everyone gets who has
+/// no business here.
 pub(crate) async fn admit<A: App>(
     shared: &Shared<A>,
     only: Option<RoomId>,
     ticket: [u8; 16],
     conn: Conn,
     udp_at: Option<SocketAddr>,
+    knocked: bool,
 ) -> Result<(), SecureWriter> {
     let Conn { mut reader, writer, secret, .. } = conn;
     let (id, who, limit) = {
         let mut app = lock(shared);
         let node = app.node();
         let Some(t) = node.take_ticket(&ticket, only) else { return Err(writer) };
+        if !knocked && node.network(&t.id).is_some_and(|n| n.with_host(&t.who)) {
+            return Err(writer);
+        }
         (t.id, t.who, node.network(&t.id).map(|n| n.patience()).unwrap_or(REACH))
     };
     let shared = shared.clone();
@@ -617,12 +723,12 @@ pub(crate) async fn admit<A: App>(
             let udp = udp.map(|out| UdpPath::new(secret.bytes(), false, udp_at, out));
             let path = udp.as_ref().map(|u| u.id);
             let net = node.nets.get_mut(&id);
-            let Some(net) = net.filter(|n| n.wants_direct(&who)) else { return };
+            let Some(net) = net.filter(|n| n.takes_direct(&who, knocked)) else { return };
             if data.len() > super::MAX_RECORD || net.tunnels.ends.contains_key(&(who, tunnel)) {
                 return;
             }
             node.udp_index.extend(path.map(|p| (p, (id, Via::Direct(who, tunnel)))));
-            net.start_direct(&shared, who, tunnel, Some(data), udp)
+            net.start_direct(&shared, (who, tunnel), Some(data), udp, knocked)
         };
         let mux = road.mux.clone();
         let link = run(reader, writer, road);
