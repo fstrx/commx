@@ -29,6 +29,9 @@ Unreleased
     put its temporary profile back after it was deleted. All of the browser is
     stopped now, and cxn checks that the profile stays gone.
 
+  - Updated curve25519-dalek to 4.1.4 (RUSTSEC-2026-0620). The bug needs a build
+    with a nightly compiler, which ours aren't.
+
   - Direct links between two members who are both behind routers: with "cxn
     direct" they now connect to each other at the same moment, which most
     routers let through. No server helps with that. It needs this version on
