@@ -604,6 +604,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_spot_is_for_one_visitor_only() {
+        // Another test may take one of the ports before we do.
+        for _ in 0..2 {
+            if tokio::spawn(one_visitor()).await.is_ok() {
+                return;
+            }
+        }
+        one_visitor().await;
+    }
+
+    async fn one_visitor() {
         let tcp = Transport::tcp("127.0.0.1:1".into());
         let [ours, theirs, stranger] = [0; 3].map(|_| tcp.spots(None, false)[0].from);
         let visit = async {
