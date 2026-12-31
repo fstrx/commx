@@ -60,6 +60,11 @@ enum Cmd {
         /// and it's on anyway.
         #[arg(long)]
         direct: bool,
+        /// With Tor: let members who say the same, and the host, learn your IP
+        /// address, and learn theirs, so that you can connect without Tor in
+        /// between. Both ends need IPv6.
+        #[arg(long)]
+        show_ip: bool,
         /// Ask your router to let people from the internet in, until the node
         /// stops. Invites then have your address.
         #[arg(long)]
@@ -80,6 +85,11 @@ enum Cmd {
         /// and it's on anyway.
         #[arg(long)]
         direct: bool,
+        /// With Tor: let members who say the same, and the host, learn your IP
+        /// address, and learn theirs, so that you can connect without Tor in
+        /// between. Both ends need IPv6.
+        #[arg(long)]
+        show_ip: bool,
     },
     /// Make an invite to a network you host.
     Invite {
@@ -124,6 +134,12 @@ enum Cmd {
         /// Everything through the host again. Cuts what's open on direct links.
         #[arg(long)]
         off: bool,
+        /// With Tor: let members who say the same, and the host, learn your IP
+        /// address, and learn theirs, so that you can connect without Tor in
+        /// between. Both ends need IPv6. `cxn direct` without this takes it
+        /// back.
+        #[arg(long, conflicts_with = "off")]
+        show_ip: bool,
     },
     /// Show your networks, or what someone shares with you.
     Ls {
@@ -365,16 +381,27 @@ async fn command(cmd: Cmd, dir: &Path) -> Result<()> {
             }
             return ask(dir, Ask::List { who: None, long: false }, None).await;
         }
-        Cmd::New { name, alias: a, approve, any_member_ends_it, direct, open_port } => {
+        Cmd::New { name, alias: a, approve, any_member_ends_it, direct, show_ip, open_port } => {
             let alias = alias(a)?;
-            (Ask::New(New { name, alias, approve, any_member_ends_it, direct, open_port }), true)
+            (
+                Ask::New(New {
+                    name,
+                    alias,
+                    approve,
+                    any_member_ends_it,
+                    direct,
+                    show_ip,
+                    open_port,
+                }),
+                true,
+            )
         }
-        Cmd::Join { invite, alias: a, call, direct } => {
+        Cmd::Join { invite, alias: a, call, direct, show_ip } => {
             let invite = match invite {
                 Some(i) if i != "-" => i,
                 _ => prompt("Invite")?,
             };
-            (Ask::Join { invite, alias: alias(a)?, call, direct }, true)
+            (Ask::Join { invite, alias: alias(a)?, call, direct, show_ip }, true)
         }
         Cmd::Invite { net, uses, time } => (Ask::Invite { net, uses, secs: time }, false),
         Cmd::Admit { name, net } => (Ask::Let { name, net, yes: true }, false),
@@ -382,7 +409,7 @@ async fn command(cmd: Cmd, dir: &Path) -> Result<()> {
         Cmd::Remove { who, ban } => (Ask::Remove { who, ban }, false),
         Cmd::Leave { net } => (Ask::Leave { net }, false),
         Cmd::Rename { net, to } => (Ask::Rename { net, to }, false),
-        Cmd::Direct { net, off } => (Ask::Direct { net, yes: !off }, false),
+        Cmd::Direct { net, off, show_ip } => (Ask::Direct { net, yes: !off, show_ip }, false),
         Cmd::Ls { who, long } => (Ask::List { who, long }, false),
         Cmd::Verify { who, matches, forget } => {
             (Ask::Verify { who, matches: (matches || forget).then_some(matches) }, false)

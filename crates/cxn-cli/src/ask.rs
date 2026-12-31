@@ -8,13 +8,13 @@ use std::net::SocketAddr;
 pub enum Ask {
     New(New),
     OpenPort,
-    Join { invite: String, alias: String, call: Option<String>, direct: bool },
+    Join { invite: String, alias: String, call: Option<String>, direct: bool, show_ip: bool },
     Invite { net: Option<String>, uses: Option<u32>, secs: Option<u64> },
     Let { name: String, net: Option<String>, yes: bool },
     Remove { who: String, ban: bool },
     Leave { net: String },
     Rename { net: String, to: String },
-    Direct { net: Option<String>, yes: bool },
+    Direct { net: Option<String>, yes: bool, show_ip: bool },
     List { who: Option<String>, long: bool },
     Verify { who: String, matches: Option<bool> },
     Expose(Expose),
@@ -34,6 +34,7 @@ pub struct New {
     pub approve: bool,
     pub any_member_ends_it: bool,
     pub direct: bool,
+    pub show_ip: bool,
     pub open_port: bool,
 }
 

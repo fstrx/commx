@@ -51,7 +51,14 @@ Unreleased
     routers let through. No server helps with that. It needs this version on
     both ends, and IPv6 or routers that keep port numbers.
 
-  - For Rust programs: Stream::into_socket, for code that wants a
+  - A host whom nobody can reach, not even with --open-port: start cxn with
+    --tor on both ends, and use --show-ip with "cxn new" and "cxn join". You
+    meet over Tor, and what you send each other then goes straight to the other
+    end, without Tor in between. It shows the two of you each other's IP
+    address, so it's off unless both say so, and it takes IPv6 on both ends.
+    Otherwise everything stays on Tor, slower.
+
+  - For Rust programs: Net::show_ip, Stream::into_socket, for code that wants a
     std::net::TcpStream, and Node::open_port.
 
 

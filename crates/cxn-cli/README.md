@@ -47,6 +47,10 @@ It isn't only for websites:
 - `cxn start --tor` does everything over Tor, if you have the `tor` program.
   Nobody needs a forwarded port then, and nobody learns anybody's IP address.
   Without it, the host sees the members' addresses and they see the host's.
+- Tor is slow. `--show-ip` with `cxn new` and `cxn join` uses it only to meet:
+  what you and the host send each other then goes straight there, through both
+  routers. You learn each other's IP address, so both have to ask for it, and
+  both need IPv6. If it doesn't work out, everything stays on Tor.
 - Exposing a program means trusting everyone it's exposed to with that
   program's bugs.
 

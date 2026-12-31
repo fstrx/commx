@@ -345,7 +345,16 @@ impl Served {
 
     async fn answer(self: &Arc<Self>, ask: Ask, out: &mut Out) -> Result<()> {
         match ask {
-            Ask::New(New { name, alias, approve, any_member_ends_it, direct, open_port }) => {
+            Ask::New(New {
+                name,
+                alias,
+                approve,
+                any_member_ends_it,
+                direct,
+                show_ip,
+                open_port,
+            }) => {
+                self.may_show(show_ip)?;
                 let mut o = Options::new(name);
                 o.approve = approve;
                 o.any_member_ends_it = any_member_ends_it;
@@ -357,12 +366,14 @@ impl Served {
                 if direct {
                     net.allow_direct(true);
                 }
+                self.show_ip(&net, show_ip, out).await?;
                 self.follow(net.clone());
                 out.note(format!("{} is up, at {}", net.label(), self.node.status())).await?;
                 self.invite(&net, None, None, out).await
             }
             Ask::OpenPort => self.open_port(out).await,
-            Ask::Join { invite, alias, call, direct } => {
+            Ask::Join { invite, alias, call, direct, show_ip } => {
+                self.may_show(show_ip)?;
                 self.ready(out).await?;
                 let (tx, mut waiting) = tokio::sync::mpsc::unbounded_channel();
                 let me = Identity::generate(alias);
@@ -381,6 +392,7 @@ impl Served {
                 if direct {
                     net.allow_direct(true);
                 }
+                self.show_ip(&net, show_ip, out).await?;
                 self.follow(net.clone());
                 if let Some(call) = call {
                     if let Err(e) = net.rename(&call) {
@@ -402,9 +414,11 @@ impl Served {
                 Ok(())
             }
             Ask::Rename { net, to } => self.net(Some(&net))?.rename(&to),
-            Ask::Direct { net, yes } => {
-                self.net(net.as_deref())?.allow_direct(yes);
-                Ok(())
+            Ask::Direct { net, yes, show_ip } => {
+                self.may_show(show_ip)?;
+                let net = self.net(net.as_deref())?;
+                net.allow_direct(yes);
+                self.show_ip(&net, show_ip, out).await
             }
             Ask::List { who: Some(who), .. } => {
                 let (net, who) = self.node.resolve(&who)?;
@@ -556,6 +570,26 @@ impl Served {
         out.say(code).await
     }
 
+    /// Before anything is made or joined that would then lack it.
+    fn may_show(&self, wanted: bool) -> Result<()> {
+        if wanted && !self.node.over_tor() {
+            bail!("--show-ip is for nodes started with --tor; here --direct is all it takes");
+        }
+        Ok(())
+    }
+
+    async fn show_ip(&self, net: &Net, yes: bool, out: &mut Out) -> Result<()> {
+        if !self.node.over_tor() || net.ip_shown() == yes {
+            return Ok(());
+        }
+        if !net.show_ip(yes)? {
+            let why = "This machine has no public IPv6 address right now, so --show-ip can't do \
+                       anything yet. Everything goes over Tor.";
+            out.note(why).await?;
+        }
+        Ok(())
+    }
+
     async fn show(&self, net: &Net, long: bool, out: &mut Out) -> Result<()> {
         out.say(net.label()).await?;
         for m in net.members() {
@@ -577,7 +611,9 @@ impl Served {
                     _ => "unconfirmed: only the host says so".into(),
                 });
             }
-            if m.direct && !m.is_host && !net.is_host() {
+            if m.shown {
+                about.push("direct link outside Tor".into());
+            } else if m.direct && !m.is_host && !net.is_host() {
                 about.push("direct link".into());
             }
             let host = if m.host == m.address { clean(&m.name) } else { m.host.clone() };
