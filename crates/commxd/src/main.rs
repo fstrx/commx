@@ -48,14 +48,20 @@ struct Args {
     #[arg(long, requires = "tor_bridge")]
     tor_transport: Vec<String>,
     /// Serve the browser client from this directory, so friends can join
-    /// rooms from a web browser (members only).
+    /// rooms from a web browser (members only). That's over HTTPS, with a
+    /// self-signed certificate made fresh each run: friends see a warning
+    /// once, and the fingerprint is shown with invites. With --tor it's plain
+    /// http, since the onion address protects it already.
     #[arg(long)]
     web: Option<PathBuf>,
-    /// Serve the browser client over HTTPS with a self-signed certificate
-    /// made fresh each run (needed for voice in browsers). Friends see a
-    /// certificate warning once; the fingerprint is shown with invites.
+    /// HTTPS with --tor too. Without --tor it's the default.
     #[arg(long, requires = "web")]
     web_tls: bool,
+    /// Serve the browser client without HTTPS, for example behind a proxy that
+    /// adds it. Otherwise anyone on the way can change the page's code, and
+    /// with it read everything.
+    #[arg(long, requires = "web", conflicts_with = "web_tls")]
+    web_http: bool,
     /// Don't use the UDP voice fast path (e.g. UDP is blocked); calls use TCP.
     #[arg(long)]
     no_udp: bool,
@@ -145,7 +151,7 @@ async fn main() -> Result<()> {
         tor_transports: args.tor_transport,
         no_udp: args.no_udp,
         web_dir: args.web,
-        web_tls: args.web_tls,
+        web_tls: args.web_tls || !(args.tor || args.web_http),
         radio: args.radio.map(|link| commxd::RadioOpts {
             link,
             budget_pct: args.radio_budget,

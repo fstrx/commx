@@ -114,7 +114,7 @@ foreground service, and the UI is Jetpack Compose.
 Web browser (join only)
 ~~~~~~~~~~~~~~~~~~~~~~~
 
-The host runs "commxd --web web/ --web-tls" (release zips include web/; from
+The host runs "commxd --web web/" (release zips include web/; from
 source, run web/build.sh and pass web/dist). Every invite then also gets a
 browser link, https://<host>:4700/#cx1:.... Your friend opens it, picks an alias
 and is in the room: chat, files and voice calls.
@@ -129,13 +129,15 @@ and is in the room: chat, files and voice calls.
     to any server, and the page erases it from the address bar as soon as it's
     read.
 
-  - --web-tls: HTTPS with a self-signed certificate, made fresh in RAM each run.
-    Browsers only allow the microphone over HTTPS, so voice needs it. Friends
-    get a certificate warning the first time. The host's invite shows the
-    certificate's SHA-256, so they can compare it with the one in the browser's
-    certificate details before clicking through. Plain http:// requests are
-    redirected to https://. Without --web-tls, chat and files work, but calls
-    don't.
+  - It's served over HTTPS, with a self-signed certificate made fresh in RAM
+    each run. Browsers only allow the microphone over HTTPS, so voice needs it.
+    Friends get a certificate warning the first time. The host's invite shows
+    the certificate's SHA-256, so they can compare it with the one in the
+    browser's certificate details before clicking through. Plain http://
+    requests are redirected to https://. With --web-http there's no HTTPS, for
+    example because a proxy in front adds it; without one, chat and files work,
+    but calls don't. With --tor it's plain http too, since the onion address
+    protects it already (--web-tls adds HTTPS there).
 
   - Files. Files are sent and received with the same chunk encryption and hash
     check as the apps. A received file stays decrypted in the tab's memory only
@@ -156,9 +158,9 @@ and is in the room: chat, files and voice calls.
     Background tabs stay connected because the client answers the host's
     heartbeats instead of relying on timers.
 
-  - Trust. Over plain http://, an attacker on the network between your friend
-    and you could swap the page's code. --web-tls stops that, as long as the
-    certificate fingerprint is checked. Otherwise use a LAN or VPN you trust,
+  - Trust. An attacker on the network between your friend and you could swap the
+    page's code. HTTPS stops that, but only if the certificate fingerprint is
+    checked. With --web-http nothing does. Otherwise use a LAN or VPN you trust,
     such as Tailscale. Or run the host with --tor, and the friend opens the
     onion link in Tor Browser, where the onion address itself authenticates the
     server.

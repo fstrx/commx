@@ -610,7 +610,7 @@ fn web_tls_port_still_takes_native_peers_and_redirects_http() {
     let _ = std::fs::remove_dir_all(&dir);
     let web = std::env::temp_dir().join(format!("cx-{}-tls-web", std::process::id()));
     std::fs::create_dir_all(&web).unwrap();
-    let mut a = Node::spawn_with(dir, &["--web", web.to_str().unwrap(), "--web-tls"]);
+    let mut a = Node::spawn_with(dir, &["--web", web.to_str().unwrap()]);
     let mut b = Node::spawn("tls-b");
     a.alias("alice");
     b.alias("bob");

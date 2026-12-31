@@ -41,7 +41,7 @@ Cross-Origin-Resource-Policy: same-origin\r\n\
 Permissions-Policy: camera=(), microphone=(self), geolocation=()\r\n\
 Cache-Control: no-store\r\n";
 
-/// The browser client, as configured by `--web` / `--web-tls`.
+/// The browser client, as configured by `--web`, `--web-tls` and `--web-http`.
 pub struct WebServe {
     pub dir: PathBuf,
     /// `host[:port]` we tell people to use.
@@ -97,7 +97,7 @@ impl Tls {
 
     #[cfg(not(feature = "web-tls"))]
     pub fn generate(_host: &str) -> Result<Self> {
-        bail!("this build of commxd has no TLS support, so --web-tls is unavailable")
+        bail!("this build of commxd has no TLS support, so it needs --web-http")
     }
 }
 
@@ -143,7 +143,7 @@ pub async fn serve(
     }
 }
 
-/// `--web-tls`: plain http only points at https (the fragment survives).
+/// With HTTPS on, plain http only points there (the fragment survives).
 async fn redirect_to_https(mut stream: TcpStream) -> Result<()> {
     let req = tokio::time::timeout(HTTP_TIMEOUT, read_head(&mut stream))
         .await

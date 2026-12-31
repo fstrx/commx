@@ -113,8 +113,8 @@ A daemon crash is a denial of service against every room on that node, since the
 ## Web client
 
 - **Who you trust is unchanged, mostly.** The page and its WebAssembly come from the room's host, which already sees the room as a member. There's no third-party server, and the browser still checks the host's identity key from the invite inside the Noise channel.
-- **Limit: page code over plain http.** An active network attacker between browser and host can modify the code before it runs. That defeats everything the code does, including encryption. Use `--web-tls`, a trusted LAN/VPN, or the room's onion in Tor Browser, where the onion address authenticates the server.
-- **`--web-tls` is only as good as the fingerprint check.** The certificate is self-signed, made fresh in RAM each run, and never written to disk. Browsers can't tell it from an attacker's self-signed certificate, so the friend has to compare the SHA-256 shown with the host's invite against the browser's certificate details before clicking through the warning. Plain http on a `--web-tls` port only redirects to https and never serves the client.
+- **Limit: page code over plain http** (`--web-http`; HTTPS is the default). An active network attacker between browser and host can modify the code before it runs. That defeats everything the code does, including encryption. Use HTTPS, a trusted LAN/VPN, or the room's onion in Tor Browser, where the onion address authenticates the server.
+- **HTTPS is only as good as the fingerprint check.** The certificate is self-signed, made fresh in RAM each run, and never written to disk. Browsers can't tell it from an attacker's self-signed certificate, so the friend has to compare the SHA-256 shown with the host's invite against the browser's certificate details before clicking through the warning. Plain http on such a port only redirects to https and never serves the client.
 - **Hardened HTTP surface.**
   - Only a fixed list of files is served; no request path ever reaches the filesystem.
   - Strict CSP: no inline script, no remote origins, `connect-src` limited to the page's own origin (named explicitly for Safari).

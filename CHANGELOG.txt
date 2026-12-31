@@ -29,6 +29,11 @@ Unreleased
     put its temporary profile back after it was deleted. All of the browser is
     stopped now, and cxn checks that the profile stays gone.
 
+  - "commxd --web" now serves the browser client over HTTPS unless you say
+    otherwise, so nobody on the way can change the page's code, if your friends
+    compare the certificate's fingerprint. If a proxy in front already adds
+    HTTPS, use --web-http. With --tor nothing changes.
+
   - Android: an invite or message you copy is taken off the clipboard after 60
     s, as the desktop client does with invites. If you're in another app by
     then, it happens when you come back.
