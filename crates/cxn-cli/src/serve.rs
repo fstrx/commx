@@ -251,6 +251,10 @@ impl Served {
         let (mut lines, mut out) = (ZLines::new(r, 1 << 20), Out(w));
         let Ok(Some(line)) = lines.next_line().await else { return };
         let Ok(ask) = serde_json::from_slice::<Ask>(&line) else { return };
+        if matches!(ask, Ask::Up) {
+            // Not the place for news: nobody would see it.
+            return drop(out.put(Answer::Done).await);
+        }
         // They say nothing more, so the next thing is that they're gone.
         let gone = async { while let Ok(Some(_)) = lines.next_line().await {} };
         let done = async {
@@ -345,6 +349,7 @@ impl Served {
 
     async fn answer(self: &Arc<Self>, ask: Ask, out: &mut Out) -> Result<()> {
         match ask {
+            Ask::Up => Ok(()),
             Ask::New(New {
                 name,
                 alias,

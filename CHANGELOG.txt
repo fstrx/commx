@@ -58,6 +58,9 @@ Unreleased
     address, so it's off unless both say so, and it takes IPv6 on both ends.
     Otherwise everything stays on Tor, slower.
 
+  - "cxn start" always says why a node couldn't start, for example because its
+    port is taken. Sometimes it only said "the node stopped".
+
   - For Rust programs: Net::show_ip, Stream::into_socket, for code that wants a
     std::net::TcpStream, and Node::open_port.
 

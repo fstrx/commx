@@ -490,7 +490,7 @@ async fn launch(dir: &Path, args: &[String]) -> Result<()> {
     let mut child = c.spawn().context("start the node")?;
     let started = Instant::now();
     loop {
-        if local_ipc::connect(&endpoint(dir)).await.is_ok() {
+        if is_up(dir).await {
             return Ok(());
         }
         if child.try_wait()?.is_some() {
@@ -506,6 +506,16 @@ async fn launch(dir: &Path, args: &[String]) -> Result<()> {
         }
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
+}
+
+/// Is there a node that answers? One that's still starting may yet fail, and
+/// then we want to say why.
+async fn is_up(dir: &Path) -> bool {
+    let Ok((r, mut w)) = local_ipc::connect(&endpoint(dir)).await else { return false };
+    let Ok(mut line) = serde_json::to_vec(&Ask::Up) else { return false };
+    line.push(b'\n');
+    w.write_all(&line).await.is_ok()
+        && matches!(ZLines::new(r, 1 << 10).next_line().await, Ok(Some(_)))
 }
 
 async fn ask(dir: &Path, ask: Ask, with: Option<browser::Browser>) -> Result<()> {

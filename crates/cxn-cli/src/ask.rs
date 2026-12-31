@@ -6,6 +6,8 @@ use std::net::SocketAddr;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Ask {
+    // Is it ready? It has its socket a little before that.
+    Up,
     New(New),
     OpenPort,
     Join { invite: String, alias: String, call: Option<String>, direct: bool, show_ip: bool },
