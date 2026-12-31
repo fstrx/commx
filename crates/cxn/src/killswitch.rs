@@ -254,6 +254,7 @@ impl Node {
             }
         }
 
+        self.transport.set_silent(self.all_silent(now));
         self.invites.retain(|_, i| i.expires > now);
         // Forget UDP paths whose network or peer is gone.
         let nets = &self.nets;
@@ -266,6 +267,20 @@ impl Node {
                 _ => false,
             }
         });
+    }
+
+    /// Has everyone in every network been quiet for too long, though there is
+    /// someone?
+    fn all_silent(&self, now: Instant) -> bool {
+        let nets = || self.nets.values().filter(|n| n.moved.is_none());
+        let heard = nets().filter_map(|n| match &n.role {
+            Role::Host { peers } => {
+                peers.values().map(|p| p.last_seen).chain(n.away.values().copied()).max()
+            }
+            Role::Member { host } => Some(host.last_seen),
+        });
+        let (heard, silence) = (heard.max(), nets().map(|n| n.cfg.silence_secs()).min());
+        heard.zip(silence).is_some_and(|(t, s)| now.duration_since(t).as_secs() >= s)
     }
 
     /// Code working on this network panicked: its state can't be trusted, so

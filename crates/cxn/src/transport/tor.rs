@@ -8,9 +8,9 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use rand::{rngs::OsRng, RngCore};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
@@ -24,6 +24,41 @@ pub const ONION_PORT: u16 = 4700;
 const CMD_TIMEOUT: Duration = Duration::from_secs(20);
 /// Bytes in the file that lets us control it.
 const COOKIE: usize = 32;
+/// Starting over takes a while itself.
+const START_OVER_AGAIN: Duration = Duration::from_secs(45);
+
+/// When tor should start over: we had to leave the address we had, or nobody
+/// says anything any more.
+#[derive(Default)]
+pub(super) struct Watch {
+    at: Option<IpAddr>,
+    left: bool,
+    last: Option<Instant>,
+}
+
+impl Watch {
+    /// `way_out`: the address we'd use now. `ours`: do we still have this one?
+    pub fn is_time(
+        &mut self,
+        now: Instant,
+        way_out: Option<IpAddr>,
+        ours: impl Fn(IpAddr) -> bool,
+        silent: bool,
+    ) -> bool {
+        self.left |= self.at.is_some_and(|a| !ours(a));
+        if self.left || self.at.is_none() {
+            self.at = way_out.or(self.at);
+        }
+        let again = self.last.is_none_or(|t| now.duration_since(t) >= START_OVER_AGAIN);
+        // Without a network it would be for nothing.
+        let time = way_out.is_some() && (self.left || silent && again);
+        if time {
+            self.left = false;
+            self.last = Some(now);
+        }
+        time
+    }
+}
 
 /// How to run tor.
 #[derive(Clone, Debug, Default)]
@@ -44,7 +79,8 @@ struct Ctl {
 
 pub struct Tor {
     ctl: Mutex<Ctl>,
-    pub socks: SocketAddr,
+    /// It's another one after [`Tor::start_over`].
+    socks: std::sync::Mutex<SocketAddr>,
     _child: Child,
 }
 
@@ -64,6 +100,11 @@ impl Ctl {
     }
 
     /// Reply lines, and whether tor accepted the command.
+    async fn socks(&mut self) -> Result<SocketAddr> {
+        parse_socks_listener(&self.cmd("GETINFO net/listeners/socks").await?)
+            .ok_or_else(|| anyhow!("tor has no SOCKS listener"))
+    }
+
     async fn exchange(&mut self, line: &str) -> Result<(Vec<String>, Result<()>)> {
         if line.contains(['\r', '\n']) {
             bail!("bad tor command");
@@ -192,9 +233,20 @@ impl Tor {
         ctl.cmd(&format!("AUTHENTICATE {}", hex::encode(cookie))).await?;
         ctl.cmd("TAKEOWNERSHIP").await?;
         ctl.cmd("RESETCONF __OwningControllerProcess").await?;
-        let socks = parse_socks_listener(&ctl.cmd("GETINFO net/listeners/socks").await?)
-            .ok_or_else(|| anyhow!("tor has no SOCKS listener"))?;
+        let socks = std::sync::Mutex::new(ctl.socks().await?);
         Ok(Self { ctl: Mutex::new(ctl), socks, _child: child })
+    }
+
+    /// Have it drop every connection it has and make new ones. After a change
+    /// of network it can take minutes to see by itself that they're dead. The
+    /// onion services stay.
+    pub async fn start_over(&self) -> Result<()> {
+        let mut ctl = self.ctl.lock().await;
+        ctl.cmd("SETCONF DisableNetwork=1").await?;
+        ctl.cmd("SETCONF DisableNetwork=0").await?;
+        let socks = ctl.socks().await?;
+        *self.socks.lock().unwrap_or_else(|e| e.into_inner()) = socks;
+        Ok(())
     }
 
     pub async fn bootstrap_progress(&self) -> Result<u8> {
@@ -240,9 +292,10 @@ impl Tor {
     /// Connect to `host:port` through tor. Fresh random SOCKS credentials put
     /// every connection on its own circuit (IsolateSOCKSAuth).
     pub async fn connect(&self, host: &str, port: u16) -> Result<TcpStream> {
+        let socks = *self.socks.lock().unwrap_or_else(|e| e.into_inner());
         let mut iso = [0u8; 16];
         OsRng.fill_bytes(&mut iso);
-        socks5_connect(self.socks, host, port, &hex::encode(iso)).await
+        socks5_connect(socks, host, port, &hex::encode(iso)).await
     }
 }
 
@@ -351,6 +404,28 @@ mod tests {
     }
 
     #[test]
+    fn it_starts_over_when_the_way_out_changed_or_all_is_silent() {
+        let (home, cafe) = (IpAddr::from([192, 168, 1, 2]), IpAddr::from([10, 0, 0, 2]));
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut w = Watch::default();
+        assert!(!w.is_time(at(0), Some(home), |_| true, false));
+        // One more way out, but the old address is still good: no need.
+        assert!(!w.is_time(at(1), Some(cafe), |_| true, false));
+        // Gone; and only with a new one is there a point.
+        assert!(!w.is_time(at(2), None, |_| false, true));
+        assert!(!w.is_time(at(3), None, |_| true, true));
+        assert!(w.is_time(at(4), Some(cafe), |_| true, true));
+        assert!(!w.is_time(at(5), Some(cafe), |_| true, false));
+        // Silence alone, but not all the time. Another change counts at once.
+        assert!(!w.is_time(at(40), Some(cafe), |_| true, true));
+        assert!(w.is_time(at(50), Some(cafe), |_| true, true));
+        assert!(!w.is_time(at(51), Some(cafe), |_| true, true));
+        assert!(w.is_time(at(52), Some(home), |a| a == home, false));
+        assert!(!w.is_time(at(53), Some(home), |a| a == home, false));
+    }
+
+    #[test]
     fn onion_commands() {
         assert_eq!(
             add_onion_cmd(5000, None, false),
@@ -400,7 +475,11 @@ mod tests {
         let mut ctl = Ctl { r: BufReader::new(r), w, broken: false };
         let auth = hex::encode(std::fs::read(&cookie).unwrap());
         ctl.cmd(&format!("AUTHENTICATE {auth}")).await.unwrap();
-        let t = Tor { ctl: Mutex::new(ctl), socks: "127.0.0.1:1".parse().unwrap(), _child: child };
+        let t = Tor {
+            ctl: Mutex::new(ctl),
+            socks: std::sync::Mutex::new("127.0.0.1:1".parse().unwrap()),
+            _child: child,
+        };
         let secret = x25519_dalek::StaticSecret::from([9; 32]);
         let public = *x25519_dalek::PublicKey::from(&secret).as_bytes();
         let id = t.add_onion(1, Some(&public)).await.unwrap();

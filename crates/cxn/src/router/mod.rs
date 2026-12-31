@@ -157,6 +157,17 @@ fn from_where(at: SocketAddr) -> Option<IpAddr> {
     Some(s.local_addr().ok()?.ip())
 }
 
+/// The address our connections to the internet come from right now.
+pub(crate) fn way_out() -> Option<IpAddr> {
+    let v4 = || from_where(SocketAddr::from(([192, 0, 2, 1], 9)));
+    v4().or_else(|| public_v6().map(IpAddr::V6)).filter(|ip| is_ours(*ip))
+}
+
+/// Does this machine still have that address?
+pub(crate) fn is_ours(ip: IpAddr) -> bool {
+    std::net::UdpSocket::bind((ip, 0)).is_ok()
+}
+
 fn me(router: SocketAddrV4) -> Option<Ipv4Addr> {
     match from_where(router.into())? {
         IpAddr::V4(ip) => Some(ip),

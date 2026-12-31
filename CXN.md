@@ -211,6 +211,11 @@ every 64 frames, as in SPEC §7.1. Records are padded so that the frame around
 them lands on one of the sizes given there: `padded_len(n + 16 + 96) - 96`
 bytes, tag included.
 
+**Coming back.** When a link to the host breaks, or is silent for too long, the
+member connects again (SPEC §12.4). It has 15 s for that, or 2 min over Tor,
+unless the host chose otherwise. Then it's out, or if it was the host who went
+quiet, the network is over.
+
 **Signs of life.** Each end says something at least every 15 s, if only
 `Alive` (§6), and closes the tunnel after hearing nothing for 60 s. That's how
 a host is noticed that quietly stops carrying it.

@@ -20,7 +20,7 @@ use tokio::task::AbortHandle;
 use zeroize::Zeroizing;
 
 use crate::noise::{Handshake, Opener, Sealer, Session, MAX_NOISE_MSG, TAG_LEN};
-use crate::router::{public_v6, Open, Reach};
+use crate::router::{is_ours, public_v6, way_out, Open, Reach};
 
 pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> Stream for T {}
@@ -52,6 +52,8 @@ enum Mode {
     Tor {
         tor: std::sync::RwLock<Option<Arc<tor::Tor>>>,
         status: std::sync::Mutex<String>,
+        /// Nobody we should hear from says anything.
+        silent: std::sync::atomic::AtomicBool,
     },
 }
 
@@ -285,6 +287,7 @@ impl Transport {
         let mode = Mode::Tor {
             tor: std::sync::RwLock::new(None),
             status: std::sync::Mutex::new("tor starting".into()),
+            silent: Default::default(),
         };
         Self { mode }
     }
@@ -306,7 +309,9 @@ impl Transport {
     }
 
     async fn run_tor(&self, opts: &tor::TorOpts, dir: &std::path::Path) {
-        let Mode::Tor { tor, status } = &self.mode else { return std::future::pending().await };
+        let Mode::Tor { tor, status, silent } = &self.mode else {
+            return std::future::pending().await;
+        };
         let set = |s: String| *status.lock().unwrap_or_else(|e| e.into_inner()) = s;
         let slot = |t: Option<Arc<tor::Tor>>| *tor.write().unwrap_or_else(|e| e.into_inner()) = t;
         slot(None);
@@ -330,9 +335,15 @@ impl Transport {
         }
         slot(Some(t.clone()));
         set("tor ready".into());
-        loop {
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            if t.bootstrap_progress().await.is_err() {
+        let mut watch = tor::Watch::default();
+        for second in 1u64.. {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let silent = silent.load(std::sync::atomic::Ordering::Relaxed);
+            let now = std::time::Instant::now();
+            if watch.is_time(now, way_out(), is_ours, silent) {
+                let _ = t.start_over().await;
+            }
+            if second % 5 == 0 && t.bootstrap_progress().await.is_err() {
                 slot(None);
                 set("tor died; restarting".into());
                 return;
@@ -340,9 +351,17 @@ impl Transport {
         }
     }
 
+    /// Is it quiet everywhere, though it shouldn't be? Then our own way out may
+    /// be dead.
+    pub(crate) fn set_silent(&self, yes: bool) {
+        if let Mode::Tor { silent, .. } = &self.mode {
+            silent.store(yes, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     fn tor_ready(&self) -> Result<Arc<tor::Tor>> {
         match &self.mode {
-            Mode::Tor { tor, status } => {
+            Mode::Tor { tor, status, .. } => {
                 tor.read().unwrap_or_else(|e| e.into_inner()).clone().ok_or_else(|| {
                     anyhow!("not ready yet: {}", status.lock().unwrap_or_else(|e| e.into_inner()))
                 })

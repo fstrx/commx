@@ -33,6 +33,8 @@ use crate::tunnel::{self, Allow, Datagram, Gone, Life, Listener, Stream};
 const EVENTS: usize = 256;
 /// Most services one member may tell another about.
 const MAX_SERVICES: usize = 64;
+/// Seconds. A new circuit to an onion service that has just moved takes a while.
+const GRACE_TOR: u64 = 120;
 /// For last words to get out.
 const GOODBYE: Duration = Duration::from_millis(300);
 /// To ask for them, and to tell.
@@ -282,8 +284,9 @@ pub struct Options {
     name: String,
     /// It ends for everyone when any member drops, not only the host.
     pub any_member_ends_it: bool,
-    /// Someone silent for this long is gone.
-    pub grace: Duration,
+    /// Someone silent for this long is gone. `None`: 15 seconds, or two minutes
+    /// over Tor, which takes longer to connect again.
+    pub grace: Option<Duration>,
     /// Members whose connection breaks may come back within that time.
     pub may_return: bool,
     /// It ends this long after it was made.
@@ -297,7 +300,7 @@ impl Options {
         Self {
             name: name.into(),
             any_member_ends_it: false,
-            grace: Duration::from_secs(DEFAULT_GRACE_SECS),
+            grace: None,
             may_return: true,
             max_age: None,
             approve: false,
@@ -372,7 +375,9 @@ impl Node {
             bail!("a name is 1-32 letters, digits and _ - . +");
         }
         let mode = if opts.any_member_ends_it { KillMode::AnyMember } else { KillMode::HostOnly };
-        let mut cfg = RoomConfig::new(&opts.name, mode, opts.grace.as_secs());
+        let usual = if self.over_tor() { GRACE_TOR } else { DEFAULT_GRACE_SECS };
+        let grace = opts.grace.unwrap_or(Duration::from_secs(usual));
+        let mut cfg = RoomConfig::new(&opts.name, mode, grace.as_secs());
         cfg.resume = opts.may_return;
         cfg.max_age_secs = opts.max_age.map(|d| d.as_secs());
         let Endpoint { addr, onion } = self.0.transport.room_endpoint(true).await?;
