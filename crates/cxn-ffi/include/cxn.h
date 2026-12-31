@@ -130,6 +130,10 @@
 /* For cxn_member: others were told the same key for this name. */
 #define CXN_IS_CONFIRMED 8
 
+/* For cxn_member: that isn't over Tor, though this node uses Tor; see
+ * cxn_show_ip(). */
+#define CXN_IS_SHOWN 16
+
 /* A port of a network for datagrams. */
 typedef struct cxn_datagrams cxn_datagrams;
 
@@ -267,6 +271,13 @@ char *cxn_safety_number(const cxn_net *net, const cxn_key *who);
  * They then learn your IP address, and you theirs. Over Tor nobody does, and it's
  * on from the start. 0 turns it off, and cuts what's open on direct links. */
 int cxn_allow_direct(const cxn_net *net, int yes);
+
+/* Over Tor only: let members who allow the same learn your IP address, the host
+ * included, and learn theirs. Then you can connect without Tor in between, even
+ * if neither could be reached from outside. It takes a public IPv6 address on
+ * both ends. 0 takes it back, and cuts what's open on such links. An error on a
+ * node that doesn't use Tor: there cxn_allow_direct() is all it takes. */
+int cxn_show_ip(const cxn_net *net, int yes);
 
 /* The next thing that happened since we came in. Returns CXN_TIMED_OUT if
  * nothing did in time, and CXN_ENDED after CXN_EVENT_ENDED. */

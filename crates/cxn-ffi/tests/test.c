@@ -514,6 +514,8 @@ int main(void) {
     puts("cuts");
     datagrams(bob, alice);
     puts("datagrams");
+    /* Without Tor there's nothing to show that isn't known. */
+    CHECK(cxn_show_ip(bob, 1) == CXN_FAILED);
     CHECK(cxn_allow_direct(bob, 1) == CXN_OK);
     CHECK(cxn_allow_direct(alice, 1) == CXN_OK);
     streams(bob, alice);

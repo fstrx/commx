@@ -94,6 +94,9 @@ pub const CXN_IS_ME: u32 = 2;
 pub const CXN_IS_DIRECT: u32 = 4;
 /// For cxn_member: others were told the same key for this name.
 pub const CXN_IS_CONFIRMED: u32 = 8;
+/// For cxn_member: that isn't over Tor, though this node uses Tor; see
+/// cxn_show_ip().
+pub const CXN_IS_SHOWN: u32 = 16;
 
 /// Streams coming in that wait for cxn_accept(). More are refused.
 const BACKLOG: usize = 64;
@@ -753,6 +756,7 @@ pub unsafe extern "C" fn cxn_members(
                 flags: flag(m.is_host, CXN_IS_HOST)
                     | flag(m.is_me, CXN_IS_ME)
                     | flag(m.direct, CXN_IS_DIRECT)
+                    | flag(m.shown, CXN_IS_SHOWN)
                     | flag(!m.confirmed_by.is_empty(), CXN_IS_CONFIRMED),
             };
             unsafe { members.add(i).write(one) };
@@ -806,6 +810,24 @@ pub unsafe extern "C" fn cxn_allow_direct(net: *const cxn_net, yes: c_int) -> c_
         let n = unsafe { get(net) }?;
         let _in = n.rt.handle.enter();
         n.net.allow_direct(yes != 0);
+        Ok(())
+    })
+}
+
+/// Over Tor only: let members who allow the same learn your IP address, the host
+/// included, and learn theirs. Then you can connect without Tor in between, even
+/// if neither could be reached from outside. It takes a public IPv6 address on
+/// both ends. 0 takes it back, and cuts what's open on such links. An error on a
+/// node that doesn't use Tor: there cxn_allow_direct() is all it takes.
+///
+/// # Safety
+/// Pointers are NULL or valid.
+#[no_mangle]
+pub unsafe extern "C" fn cxn_show_ip(net: *const cxn_net, yes: c_int) -> c_int {
+    code(|| {
+        let n = unsafe { get(net) }?;
+        let _in = n.rt.handle.enter();
+        n.net.show_ip(yes != 0)?;
         Ok(())
     })
 }
