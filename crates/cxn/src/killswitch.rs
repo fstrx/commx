@@ -317,10 +317,12 @@ fn tick_one(net: &mut Network, now: Instant) -> Vec<Due> {
     net.tunnels.ping_direct();
     let mut due = Vec::new();
     let resume = net.cfg.resume;
+    let silence = Duration::from_secs(net.cfg.silence_secs());
     let mut look = |kind: PeerKind, p: &Peer| {
-        if now.duration_since(p.last_seen) > grace {
+        let silent = now.duration_since(p.last_seen);
+        if silent > grace {
             due.push(Due::Gone(kind, "timed out"));
-        } else if p.overflowed() && resume {
+        } else if resume && (p.overflowed() || silent > silence) {
             due.push(Due::Lost(kind, p.conn));
         } else if p.overflowed() {
             due.push(Due::Gone(kind, "can't keep up"));

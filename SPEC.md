@@ -620,8 +620,10 @@ reused, so a nuke signature can't be replayed against anything else.
 
 ### 12.4 Coming back
 
-With `resume` set, a closed connection isn't a drop yet. The member has the
-grace window to open a new one:
+With `resume` set, a closed connection isn't a drop yet. Nor is one that has
+been silent for `clamp(grace_secs / 4, 2 × heartbeat + 1, 30)` seconds: a
+network that goes away closes nothing, so both ends take the connection for
+broken then. The member has the rest of the grace window to open a new one:
 
 ```
 M: dial addr, Noise XX → h

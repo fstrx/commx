@@ -297,6 +297,45 @@ async fn everything_stops_with_the_network_or_the_membership() {
     assert!(matches!(connect(&c, &id, &bob, 5).await, Err(Gone::Network(_))));
 }
 
+/// Nobody says goodbye when a network goes away.
+#[tokio::test]
+async fn a_link_gone_silent_is_replaced_in_time() {
+    for resume in [true, false] {
+        let (a, b) = (node(false).await, node(false).await);
+        let id = found(&a, resume);
+        dgram::join(&a, &id, "bob", &b).await;
+        let silent = |p: &Program, secs| {
+            let ago = std::time::Instant::now() - Duration::from_secs(secs);
+            let mut p = lock(p);
+            match &mut p.node.network_mut(&id).unwrap().role {
+                Role::Host { peers } => peers.values_mut().for_each(|p| p.last_seen = ago),
+                Role::Member { host } => host.last_seen = ago,
+            }
+            p.node.tick();
+            let net = p.node.network(&id).unwrap();
+            (net.lost.is_some(), net.away.len())
+        };
+        // Two missed heartbeats, and a little: 7 of the 10 seconds.
+        assert_eq!(silent(&b, 6), (false, 0));
+        assert_eq!(silent(&a, 8), (false, resume as usize));
+        assert_eq!(silent(&b, 8), (resume, 0));
+        if resume {
+            let back = || {
+                let (a, b) = (lock(&a), lock(&b));
+                let (a, b) = (a.node.network(&id).unwrap(), b.node.network(&id).unwrap());
+                a.away.is_empty() && b.lost.is_none()
+            };
+            for _ in 0..100 {
+                if back() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(back());
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_broken_link_breaks_its_tunnels_and_new_ones_work_after_it_is_back() {
     let a = node(true).await;

@@ -58,6 +58,11 @@ Unreleased
     address, so it's off unless both say so, and it takes IPv6 on both ends.
     Otherwise everything stays on Tor, slower.
 
+  - Fixed: when a network just went away (Wi-Fi off, a cable pulled), cxn
+    networks and rooms made with --reconnect ended after 15 seconds without a
+    single attempt to connect again. That happens after about 11 seconds of
+    silence now.
+
   - Fixed: Tor sometimes didn't start at the first attempt ("read tor auth
     cookie").
 

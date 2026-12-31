@@ -66,6 +66,14 @@ impl RoomConfig {
     pub fn heartbeat_secs(&self) -> u64 {
         (self.grace_secs / 3).clamp(1, 5)
     }
+
+    /// A connection that's been silent for longer than this is as good as
+    /// broken: the network at one end may be gone without anyone saying so. In
+    /// a room with `resume` that leaves the rest of the grace window to come
+    /// back. (If it's too short for that, this is longer than the window.)
+    pub fn silence_secs(&self) -> u64 {
+        (self.grace_secs / 4).clamp(2 * self.heartbeat_secs() + 1, 30)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
