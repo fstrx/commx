@@ -11,6 +11,8 @@ Alice's and Bob's machines each other's IP address. It takes about five minutes.
 else.
 
     --tor         everything over Tor, on both machines. Slower, needs `tor`
+    --show-ip     the same, but Tor is only used to meet, if both can (IPv6).
+                  Tells Alice's and Bob's machines each other's IP address
     --cxn PATH    which cxn to use, if not the installed one
     --start "..." more for `cxn start`, e.g. --start "--advertise 192.168.1.5:4790"
     --no-break    don't ask for the network to be cut
@@ -64,6 +66,7 @@ class Cxn:
         self.dir = tempfile.mkdtemp(prefix="cxn2-", dir=None if os.name == "nt" else "/tmp")
         self.maps = []
         self.tor = args.tor
+        self.show = ["--show-ip"] if args.show_ip else []
         try:
             self.ok("start", *(["--tor"] if args.tor else []), *shlex.split(start or args.start))
         except BaseException:
@@ -168,7 +171,7 @@ def bob(cxn, mika):
     game.bind(("127.0.0.1", 0))
     threading.Thread(target=echo, args=(game,), daemon=True).start()
 
-    invite = cxn.ok("new", "lounge", "--as", "bob")
+    invite = cxn.ok("new", "lounge", "--as", "bob", *cxn.show)
     if mika:
         mika.ok("join", invite, "--as", "mika", "--direct")
         mika.ok("expose", str(site.server_port), "--port", "80", "--as", "web")
@@ -295,7 +298,7 @@ def alice(cxn, args):
     invite = input("Bob's invite: ").strip()
 
     start = time.monotonic()
-    cxn.ok("join", invite, "--as", "alice", *([] if slow else ["--direct"]))
+    cxn.ok("join", invite, "--as", "alice", *(cxn.show if slow else ["--direct"]))
     note("join", f"{time.monotonic() - start:.1f} s")
     say("\nBob should see this number too:\n")
     say("    " + cxn.ok("verify", "bob.lounge") + "\n")
@@ -310,6 +313,18 @@ def alice(cxn, args):
 
     attempt("what bob shares", listed)
     web, play = cxn.map("bob.lounge:80"), cxn.map("bob.lounge:81", "--udp")
+
+    def outside():
+        start = time.monotonic()
+        while "outside Tor" not in cxn.ok("ls"):
+            fetch(web, "/hello", limit)
+            if time.monotonic() - start > 90:
+                raise RuntimeError("none after 90 s, so it all goes over Tor")
+            time.sleep(1)
+        return f"after {time.monotonic() - start:.1f} s"
+
+    if cxn.show and attempt("a link to bob outside Tor", outside):
+        slow, size = False, 100_000_000
 
     def small():
         times = []
@@ -362,9 +377,11 @@ def alice(cxn, args):
                 raise RuntimeError("none after a minute, so it all goes through bob")
             time.sleep(1)
 
-    if not slow:
+    if not cxn.tor:
         attempt("a direct link to mika", direct)
 
+    # What was cut starts over Tor again.
+    slow = cxn.tor
     if not args.no_break:
         say("\nNow cut this machine's network (Wi-Fi off), count to ten, and turn it on again.")
         input("Press Enter once it's back on. ")
@@ -400,11 +417,13 @@ def main():
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("who", choices=["bob", "alice"])
     p.add_argument("--tor", action="store_true")
+    p.add_argument("--show-ip", action="store_true")
     p.add_argument("--cxn", default="cxn")
     p.add_argument("--start", default="", metavar='"..."')
     p.add_argument("--no-break", action="store_true")
     p.add_argument("--mika", default="", help=argparse.SUPPRESS)  # for her `cxn start`
     args = p.parse_args()
+    args.tor |= args.show_ip
     cxn = Cxn(args)
     failed = mika = None
     try:
@@ -414,7 +433,8 @@ def main():
                 mika = Cxn(args, args.mika or f"--listen {any_port}")
             bob(cxn, mika)
         else:
-            report.append(f"{cxn.ok('--version')}, {'Tor' if args.tor else 'direct'}, alice on "
+            kind = "Tor to meet" if args.show_ip else "Tor" if args.tor else "direct"
+            report.append(f"{cxn.ok('--version')}, {kind}, alice on "
                           f"{platform.system()} {platform.release()} {platform.machine()}")
             alice(cxn, args)
     except (KeyboardInterrupt, EOFError):
