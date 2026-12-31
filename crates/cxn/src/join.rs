@@ -160,7 +160,7 @@ async fn greet<A: App>(
         // Password invite: prove who we are first, then take the proof.
         WireMsg::JoinHello { room_id, token } if only.is_none_or(|o| o == room_id) => {
             let hello =
-                with(shared, None, |a| a.node().pw_hello(&room_id, &token, &handshake_hash))
+                with(shared, None, |a| a.node().pw_hello(&room_id, &token, &handshake_hash, from))
                     .map_err(internal)
                     .and_then(|r| r);
             let failed = hello.is_err();
@@ -172,7 +172,7 @@ async fn greet<A: App>(
                 WireMsg::JoinReqPw { caps, room_id: r, token: t, member, sig, proof }
                     if r == room_id && t == token =>
                 {
-                    let auth = JoinAuth::Password { token, proof };
+                    let auth = JoinAuth::Password { token, proof, from };
                     (room_id, Hello::Join { auth, member, sig, caps })
                 }
                 _ => return None,

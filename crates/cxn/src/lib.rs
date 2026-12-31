@@ -68,7 +68,7 @@ pub use tunnel::{Datagram, Life, MAX_DATAGRAM};
 /// What [`Node`] is built on: the program shares a lock with the networks and
 /// handles their events itself.
 pub mod engine {
-    pub use crate::admit::PW_MAX_FAILS;
+    pub use crate::admit::{Paused, PW_MAX_FAILS, PW_MAX_FAILS_ALL};
     pub use crate::api::{bind, reachable_at};
     pub use crate::app::{lock, pump, App, Event, PeerKind, Shared, Submission};
     pub use crate::join::join;

@@ -121,9 +121,10 @@ pub enum Event {
     },
 
     /// Host: someone used the password invite with a wrong password.
-    /// `paused`: once too often, so it stops answering for a while.
+    /// `paused`: once too often, so it stops answering them, or everyone, for
+    /// a while.
     WrongPassword {
-        paused: bool,
+        paused: Option<crate::admit::Paused>,
     },
     /// Host: someone waits to be let in (`Node::answer`).
     Knock {

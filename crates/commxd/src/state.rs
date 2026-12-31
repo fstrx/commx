@@ -273,13 +273,19 @@ impl Room<'_> {
                 "⚠ {name} was told something else about who is in this room; the host may be lying"
             )),
 
-            Event::WrongPassword { paused: false } => {
+            Event::WrongPassword { paused: None } => {
                 self.system("⚠ someone tried the password invite with a wrong password")
             }
-            Event::WrongPassword { paused: true } => self.system(format!(
-                "⚠ wrong invite password ({} in 10 min): password invite paused",
+            Event::WrongPassword { paused: Some(cxn::engine::Paused::Them) } => {
+                self.system(format!(
+                "⚠ wrong invite password ({} in 10 min from one address): password invite paused \
+                 for that address",
                 cxn::engine::PW_MAX_FAILS
-            )),
+            ))
+            }
+            Event::WrongPassword { paused: Some(cxn::engine::Paused::Everyone) } => self.system(
+                "⚠ too many wrong invite passwords in 10 min: password invite paused for everyone",
+            ),
             Event::Knock { name, fingerprint } => {
                 self.system(format!(
                     "🚪 {name} [{fingerprint}] wants to join: /approve {name} or /deny {name}"

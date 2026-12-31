@@ -34,6 +34,11 @@ Unreleased
     compare the certificate's fingerprint. If a proxy in front already adds
     HTTPS, use --web-http. With --tor nothing changes.
 
+  - Someone who has a password invite's code but not the password can no longer
+    pause it for everyone from one address: five wrong passwords now pause it
+    for that address, 20 from anywhere for all. Over Tor addresses can't be told
+    apart, so it stays at five for all.
+
   - Android: an invite or message you copy is taken off the clipboard after 60
     s, as the desktop client does with invites. If you're in another app by
     then, it happens when you come back.

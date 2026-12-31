@@ -402,9 +402,11 @@ H:     then as §9.1 from "verify sig"
 - A proof is bound to `h`, so a captured proof is worthless on any other
   connection. A man in the middle never gets a proof, because they can't
   produce `HostProof`.
-- **Online guessing** is limited: after 5 wrong proofs within 10 minutes, the
-  host pauses the invite (answering `JoinHello` with `JoinDenied`) until the
-  oldest failure ages out. The host's own user is shown every failure.
+- **Online guessing** is limited: after 5 wrong proofs within 10 minutes from
+  one address (one /64 for IPv6), or 20 from all together, the host pauses the
+  invite for that address, or for everyone (answering `JoinHello` with `JoinDenied`),
+  until the oldest failure ages out. Over Tor all count as one address. The
+  host's own user is shown every failure.
 - The cost is low (19 MiB) because browsers must compute it, and offline
   guessing requires being the host, who knows the password anyway.
 

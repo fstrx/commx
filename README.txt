@@ -208,8 +208,10 @@ channel from the code. The password never crosses the network: joiners prove
 they know it with a key derived from it (Argon2id) and bound to the encrypted
 connection. They only send that proof after the host has proven, on the same
 connection, that it is the invite's host, so someone intercepting the connection
-gets nothing to guess against offline. Five wrong passwords in 10 minutes pause
-the invite, and the host sees every failed attempt.
+gets nothing to guess against offline. Five wrong passwords in 10 minutes from
+one address pause the invite for that address, 20 from anywhere pause it for
+everyone, and the host sees every failed attempt. Over Tor addresses can't be
+told apart, so there five pause it for everyone.
 
 Send invite codes over a channel you trust. Each side shows a fingerprint for
 the other ([abcd-efgh-...]); compare fingerprints once, out of band. Panic

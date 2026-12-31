@@ -12,6 +12,7 @@ use commx_core::wire::{channel_binding, resume_bytes, WireMsg};
 use commx_core::RoomId;
 use rand::{rngs::OsRng, RngCore};
 use std::collections::VecDeque;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use unicode_security::confusable_detection::skeleton;
@@ -42,9 +43,12 @@ pub(crate) struct Waiting {
     answer: oneshot::Sender<bool>,
 }
 
-/// Wrong passwords tolerated per network within `PW_FAIL_WINDOW` before the
-/// password invite stops answering until older failures age out.
+/// Wrong passwords tolerated from one place within `PW_FAIL_WINDOW` before the
+/// password invite stops answering there until older failures age out.
 pub const PW_MAX_FAILS: usize = 5;
+/// The same for everyone together, or guessing from many addresses would have
+/// no limit.
+pub const PW_MAX_FAILS_ALL: usize = 20;
 const PW_FAIL_WINDOW: Duration = Duration::from_secs(10 * 60);
 
 /// A reusable `cx2:` invite (host only). Lives and dies with the network.
@@ -52,16 +56,45 @@ pub(crate) struct PwInvite {
     token: [u8; 16],
     /// `invite::password_key`; wiped on drop.
     key: Zeroizing<[u8; 32]>,
-    fails: VecDeque<Instant>,
+    /// When, and from where.
+    fails: VecDeque<(Instant, IpAddr)>,
+}
+
+/// Who gets no more tries at a password for now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Paused {
+    /// Whoever comes from the same address.
+    Them,
+    Everyone,
+}
+
+/// An IPv6 customer has at least a whole /64 to pick addresses from.
+fn place(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        ip if ip.is_loopback() => Ipv4Addr::LOCALHOST.into(),
+        IpAddr::V6(ip) => Ipv6Addr::from(u128::from(ip) >> 64 << 64).into(),
+        v4 => v4,
+    }
 }
 
 impl PwInvite {
-    /// Too many recent wrong passwords?
-    fn locked(&mut self, now: Instant) -> bool {
-        while self.fails.front().is_some_and(|t| now.duration_since(*t) > PW_FAIL_WINDOW) {
+    /// Too many recent wrong passwords for someone from there to try? Over Tor
+    /// everyone comes from this machine, so there it's one limit for all.
+    fn paused(&mut self, now: Instant, from: IpAddr) -> Option<Paused> {
+        while self.fails.front().is_some_and(|(t, _)| now.duration_since(*t) > PW_FAIL_WINDOW) {
             self.fails.pop_front();
         }
-        self.fails.len() >= PW_MAX_FAILS
+        let from = place(from);
+        if self.fails.len() >= PW_MAX_FAILS_ALL {
+            return Some(Paused::Everyone);
+        }
+        let theirs = self.fails.iter().filter(|(_, at)| *at == from).count();
+        let who = if from.is_loopback() { Paused::Everyone } else { Paused::Them };
+        (theirs >= PW_MAX_FAILS).then_some(who)
+    }
+
+    fn failed(&mut self, now: Instant, from: IpAddr) {
+        self.fails.push_back((now, place(from)));
     }
 }
 
@@ -70,7 +103,7 @@ pub(crate) enum JoinAuth {
     /// Single-use `cx1:` token.
     Token([u8; 16]),
     /// `cx2:` token plus a channel-bound password proof.
-    Password { token: [u8; 16], proof: [u8; 32] },
+    Password { token: [u8; 16], proof: [u8; 32], from: IpAddr },
 }
 
 impl Network {
@@ -185,12 +218,13 @@ impl Node {
         id: &RoomId,
         token: &[u8; 16],
         handshake_hash: &[u8],
+        from: IpAddr,
     ) -> std::result::Result<WireMsg, String> {
         let net = self.nets.get_mut(id).ok_or("invite invalid or revoked")?;
         let Some(pw) = net.pw_invite.as_mut().filter(|p| &p.token == token) else {
             return Err("invite invalid or revoked".into());
         };
-        if pw.locked(Instant::now()) {
+        if pw.paused(Instant::now(), from).is_some() {
             return Err("too many wrong passwords; try again later".into());
         }
         Ok(WireMsg::HostProof {
@@ -220,7 +254,7 @@ impl Node {
                     return deny("invite invalid, used or expired");
                 }
             }
-            JoinAuth::Password { token, proof } => {
+            JoinAuth::Password { token, proof, from } => {
                 let Some(net) = self.nets.get_mut(id) else {
                     return deny("invite invalid or revoked");
                 };
@@ -228,12 +262,12 @@ impl Node {
                     return deny("invite invalid or revoked");
                 };
                 let now = Instant::now();
-                if pw.locked(now) {
+                if pw.paused(now, *from).is_some() {
                     return deny("too many wrong passwords; try again later");
                 }
                 if !check_password_proof(&pw.key, handshake_hash, proof) {
-                    pw.fails.push_back(now);
-                    let paused = pw.locked(now);
+                    pw.failed(now, *from);
+                    let paused = pw.paused(now, *from);
                     net.tell(Event::WrongPassword { paused });
                     return deny("wrong password");
                 }
@@ -474,6 +508,41 @@ fn lookalike(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guessing_passwords_pauses_those_who_guess() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let new =
+            || PwInvite { token: [0; 16], key: Zeroizing::new([0; 32]), fails: VecDeque::new() };
+        let now = Instant::now();
+        let mut pw = new();
+        let fail = |pw: &mut PwInvite, from: &str, n: usize| {
+            (0..n).for_each(|_| pw.failed(now, ip(from)));
+        };
+        fail(&mut pw, "192.0.2.1", PW_MAX_FAILS - 1);
+        assert_eq!(pw.paused(now, ip("192.0.2.1")), None);
+        fail(&mut pw, "::ffff:192.0.2.1", 1);
+        assert_eq!(pw.paused(now, ip("192.0.2.1")), Some(Paused::Them));
+        assert_eq!(pw.paused(now, ip("192.0.2.2")), None, "others may still try");
+        // One home, many IPv6 addresses.
+        fail(&mut pw, "2001:db8:0:1::1", 2);
+        fail(&mut pw, "2001:db8:0:1:ffff::2", 3);
+        assert_eq!(pw.paused(now, ip("2001:db8:0:1::3")), Some(Paused::Them));
+        assert_eq!(pw.paused(now, ip("2001:db8:0:2::1")), None);
+        // From many places: all have to wait.
+        for i in 0..PW_MAX_FAILS_ALL - 2 * PW_MAX_FAILS {
+            assert_eq!(pw.paused(now, ip("192.0.2.2")), None);
+            fail(&mut pw, &format!("198.51.100.{i}"), 1);
+        }
+        assert_eq!(pw.paused(now, ip("192.0.2.2")), Some(Paused::Everyone));
+        let later = now + PW_FAIL_WINDOW + Duration::from_secs(1);
+        assert_eq!(pw.paused(later, ip("192.0.2.1")), None);
+        // Over Tor nobody can be told apart.
+        let mut pw = new();
+        fail(&mut pw, "127.0.0.1", PW_MAX_FAILS);
+        assert_eq!(pw.paused(now, ip("127.0.0.1")), Some(Paused::Everyone));
+        assert_eq!(pw.paused(now, ip("::1")), Some(Paused::Everyone));
+    }
 
     #[test]
     fn names_that_look_alike_count_as_the_same() {
