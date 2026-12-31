@@ -4,7 +4,7 @@
     python3 knock_probe.py      on both, at about the same time
 
 Each prints a code. Paste it into the other one. It takes up to five minutes,
-or two with --udp, which tries less.
+or two with --udp or --whisper, which try less.
 Needs Python 3.8 and nothing else, not even cxn.
 
 The code has this machine's IPv6 address in it, so send it privately. What's
@@ -129,6 +129,82 @@ def seen(sock, to, until):
                 froms.clear()
 
 
+# Some firewalls shut a way for good if the first packet comes from outside. So
+# one end whispers: its packets open its own router, but get only a few hops
+# far. The other end's are then the first that anyone sees.
+HOPS = (3, 4, 5)
+
+
+def hops(s, n):
+    s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_UNICAST_HOPS, n)
+
+
+def whisper_udp(sock, to, until, whisper, what):
+    n, heard, normal = 0, False, sock.getsockopt(socket.IPPROTO_IPV6, socket.IPV6_UNICAST_HOPS)
+    while time.time() < until:
+        n += 1
+        try:
+            hops(sock, HOPS[n % len(HOPS)] if whisper and not heard else normal)
+            sock.sendto(b"both" if heard else b"one", to)
+        except OSError as e:
+            trouble(what, e)
+        if select.select([sock], [], [], 0.2)[0]:
+            try:
+                data, who = sock.recvfrom(100)
+            except OSError:
+                continue
+            if who[:2] == to and data in (b"one", b"both"):
+                heard = True
+                if data == b"both":
+                    worked(what)
+
+
+def whisper_tcp(ip, port, to, until, whisper, what):
+    n = 0
+    while time.time() < until and what not in report:
+        n += 1
+        s = tcp(ip, port)
+        try:
+            if whisper:
+                hops(s, HOPS[n % len(HOPS)])
+            s.settimeout(0.15 if whisper else 1.5)
+            s.connect(to)
+            if shake(s, b"probe"):
+                return worked(what)
+        except OSError as e:
+            if not whisper:
+                trouble(what, e)
+        finally:
+            s.close()
+        if not whisper:
+            time.sleep(0.05)
+            continue
+        s = tcp(ip, port)
+        try:
+            s.listen(4)
+            s.settimeout(1)
+            peer, who = s.accept()
+            if who[:2] == to and shake(peer, b"probe"):
+                return worked(what)
+        except OSError:
+            pass
+        finally:
+            s.close()
+
+
+def whispers(start, ip, them, mine, ours, ports, first):
+    for turn in (0, 1):
+        we = (turn == 0) == first
+        who = "we whisper" if we else "they whisper"
+        time.sleep(max(0, start + 28 * turn - time.time()))
+        u, t = ("u-open", "t-both") if turn == 0 else ("u-both", "t-long")
+        whisper_udp(mine[u], (them, ports[u]), start + 28 * turn + 10, we, "UDP, " + who)
+        if mine[t].fileno() != -1:
+            mine[t].close()
+        time.sleep(max(0, start + 28 * turn + 12 - time.time()))
+        whisper_tcp(ip, ours[t], (them, ports[t]), start + 28 * turn + 26, we, "TCP, " + who)
+
+
 def call(ip, to, until, what):
     while time.time() < until and what + ", out" not in report:
         s = tcp(ip)
@@ -208,7 +284,8 @@ def one_round(start, ip, mine, them, ports):
 
 
 def main():
-    less = "--udp" in sys.argv[1:]
+    whisper = "--whisper" in sys.argv[1:]
+    less = "--udp" in sys.argv[1:] or whisper
     ip = our_ip()
     mine = {n: (udp if n[0] == "u" else tcp)(ip)
             for n in ("u-open", "u-both", "t-open", "t-both", "t-long")}
@@ -232,6 +309,9 @@ def main():
     for n in range(rounds):
         print(f"round {n + 1} of {rounds}, at {time.strftime('%H:%M', time.localtime(start + 60 * n))}"
               ", takes a minute ...", flush=True)
+        if whisper:
+            whispers(start + 60 * n, ip, them, mine, ours, ports, (ip, ours["u-open"]) < (them, ports["u-open"]))
+            continue
         if less:
             time.sleep(max(0, start + 60 * n - time.time()))
             seen(mine["u-both"], (them, ports["u-both"]), start + 60 * n + 30)
@@ -239,6 +319,12 @@ def main():
         one_round(start + 60 * n, ip, mine, them, ports)
     print(f"\nPlease report from here on:\n\n{platform.system()} {platform.release()}, "
           f"{'the SAME network as the other one' if same else 'different networks'}")
+    if whisper:
+        for what in ("UDP, we whisper", "UDP, they whisper",
+                     "TCP, we whisper", "TCP, they whisper"):
+            why = "" if what in report else errors.get(what, "")
+            print(f"{'yes' if what in report else 'NO ':<5}{what:<20}{why}")
+        return
     if less:
         for what in ("UDP, to the port we named", "UDP, to the port they saw",
                      "their port is the one they named", "their port was CHANGED on the way"):
