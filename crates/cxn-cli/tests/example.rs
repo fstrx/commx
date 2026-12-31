@@ -93,7 +93,14 @@ fn website() -> u16 {
                 let from = s.peer_addr().unwrap().port();
                 let mut first = String::new();
                 BufReader::new(s.try_clone().unwrap()).read_line(&mut first).unwrap();
+                // `cxn expose` only looks whether anyone answers, and is gone.
+                if first.is_empty() {
+                    return;
+                }
                 write!(s, "HTTP/1.0 200 OK\r\n\r\n{from} {first}").unwrap();
+                // Not just by dropping it: on Windows, a program that another
+                // test starts right now may get a copy, which keeps it open.
+                let _ = s.shutdown(std::net::Shutdown::Write);
             });
         }
     });
