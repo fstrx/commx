@@ -22,6 +22,8 @@ pub const ONION_PORT: u16 = 4700;
 
 /// Longest wait for tor to answer one control command.
 const CMD_TIMEOUT: Duration = Duration::from_secs(20);
+/// Bytes in the file that lets us control it.
+const COOKIE: usize = 32;
 
 /// How to run tor.
 #[derive(Clone, Debug, Default)]
@@ -177,7 +179,16 @@ impl Tor {
         let (r, w) = TcpStream::connect(ctl_addr).await?.into_split();
         let mut ctl = Ctl { r: BufReader::new(r), w, broken: false };
 
-        let cookie = std::fs::read(&cookie_file).context("read tor auth cookie")?;
+        // It may write this one a little later.
+        let mut cookie = std::fs::read(&cookie_file);
+        for _ in 0..50 {
+            if cookie.as_ref().is_ok_and(|c| c.len() == COOKIE) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            cookie = std::fs::read(&cookie_file);
+        }
+        let cookie = cookie.context("read tor auth cookie")?;
         ctl.cmd(&format!("AUTHENTICATE {}", hex::encode(cookie))).await?;
         ctl.cmd("TAKEOWNERSHIP").await?;
         ctl.cmd("RESETCONF __OwningControllerProcess").await?;
