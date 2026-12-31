@@ -3,7 +3,8 @@
 
     python3 knock_probe.py      on both, at about the same time
 
-Each prints a code. Paste it into the other one. It takes up to five minutes.
+Each prints a code. Paste it into the other one. It takes up to five minutes,
+or two with --udp, which tries less.
 Needs Python 3.8 and nothing else, not even cxn.
 
 The code has this machine's IPv6 address in it, so send it privately. What's
@@ -102,6 +103,32 @@ def beat(sock, to, hear, until, what):
                 trouble(what, e)
 
 
+def seen(sock, to, until):
+    """Like `beat`, but also answers to wherever the other one's packets really
+    come from: something on the way may change their port."""
+    froms = set()
+    while time.time() < until:
+        for data, where in [(b"named", to)] + [(b"seen", f) for f in froms]:
+            try:
+                sock.sendto(data, where)
+            except OSError as e:
+                trouble("UDP, sending", e)
+        if select.select([sock], [], [], 0.2)[0]:
+            try:
+                data, who = sock.recvfrom(100)
+            except OSError:
+                continue
+            if who[0] != to[0] or data not in (b"named", b"seen"):
+                continue
+            froms.add(who[:2])
+            worked("UDP, to the port we named" if data == b"named"
+                   else "UDP, to the port they saw")
+            worked("their port is the one they named" if who[1] == to[1]
+                   else "their port was CHANGED on the way")
+            if len(froms) > 8:
+                froms.clear()
+
+
 def call(ip, to, until, what):
     while time.time() < until and what + ", out" not in report:
         s = tcp(ip)
@@ -181,6 +208,7 @@ def one_round(start, ip, mine, them, ports):
 
 
 def main():
+    less = "--udp" in sys.argv[1:]
     ip = our_ip()
     mine = {n: (udp if n[0] == "u" else tcp)(ip)
             for n in ("u-open", "u-both", "t-open", "t-both", "t-long")}
@@ -200,11 +228,22 @@ def main():
         sys.exit("That's this machine's own code.")
     # Both go by the clock, so nobody has to press anything at the same time.
     start = (int(time.time() + 3) // 60 + 1) * 60
-    for n in range(ROUNDS):
-        print(f"round {n + 1} of {ROUNDS} ...", flush=True)
+    rounds = 2 if less else ROUNDS
+    for n in range(rounds):
+        print(f"round {n + 1} of {rounds}, at {time.strftime('%H:%M', time.localtime(start + 60 * n))}"
+              ", takes a minute ...", flush=True)
+        if less:
+            time.sleep(max(0, start + 60 * n - time.time()))
+            seen(mine["u-both"], (them, ports["u-both"]), start + 60 * n + 30)
+            continue
         one_round(start + 60 * n, ip, mine, them, ports)
     print(f"\nPlease report from here on:\n\n{platform.system()} {platform.release()}, "
           f"{'the SAME network as the other one' if same else 'different networks'}")
+    if less:
+        for what in ("UDP, to the port we named", "UDP, to the port they saw",
+                     "their port is the one they named", "their port was CHANGED on the way"):
+            print(f"{'yes' if what in report else 'NO ':<5}{what}")
+        return print(errors or "")
     for what in ("UDP, uninvited", "UDP, both at once", "TCP, uninvited, in",
                  "TCP, uninvited, out", "TCP, both at once", "TCP, both at once, patiently"):
         why = errors.get(what.replace(", in", "").replace(", out", "")
