@@ -2,8 +2,23 @@ Changelog
 =========
 
 
-Unreleased
-----------
+0.10.0
+------
+
+Easier to start: one command installs commx, and "commx" starts everything it
+needs. And easier to reach each other: cxn finds a direct way between two
+members in more networks.
+
+Rooms and networks work with 0.9.0 and 0.10.0 mixed. What's new between two
+people needs 0.10.0 at both ends.
+
+Nobody outside the project has reviewed commx. For this release an AI went
+through the code twice, and what it found is fixed below. cxn has now run
+between two real machines, in one network and from a phone's hotspot. The new
+Android version hasn't been tried on a real phone yet.
+
+commx
+~~~~~
 
   - On macOS and Linux, one command installs commx. See README.md. What was in
     the README is now MANUAL.txt.
@@ -13,29 +28,27 @@ Unreleased
     stops by itself when you've left the last room and closed commx. With an
     invite that only works over Tor, "commx join" uses Tor.
 
-  - cxn from C: the new library cxn-ffi, for C and every language that can call
-    it. Streams are ordinary sockets. Its README (crates/cxn-ffi/README.md)
-    says how to build and use it.
+  - What you type stays with the room you type it in. Before, a room that opened
+    while you were typing, or switching rooms, took the draft along, and Enter
+    sent it there. On Android too.
 
-  - Hosting from home: "cxn new lounge --open-port" (and "commxd --open-port")
-    asks your router to let friends in, over PCP, NAT-PMP or UPnP, and closes
-    the port again at the end. It's off unless you ask, because invites then
-    have your IP address. It can't help if your provider shares one address
-    among many customers; cxn tells you if so.
+  - When a message expires or is deleted, a reply no longer shows what it said,
+    and Up no longer brings it back. Replies also follow edits.
 
-  - An invite can name several addresses, and a member who comes back tries all
-    of them. Only invites made with --open-port do, and 0.9.0 can't read those:
-    "can't reach" there means that your friend has to update.
+  - Photos are recognised by their contents, not their name. A file that may say
+    where and when it was made, and that commx can't clean, isn't sent any more
+    unless you say so: "/send --as-is", or a button in the browser and on
+    Android.
 
-  - Fixed: a node that had no IPv4 address when it started (offline, or in a
-    network with IPv6 only) took 127.0.0.1 for its own address. Invites from it
-    led nowhere, and a member it allowed direct links with could make it connect
-    to ports of its own machine, though without seeing what came of it. It now
-    uses its IPv6 address, and never connects to itself because of a guess.
+  - The microphone: letting go of Space always ends push-to-talk, also after
+    typing something meanwhile or switching to another window. Only the window
+    where you typed /call records, and quitting it hangs up. If a window misses
+    a hangup, it stops recording until it knows better. In the browser, a call
+    that fails to start lets go of the microphone.
 
-  - Fixed: after "cxn open", a part of the browser that was slow to stop could
-    put its temporary profile back after it was deleted. All of the browser is
-    stopped now, and cxn checks that the profile stays gone.
+  - What a slow client is shown is always in the order it happened. Before,
+    reloading a room's history could bring back a deleted message, or miss a new
+    one.
 
   - "commxd --web" now serves the browser client over HTTPS unless you say
     otherwise, so nobody on the way can change the page's code, if your friends
@@ -47,12 +60,39 @@ Unreleased
     for that address, 20 from anywhere for all. Over Tor addresses can't be told
     apart, so it stays at five for all.
 
-  - Android: an invite or message you copy is taken off the clipboard after 60
+  - /invite --uses and --ttl now say what you asked for, and invites are no
+    longer shown outside their room, where they outlived it.
+
+  - A file you cancel in its last moments stays cancelled. In the browser, one
+    lost file announcement no longer holds up all files after it. "commx send"
+    no longer says it failed when the text had a tab in it.
+
+  - Starting commxd removes only its own leftovers from <data-dir>/blobs, not
+    everything in there, and it leaves the permissions of a data folder that
+    was there before as they are. The same goes for cxn.
+
+Android
+~~~~~~~
+
+  - After "Quit", nothing of the rooms is left in the app, and it can
+    be started again without closing it first.
+
+  - An invite or message you copy is taken off the clipboard after 60
     s, as the desktop client does with invites. If you're in another app by
     then, it happens when you come back.
 
-  - Updated curve25519-dalek to 4.1.4 (RUSTSEC-2026-0620). The bug needs a build
-    with a nightly compiler, which ours aren't.
+cxn
+~~~
+
+  - Hosting from home: "cxn new lounge --open-port" (and "commxd --open-port")
+    asks your router to let friends in, over PCP, NAT-PMP or UPnP, and closes
+    the port again at the end. It's off unless you ask, because invites then
+    have your IP address. It can't help if your provider shares one address
+    among many customers; cxn tells you if so.
+
+  - An invite can name several addresses, and a member who comes back tries all
+    of them. Only invites made with --open-port do, and 0.9.0 can't read those:
+    "can't reach" there means that your friend has to update.
 
   - Direct links between two members who are both behind routers: with "cxn
     direct" they now connect to each other at the same moment, which most
@@ -86,55 +126,39 @@ Unreleased
     seconds. It also takes that long now until it ends when its host is gone
     without a word. Rooms in commx keep their 15 seconds.
 
+  - A network whose host calls it "cxn" is now called cxn-2 on your side.
+    Names like bob.cxn didn't work.
+
+  - Fixed: a node that had no IPv4 address when it started (offline, or in a
+    network with IPv6 only) took 127.0.0.1 for its own address. Invites from it
+    led nowhere, and a member it allowed direct links with could make it connect
+    to ports of its own machine, though without seeing what came of it. It now
+    uses its IPv6 address, and never connects to itself because of a guess.
+
+  - Fixed: after "cxn open", a part of the browser that was slow to stop could
+    put its temporary profile back after it was deleted. All of the browser is
+    stopped now, and cxn checks that the profile stays gone.
+
   - Fixed: Tor sometimes didn't start at the first attempt ("read tor auth
     cookie").
 
   - "cxn start" always says why a node couldn't start, for example because its
     port is taken. Sometimes it only said "the node stopped".
 
+  - Updated curve25519-dalek to 4.1.4 (RUSTSEC-2026-0620). The bug needs a build
+    with a nightly compiler, which ours aren't.
+
+For programs
+~~~~~~~~~~~~
+
+  - cxn from C: the new library cxn-ffi, for C and every language that can call
+    it. Streams are ordinary sockets. Its README (crates/cxn-ffi/README.md)
+    says how to build and use it.
+
   - For Rust programs: Options::grace is an Option now. New: Net::show_ip,
     Stream::into_socket, for code that wants a std::net::TcpStream, and
     Node::open_port.
 
-
-  - What you type stays with the room you type it in. Before, a room that opened
-    while you were typing, or switching rooms, took the draft along, and Enter
-    sent it there. On Android too.
-
-  - When a message expires or is deleted, a reply no longer shows what it said,
-    and Up no longer brings it back. Replies also follow edits.
-
-  - Photos are recognised by their contents, not their name. A file that may say
-    where and when it was made, and that commx can't clean, isn't sent any more
-    unless you say so: "/send --as-is", or a button in the browser and on
-    Android.
-
-  - The microphone: letting go of Space always ends push-to-talk, also after
-    typing something meanwhile or switching to another window. Only the window
-    where you typed /call records, and quitting it hangs up. If a window misses
-    a hangup, it stops recording until it knows better. In the browser, a call
-    that fails to start lets go of the microphone.
-
-  - What a slow client is shown is always in the order it happened. Before,
-    reloading a room's history could bring back a deleted message, or miss a new
-    one.
-
-  - Starting commxd removes only its own leftovers from <data-dir>/blobs, not
-    everything in there, and it leaves the permissions of a data folder that
-    was there before as they are. The same goes for cxn.
-
-  - Android: after "Quit", nothing of the rooms is left in the app, and it can
-    be started again without closing it first.
-
-  - /invite --uses and --ttl now say what you asked for, and invites are no
-    longer shown outside their room, where they outlived it.
-
-  - A file you cancel in its last moments stays cancelled. In the browser, one
-    lost file announcement no longer holds up all files after it. "commx send"
-    no longer says it failed when the text had a tab in it.
-
-  - A network whose host calls it "cxn" is now called cxn-2 on your side.
-    Names like bob.cxn didn't work.
 
 0.9.0
 -----

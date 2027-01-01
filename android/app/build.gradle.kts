@@ -11,8 +11,8 @@ android {
         applicationId = "io.github.fstrx.commx"
         minSdk = 26 // AAudio
         targetSdk = 36
-        versionCode = 12
-        versionName = "0.9.0"
+        versionCode = 13
+        versionName = "0.10.0"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }
 

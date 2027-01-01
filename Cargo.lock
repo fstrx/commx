@@ -548,7 +548,7 @@ dependencies = [
 
 [[package]]
 name = "commx"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -566,7 +566,7 @@ dependencies = [
 
 [[package]]
 name = "commx-android"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "commx-core",
@@ -582,7 +582,7 @@ dependencies = [
 
 [[package]]
 name = "commx-core"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -609,7 +609,7 @@ dependencies = [
 
 [[package]]
 name = "commx-radio"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -624,7 +624,7 @@ dependencies = [
 
 [[package]]
 name = "commx-voice"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "commx-core",
@@ -635,7 +635,7 @@ dependencies = [
 
 [[package]]
 name = "commx-web"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -654,7 +654,7 @@ dependencies = [
 
 [[package]]
 name = "commxd"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -922,7 +922,7 @@ dependencies = [
 
 [[package]]
 name = "cxn"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -948,7 +948,7 @@ dependencies = [
 
 [[package]]
 name = "cxn-cli"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -965,7 +965,7 @@ dependencies = [
 
 [[package]]
 name = "cxn-ffi"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "anyhow",
  "cbindgen",
