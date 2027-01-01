@@ -240,6 +240,9 @@ pub struct RoomSummary {
     /// Radio rooms: seconds until the budget allows another message.
     #[serde(default)]
     pub send_wait_secs: Option<u64>,
+    /// The call that's running here.
+    #[serde(default)]
+    pub call: Option<CallInfo>,
 }
 
 /// One row of `/who`.
@@ -358,9 +361,14 @@ pub enum IpcEvent {
         /// SHA-256 of the web client's self-signed certificate (`--web-tls`).
         #[serde(default)]
         web_cert: Option<String>,
-        /// Reusable password invite (`cx2:`) rather than single use.
+        /// Password invite (`cx2:`): works until the room ends or it's
+        /// revoked. Otherwise, for how many people and seconds it is.
         #[serde(default)]
         reusable: bool,
+        #[serde(default)]
+        uses: Option<u32>,
+        #[serde(default)]
+        ttl_secs: Option<u64>,
     },
     Room {
         room: RoomSummary,
@@ -388,6 +396,7 @@ pub enum IpcEvent {
         id: u64,
     },
     /// This client missed events: ask for `Status` and each room's `History`.
+    /// What it knows of calls may be wrong until then.
     Resync,
     /// This file wasn't sent, because it may say where and when it was made.
     /// `SendFile` with `as_is` sends it anyway.

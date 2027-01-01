@@ -21,6 +21,7 @@ use crate::state::{lock, Client, Room, Shared};
 use crate::transfer::send_file;
 use cxn::engine::supervise::io_backoff;
 use cxn::engine::transport::{Endpoint, Transport};
+use cxn::engine::INVITE_TTL;
 
 const MAX_LINE: usize = 64 * 1024;
 /// Requests one client may have waiting (a second of voice is 50).
@@ -245,7 +246,8 @@ fn show_invite(
     d: &crate::state::Daemon,
     id: &RoomId,
     code: String,
-    reusable: bool,
+    // For how many people and how long; `None`: a password invite.
+    limits: Option<(u32, Duration)>,
     tx: &Arc<Client>,
 ) {
     tx.send(IpcEvent::InviteCode {
@@ -254,8 +256,22 @@ fn show_invite(
         web_link: web_link(d, id, &code),
         code,
         web_cert: web_cert(d),
-        reusable,
+        reusable: limits.is_none(),
+        uses: limits.map(|l| l.0),
+        ttl_secs: limits.map(|l| l.1.as_secs()),
     });
+}
+
+fn new_invite(
+    d: &mut crate::state::Daemon,
+    id: &RoomId,
+    ttl: Duration,
+    uses: u32,
+    tx: &Arc<Client>,
+) -> Result<()> {
+    let code = d.change(|n| n.make_invite(id, Some(ttl), Some(uses)))?;
+    show_invite(d, id, code, Some((uses, ttl)), tx);
+    Ok(())
 }
 
 /// `/doctor`: what might be wrong here. Asks nobody outside this machine.
@@ -456,8 +472,7 @@ async fn handle(
             if transport.is_tor() {
                 ok(tx, "onion address publishing; friends may need ~1 min before /join connects");
             }
-            let code = d.change(|n| n.make_invite(&id, None, None))?;
-            show_invite(&d, &id, code, false, tx);
+            new_invite(&mut d, &id, INVITE_TTL, 1, tx)?;
         }
         IpcRequest::Kick { room_id, name, ban } => {
             let id = room_arg(&room_id)?;
@@ -510,9 +525,8 @@ async fn handle(
         IpcRequest::Invite { room_id, ttl_secs, uses } => {
             let id = room_arg(&room_id)?;
             let mut d = lock(shared);
-            let ttl = ttl_secs.map(Duration::from_secs);
-            let code = d.change(|n| n.make_invite(&id, ttl, uses))?;
-            show_invite(&d, &id, code, false, tx);
+            let ttl = ttl_secs.map_or(INVITE_TTL, Duration::from_secs);
+            new_invite(&mut d, &id, ttl, uses.unwrap_or(1), tx)?;
         }
         IpcRequest::InvitePassword { room_id, password } => {
             let id = room_arg(&room_id)?;
@@ -534,7 +548,7 @@ async fn handle(
                     "password invite created"
                 })
             });
-            show_invite(&d, &id, code, true, tx);
+            show_invite(&d, &id, code, None, tx);
         }
         IpcRequest::InviteRevoke { room_id } => {
             let id = room_arg(&room_id)?;

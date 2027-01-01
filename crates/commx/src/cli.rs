@@ -11,8 +11,15 @@ use crate::text::hhmm;
 
 const WAIT: Duration = Duration::from_secs(15);
 
-async fn next(rx: &mut UnboundedReceiver<IpcEvent>) -> Result<IpcEvent> {
-    match tokio::time::timeout(WAIT, rx.recv()).await {
+async fn next(
+    rx: &mut UnboundedReceiver<IpcEvent>,
+    deadline: tokio::time::Instant,
+) -> Result<IpcEvent> {
+    // Ignore unrelated traffic without extending the reply deadline.
+    if tokio::time::Instant::now() >= deadline {
+        bail!("the daemon didn't answer in time");
+    }
+    match tokio::time::timeout_at(deadline, rx.recv()).await {
         Ok(Some(ev)) => Ok(ev),
         Ok(None) => bail!("daemon connection closed"),
         Err(_) => bail!("the daemon didn't answer in time"),
@@ -21,8 +28,9 @@ async fn next(rx: &mut UnboundedReceiver<IpcEvent>) -> Result<IpcEvent> {
 
 pub async fn rooms(w: &mut Writer, rx: &mut UnboundedReceiver<IpcEvent>) -> Result<IpcEvent> {
     crate::send(w, &IpcRequest::Status).await?;
+    let deadline = tokio::time::Instant::now() + WAIT;
     loop {
-        if let ev @ IpcEvent::Status { .. } = next(rx).await? {
+        if let ev @ IpcEvent::Status { .. } = next(rx, deadline).await? {
             return Ok(ev);
         }
     }
@@ -64,11 +72,16 @@ pub async fn send(
     let text = text.trim().to_string();
     let room_id = room(w, rx, to).await?;
     let id = room_id.clone();
-    let req = IpcRequest::Send { room_id, text: text.clone(), reply_to: None, ttl_secs: None };
+    // The timeline normalizes whitespace for display, including in our own echo.
+    let expected = commx_core::text::clean_text(&text);
+    let req = IpcRequest::Send { room_id, text, reply_to: None, ttl_secs: None };
     crate::send(w, &req).await?;
+    let deadline = tokio::time::Instant::now() + WAIT;
     loop {
-        match next(rx).await? {
-            IpcEvent::Line { room_id, line } if room_id == id && line.mine && line.text == text => {
+        match next(rx, deadline).await? {
+            IpcEvent::Line { room_id, line }
+                if room_id == id && line.mine && line.text == expected =>
+            {
                 return Ok(())
             }
             IpcEvent::Error { msg } => bail!(msg),
@@ -162,5 +175,34 @@ mod tests {
         assert!(
             find(all(), "y").is_err() && find(all(), "z").is_err() && find(all(), "a").is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn a_message_with_a_tab_counts_as_sent() {
+        let mut w: Writer = Box::new(tokio::io::sink());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let room: RoomSummary = serde_json::from_value(serde_json::json!({
+            "room_id":"abcd","name":"tea","kill_mode":"HostOnly","grace_secs":15,
+            "is_dm":false,"is_host":true,"alias":"me","host_fp":"","members":[]
+        }))
+        .unwrap();
+        tx.send(IpcEvent::Status {
+            alias: None,
+            fingerprint: None,
+            listen: String::new(),
+            power: String::new(),
+            rooms: vec![room],
+        })
+        .unwrap();
+        let text = "a\tb";
+        let mut line = ChatLine::new("me", commx_core::text::clean_text(text));
+        line.mine = true;
+        tx.send(IpcEvent::Line { room_id: "abcd".into(), line }).unwrap();
+        let outcome = tokio::time::timeout(
+            Duration::from_millis(200),
+            send(&mut w, &mut rx, "tea", &[text.into()]),
+        )
+        .await;
+        assert!(matches!(outcome, Ok(Ok(()))), "normalized echo was not recognized");
     }
 }

@@ -11,6 +11,7 @@ use commx_core::ipc::{AliasInfo, ChatLine, IpcEvent, RoomOpts, RoomSummary};
 use commx_core::pending;
 use commx_core::room::{KillMode, RoomConfig};
 use commx_core::secmem::Locked;
+use commx_core::text::human_secs;
 use commx_core::timeline::Timeline;
 use commx_core::wire::WireMsg;
 use commx_core::{room_id_hex, RoomId};
@@ -169,17 +170,6 @@ pub fn human_size(n: u64) -> String {
     }
 }
 
-/// `90` → `1m30s`.
-pub fn human_secs(n: u64) -> String {
-    let parts = [(n / 86400, "d"), (n / 3600 % 24, "h"), (n / 60 % 60, "m"), (n % 60, "s")];
-    let s: String = parts.iter().filter(|(n, _)| *n > 0).map(|(n, u)| format!("{n}{u}")).collect();
-    if s.is_empty() {
-        "0s".into()
-    } else {
-        s
-    }
-}
-
 pub struct AliasEntry {
     pub id: Arc<Identity>,
     pub ephemeral: bool,
@@ -241,7 +231,12 @@ fn summary(net: &Network, chat: &Chat) -> RoomSummary {
         locked: net.is_locked(),
         airtime_left: radio.map(|r| r.airtime_left()),
         send_wait_secs: radio.map(|r| r.send_wait_ms(crate::radio::unix_ms()).div_ceil(1000)),
+        call: chat.call.as_ref().map(|c| c.info(net)),
     }
+}
+
+pub fn who_is(net: &Network, pk: &[u8; 32]) -> String {
+    net.name_of(pk).unwrap_or_else(|| "?".into())
 }
 
 impl Room<'_> {
@@ -269,7 +264,7 @@ impl Room<'_> {
 
     /// `name_of`, for display.
     pub fn who_is(&self, pk: &[u8; 32]) -> String {
-        self.net.name_of(pk).unwrap_or_else(|| "?".into())
+        who_is(self.net, pk)
     }
 
     /// One line about the rules of this room.

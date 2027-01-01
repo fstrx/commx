@@ -1,6 +1,7 @@
 //! The line you type on: a cursor, history, several lines, and completion.
 
 use crate::text::width;
+use commx_core::text::clean_text;
 use std::collections::HashMap;
 
 /// Things typed per room that Up brings back.
@@ -8,6 +9,10 @@ const KEEP: usize = 50;
 
 #[derive(Default)]
 pub struct Input {
+    /// The room this is being typed in; empty for home.
+    room: String,
+    /// What was being typed in the other rooms, and where the cursor was.
+    drafts: HashMap<String, (String, usize)>,
     text: String,
     /// Byte position in `text`, always on a character boundary.
     cur: usize,
@@ -28,6 +33,22 @@ impl Input {
 
     pub fn cursor(&self) -> usize {
         self.cur
+    }
+
+    /// Go on in another room. What's typed stays with the room it was typed
+    /// in.
+    pub fn switch(&mut self, room: &str) {
+        if self.room == room {
+            return;
+        }
+        let (text, cur) = self.drafts.remove(room).unwrap_or_default();
+        let old = (std::mem::replace(&mut self.text, text), self.cur);
+        let left = std::mem::replace(&mut self.room, room.to_string());
+        if !old.0.is_empty() {
+            self.drafts.insert(left, old);
+        }
+        self.cur = cur;
+        self.at = None;
     }
 
     pub fn clear(&mut self) {
@@ -183,6 +204,34 @@ impl Input {
 
     pub fn forget(&mut self, room: &str) {
         self.history.remove(room);
+        self.drafts.remove(room);
+        self.at = None;
+    }
+
+    /// A message of ours is gone, or says something else now: Up doesn't bring
+    /// it back.
+    pub fn forget_message(&mut self, room: &str, text: &str) {
+        // As it was shown, and perhaps with a command in front.
+        let said = |typed: &str| {
+            let typed = clean_text(typed);
+            let before = typed.trim().strip_suffix(text.trim());
+            before.is_some_and(|b| {
+                b.is_empty() || b.starts_with('/') && b.ends_with(char::is_whitespace)
+            })
+        };
+        if let Some(list) = self.history.get_mut(room) {
+            list.retain(|t| !said(t));
+        }
+        if self.room == room {
+            if let Some((_, draft)) = self.at.take().filter(|_| said(&self.text)) {
+                self.set(draft);
+            }
+        }
+    }
+
+    /// We may have missed that messages went.
+    pub fn forget_history(&mut self) {
+        self.history.clear();
         self.at = None;
     }
 
@@ -246,6 +295,28 @@ mod tests {
         i.left();
         i.delete_to_start();
         assert_eq!(i.text(), "o");
+    }
+
+    #[test]
+    fn up_forgets_messages_that_are_gone() {
+        let mut i = Input::default();
+        for t in ["hello", "/ttl 1s my\tsecret", "my secret", "not my secret", "/who"] {
+            i.remember("", t);
+        }
+        i.insert("draft");
+        for _ in 0..3 {
+            i.up("");
+        }
+        assert_eq!(i.text(), "my secret");
+        i.forget_message("", &clean_text("my secret"));
+        assert_eq!(i.text(), "draft", "also when it was already back");
+        i.forget_message("", &clean_text("my\tsecret"));
+        let mut left = Vec::new();
+        for _ in 0..3 {
+            i.up("");
+            left.push(i.text().to_string());
+        }
+        assert_eq!(left, ["/who", "not my secret", "hello"]);
     }
 
     #[test]

@@ -361,6 +361,10 @@ async fn main() -> Result<()> {
                 send(&mut w, &req).await?;
             }
             if app.quit {
+                // Nobody is left to talk.
+                if let Some(room_id) = app.call_room() {
+                    send(&mut w, &IpcRequest::Hangup { room_id }).await?;
+                }
                 return Ok(());
             }
         }
@@ -406,6 +410,10 @@ fn on_input(app: &mut App, ev: Event, size: ratatui::layout::Rect) -> Vec<IpcReq
         }
         Event::FocusGained | Event::FocusLost => {
             app.focused = matches!(ev, Event::FocusGained);
+            // The release will go to another window.
+            if !app.focused {
+                app.stop_talking();
+            }
             return Vec::new();
         }
         Event::Mouse(m) if !app.hidden => {
@@ -427,6 +435,13 @@ fn on_input(app: &mut App, ev: Event, size: ratatui::layout::Rect) -> Vec<IpcReq
         _ => return Vec::new(),
     };
     app.touched(now);
+    if k.kind == KeyEventKind::Release {
+        // Whatever was typed while it was held.
+        if app.talking && k.code == KeyCode::Char(' ') {
+            app.ptt_key(false, now);
+        }
+        return Vec::new();
+    }
     // Push-to-talk: hold Space with an empty input (see App::ptt_key).
     if app.ptt
         && !app.hidden
@@ -435,10 +450,7 @@ fn on_input(app: &mut App, ev: Event, size: ratatui::layout::Rect) -> Vec<IpcReq
         && k.code == KeyCode::Char(' ')
         && k.modifiers.is_empty()
     {
-        app.ptt_key(k.kind != KeyEventKind::Release, now);
-        return Vec::new();
-    }
-    if k.kind == KeyEventKind::Release {
+        app.ptt_key(true, now);
         return Vec::new();
     }
     let held = k.kind == KeyEventKind::Repeat;
@@ -494,6 +506,7 @@ fn on_input(app: &mut App, ev: Event, size: ratatui::layout::Rect) -> Vec<IpcReq
             if app.qr.take().is_some() {
             } else if app.secret.take().is_some() {
                 app.input.clear();
+                app.place_input();
             } else if app.find.take().is_none() {
                 app.scroll = 0;
             }
@@ -555,5 +568,39 @@ mod tests {
         press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
         let r = press(&mut app, KeyCode::Char('x'), KeyModifiers::CONTROL);
         assert_eq!(r.len(), 1, "the panic key still works");
+    }
+
+    fn holding_space() -> App {
+        let mut app = App::new();
+        (app.ptt, app.release_keys) = (true, true);
+        press(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+        assert!(app.mic_open());
+        app
+    }
+
+    #[test]
+    fn letting_go_of_space_ends_the_talk_whatever_was_typed() {
+        let mut app = holding_space();
+        press(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
+        let mut up = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE);
+        up.kind = KeyEventKind::Release;
+        on_input(&mut app, Event::Key(up), Default::default());
+        app.tick(Instant::now() + Duration::from_secs(1));
+        assert!(!app.mic_open() && app.input.text() == "x");
+        // A space in a sentence is just that.
+        press(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+        on_input(&mut app, Event::Key(up), Default::default());
+        assert!(!app.mic_open() && app.input.text() == "x ");
+    }
+
+    #[test]
+    fn switching_windows_ends_the_talk() {
+        let mut app = holding_space();
+        on_input(&mut app, Event::FocusLost, Default::default());
+        app.tick(Instant::now());
+        assert!(!app.mic_open());
+        let mut app = holding_space();
+        app.tick(Instant::now() + Duration::from_secs(61));
+        assert!(!app.mic_open(), "even if we never hear of it");
     }
 }

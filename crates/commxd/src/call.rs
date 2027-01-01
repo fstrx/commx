@@ -24,9 +24,9 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
-use cxn::engine::PeerKind;
+use cxn::engine::{Network, PeerKind};
 
-use crate::state::Room;
+use crate::state::{who_is, Room};
 
 pub struct Call {
     pub id: [u8; 16],
@@ -47,6 +47,13 @@ impl Call {
         self.participants.contains(pk)
     }
 
+    pub fn info(&self, net: &Network) -> CallInfo {
+        CallInfo {
+            participants: self.participants.iter().map(|pk| who_is(net, pk)).collect(),
+            joined: self.has(&net.my_pk()),
+        }
+    }
+
     /// Per-sender frames-per-second cap.
     fn rate_ok(&mut self, pk: &[u8; 32]) -> bool {
         let now = Instant::now();
@@ -62,11 +69,7 @@ impl Call {
 
 impl Room<'_> {
     pub fn call_info(&self) -> Option<CallInfo> {
-        let me = self.net.my_pk();
-        self.chat.call.as_ref().map(|c| CallInfo {
-            participants: c.participants.iter().map(|pk| self.who_is(pk)).collect(),
-            joined: c.has(&me),
-        })
+        self.chat.call.as_ref().map(|c| c.info(self.net))
     }
 
     pub fn emit_call(&self) {

@@ -7,13 +7,17 @@ use crate::voice::{Cue, DeviceChoice, Quality};
 use commx_core::ipc::{CallInfo, ChatLine, FileInfo, IpcEvent, IpcRequest, RoomOpts, RoomSummary};
 use commx_core::photo;
 use commx_core::secmem::SealedLog;
+use commx_core::text::human_secs;
 use commx_core::MAX_TEXT_LEN;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 /// After a key release, stay open this long in case it's an auto-repeat
 /// release/press pair rather than the user letting go.
 const RELEASE_GRACE: Duration = Duration::from_millis(150);
+/// If a terminal that does report releases loses one. A key that's really
+/// held repeats, which starts this again.
+const LONGEST_HOLD: Duration = Duration::from_secs(60);
 /// Without release events, stay open this long after the last press/repeat.
 /// Must exceed the OS key-repeat delay (macOS default ≈ 500 ms).
 const NO_RELEASE_HOLD: Duration = Duration::from_millis(700);
@@ -142,6 +146,11 @@ pub struct App {
     pub quit: bool,
     /// Call state per room, as reported by the daemon.
     pub calls: HashMap<String, CallInfo>,
+    /// The room where someone typed /call in this window. Being in a call
+    /// isn't enough to open the microphone: another window may have joined.
+    mic_in: Option<String>,
+    /// We missed events, and don't know yet how things are.
+    resyncing: bool,
     pub muted: bool,
     /// Push-to-talk mode, and whether the talk key is currently down.
     pub ptt: bool,
@@ -183,8 +192,6 @@ pub struct App {
     hide_after: Option<Duration>,
     last_key: Instant,
     panic_at: Option<Instant>,
-    /// Rooms the daemon didn't list last time we asked.
-    missing: HashSet<String>,
     /// Rows of the message pane when it was last drawn.
     pub page: usize,
 }
@@ -205,6 +212,8 @@ impl App {
             scroll: 0,
             quit: false,
             calls: HashMap::new(),
+            mic_in: None,
+            resyncing: false,
             muted: false,
             ptt: false,
             talking: false,
@@ -234,7 +243,6 @@ impl App {
             hide_after: None,
             last_key: Instant::now(),
             panic_at: None,
-            missing: HashSet::new(),
             page: 10,
         };
         app.log(
@@ -279,6 +287,7 @@ impl App {
 
     fn hide(&mut self) {
         if !self.hidden {
+            self.stop_talking();
             self.hidden = true;
             self.qr = None;
             self.input.clear();
@@ -396,11 +405,16 @@ impl App {
         self.talk_until = Some(if !pressed {
             now + RELEASE_GRACE
         } else if self.release_keys {
-            now + Duration::from_secs(3600)
+            now + LONGEST_HOLD
         } else {
             now + NO_RELEASE_HOLD
         });
         self.ptt_tick(now);
+    }
+
+    pub fn stop_talking(&mut self) {
+        self.talking = false;
+        self.talk_until = None;
     }
 
     /// Re-evaluate the talk deadline (called on every audio tick).
@@ -466,9 +480,37 @@ impl App {
         }
     }
 
-    /// The room whose call we're in (at most one; the daemon allows one per room).
+    /// The room whose call we're in, from any window.
+    fn joined_room(&self) -> Option<String> {
+        let here = self.mic_in.iter().find(|r| self.calls.get(*r).is_some_and(|c| c.joined));
+        here.or_else(|| self.calls.iter().find(|(_, c)| c.joined).map(|(id, _)| id)).cloned()
+    }
+
+    /// The room whose call this window is the microphone and speakers of.
     pub fn call_room(&self) -> Option<String> {
-        self.calls.iter().find(|(_, c)| c.joined).map(|(id, _)| id.clone())
+        self.joined_room().filter(|r| !self.resyncing && self.mic_in.as_ref() == Some(r))
+    }
+
+    fn set_call(&mut self, room_id: &str, call: Option<CallInfo>) {
+        let before = match &call {
+            Some(c) => self.calls.insert(room_id.to_string(), c.clone()),
+            None => self.calls.remove(room_id),
+        };
+        let here = self.mic_in.as_deref() == Some(room_id);
+        let was_in = before.as_ref().is_some_and(|b| b.joined);
+        match (call, before) {
+            (Some(c), Some(b)) if c.joined && was_in && here => {
+                let new = c.participants.iter().any(|p| !b.participants.contains(p));
+                let left = b.participants.iter().any(|p| !c.participants.contains(p));
+                if new || left {
+                    self.cues.push(if new { Cue::Join } else { Cue::Leave });
+                }
+            }
+            (Some(c), _) if c.joined => {}
+            // Out of it. Coming back takes another /call.
+            _ if here && was_in => self.mic_in = None,
+            _ => {}
+        }
     }
 
     pub fn current(&self) -> Option<&RoomSummary> {
@@ -530,10 +572,10 @@ impl App {
         self.lines.remove(room_id);
         self.unread.remove(room_id);
         self.calls.remove(room_id);
+        self.mic_in.take_if(|r| r == room_id);
         self.files.remove(room_id);
         self.speeds.retain(|(r, _), _| r != room_id);
         self.invites.remove(room_id);
-        self.missing.remove(room_id);
         self.input.forget(room_id);
         if cur.as_deref() == Some(room_id) {
             // A half-typed message was meant for that room only.
@@ -561,6 +603,16 @@ impl App {
             let id = r.room_id.clone();
             self.fresh = self.unread.remove(&id).map_or(0, |u| u.count);
         }
+        self.place_input();
+    }
+
+    /// Bring up what was being typed in the open room, if anything. Not while
+    /// a passphrase or PIN is being typed: that belongs to no room.
+    pub fn place_input(&mut self) {
+        if self.secret.is_none() && !self.hidden {
+            let room = self.current().map(|r| r.room_id.clone()).unwrap_or_default();
+            self.input.switch(&room);
+        }
     }
 
     pub fn cycle(&mut self, forward: bool) {
@@ -570,6 +622,7 @@ impl App {
     }
 
     fn upsert_room(&mut self, room: RoomSummary) -> bool {
+        self.set_call(&room.room_id, room.call.clone());
         match self.rooms.iter_mut().find(|r| r.room_id == room.room_id) {
             Some(r) => {
                 *r = room;
@@ -587,21 +640,21 @@ impl App {
         let mut out = Vec::new();
         match ev {
             IpcEvent::Ok { msg } => self.notify(msg, false),
-            IpcEvent::Error { msg } => self.notify(msg, true),
+            IpcEvent::Error { msg } => {
+                // Perhaps about the call we asked for.
+                if self.call_room().is_none() && !self.resyncing {
+                    self.mic_in = None;
+                }
+                self.notify(msg, true)
+            }
             IpcEvent::Status { alias, fingerprint, listen, power, rooms } => {
                 self.status = Status { alias, fingerprint, listen, power };
-                // A room can be newer than this answer, so only drop it when
-                // it's absent twice in a row.
-                let gone: HashSet<String> = self
-                    .rooms
-                    .iter()
-                    .map(|r| r.room_id.clone())
-                    .filter(|id| !rooms.iter().any(|r| r.room_id == *id))
-                    .collect();
-                for id in gone.intersection(&self.missing).cloned().collect::<Vec<_>>() {
+                self.resyncing = false;
+                let listed = |id: &String| rooms.iter().any(|r| r.room_id == *id);
+                let all = self.rooms.iter().map(|r| r.room_id.clone());
+                for id in all.filter(|id| !listed(id)).collect::<Vec<_>>() {
                     self.forget(&id);
                 }
-                self.missing = gone;
                 for r in rooms {
                     let id = r.room_id.clone();
                     if self.upsert_room(r) {
@@ -626,14 +679,27 @@ impl App {
                     );
                 }
             }
-            IpcEvent::InviteCode { room_id, name, code, web_link, web_cert, reusable } => {
-                let kind = if reusable {
-                    "reusable until the room ends or /invite revoke; needs the password — send the password separately"
-                } else {
-                    "single use, expires in 10 min"
+            IpcEvent::InviteCode {
+                room_id,
+                name,
+                code,
+                web_link,
+                web_cert,
+                reusable,
+                uses,
+                ttl_secs,
+            } => {
+                let kind = match (reusable, uses.unwrap_or(1)) {
+                    (true, _) => "reusable until the room ends or /invite revoke; needs the password — send the password separately".into(),
+                    (_, uses) => {
+                        let who = match uses {
+                            1 => "single use".into(),
+                            n => format!("for {n} people"),
+                        };
+                        format!("{who}, expires in {}", human_secs(ttl_secs.unwrap_or(600)))
+                    }
                 };
-                self.log(format!("invite for #{name} ({kind}):"), false);
-                self.log(code.clone(), false);
+                // Only in the room, so that it goes when the room does.
                 self.local_line(
                     &room_id,
                     format!("invite ({kind}) — send it over a channel you trust:"),
@@ -641,12 +707,10 @@ impl App {
                 self.local_line(&room_id, code.clone());
                 self.invites.insert(room_id.clone(), code);
                 if let Some(link) = web_link {
-                    self.log(format!("browser link (same invite): {link}"), false);
                     self.local_line(&room_id, format!("or open in a browser: {link}"));
                     if let Some(fp) = web_cert {
                         let note =
                             format!("the browser will warn about a self-signed certificate: check its SHA-256 is {fp}");
-                        self.log(note.clone(), false);
                         self.local_line(&room_id, note);
                     }
                 }
@@ -657,9 +721,16 @@ impl App {
             }
             IpcEvent::Room { room } => {
                 let id = room.room_id.clone();
+                let name = room.name.clone();
                 if self.upsert_room(room) {
-                    // Jump to rooms we just created or joined.
-                    self.select(self.rooms.len());
+                    // Jump to rooms we just created or joined, but not from
+                    // under someone's fingers.
+                    if self.input.is_empty() && self.secret.is_none() {
+                        self.select(self.rooms.len());
+                    } else {
+                        let text = format!("you're in #{name}: /go {name} or Alt-Down");
+                        self.notice = Some(Notice { text, error: false });
+                    }
                     out.push(IpcRequest::History { room_id: id });
                 }
             }
@@ -672,12 +743,25 @@ impl App {
                 }
             }
             IpcEvent::LineChanged { room_id, line } => {
-                self.log_for(&room_id).replace(line.id, &line);
+                let log = self.log_for(&room_id);
+                let old = log.get::<ChatLine>(line.id).filter(|o| o.mine && o.text != line.text);
+                log.replace(line.id, &line);
+                if let Some(old) = old {
+                    self.input.forget_message(&room_id, &old.text);
+                }
             }
             IpcEvent::LineGone { room_id, id } => {
-                self.log_for(&room_id).remove(id);
+                let log = self.log_for(&room_id);
+                let old = log.get::<ChatLine>(id).filter(|o| o.mine);
+                log.remove(id);
+                if let Some(old) = old {
+                    self.input.forget_message(&room_id, &old.text);
+                }
             }
             IpcEvent::History { room_id, lines, offset } => {
+                if !self.rooms.iter().any(|r| r.room_id == room_id) {
+                    return out;
+                }
                 // Keep lines we added locally (invites) after whatever
                 // history says, and earlier pages before it.
                 let old: Vec<ChatLine> =
@@ -691,6 +775,9 @@ impl App {
                 }
             }
             IpcEvent::Resync => {
+                // The microphone stays closed until we know about the call.
+                self.resyncing = true;
+                self.input.forget_history();
                 out.push(IpcRequest::Status);
                 for r in &self.rooms {
                     out.push(IpcRequest::History { room_id: r.room_id.clone() });
@@ -747,21 +834,7 @@ impl App {
                 }
                 self.select(0);
             }
-            IpcEvent::Call { room_id, call } => match call {
-                Some(c) => {
-                    let before = self.calls.insert(room_id, c.clone());
-                    if let (true, Some(b)) = (c.joined, before.filter(|b| b.joined)) {
-                        let new = c.participants.iter().any(|p| !b.participants.contains(p));
-                        let left = b.participants.iter().any(|p| !c.participants.contains(p));
-                        if new || left {
-                            self.cues.push(if new { Cue::Join } else { Cue::Leave });
-                        }
-                    }
-                }
-                None => {
-                    self.calls.remove(&room_id);
-                }
-            },
+            IpcEvent::Call { room_id, call } => self.set_call(&room_id, call),
             IpcEvent::SendAnyway { room_id, path, name } => {
                 let why = photo::refusal(&name);
                 // Too long for the bottom line.
@@ -795,6 +868,12 @@ impl App {
 
     /// Enter pressed. Returns requests to send.
     pub fn submit(&mut self) -> Vec<IpcRequest> {
+        let out = self.entered();
+        self.place_input();
+        out
+    }
+
+    fn entered(&mut self) -> Vec<IpcRequest> {
         if self.hidden {
             let typed = self.input.take();
             let given = pin_key(&typed);
@@ -1106,16 +1185,26 @@ impl App {
             },
             Command::Call => match room {
                 Some(room_id) => {
-                    if self.call_room().is_some_and(|r| r != room_id) {
+                    let joined = self.joined_room();
+                    if joined.as_ref().is_some_and(|r| *r != room_id) {
                         self.notify("hang up your other call first", true);
+                        return Vec::new();
+                    }
+                    let take_over = joined.is_some() && self.call_room().is_none();
+                    self.mic_in = Some(room_id.clone());
+                    if take_over {
+                        self.notify("talking from this window now", false);
                         return Vec::new();
                     }
                     vec![IpcRequest::Call { room_id }]
                 }
                 None => need_room(self),
             },
-            Command::Hangup => match self.call_room() {
-                Some(room_id) => vec![IpcRequest::Hangup { room_id }],
+            Command::Hangup => match self.joined_room() {
+                Some(room_id) => {
+                    self.mic_in = None;
+                    vec![IpcRequest::Hangup { room_id }]
+                }
                 None => {
                     self.notify("you're not in a call", true);
                     Vec::new()
@@ -1136,8 +1225,7 @@ impl App {
             }
             Command::Ptt => {
                 self.ptt = !self.ptt;
-                self.talking = false;
-                self.talk_until = None;
+                self.stop_talking();
                 self.notify(
                     if self.ptt {
                         "push-to-talk on: hold Space with an empty input"
@@ -1305,6 +1393,143 @@ mod tests {
     }
 
     #[test]
+    fn a_draft_stays_with_its_room() {
+        let mut app = App::new();
+        app.on_event(status(&["a", "c"]));
+        app.select(1);
+        app.input.set("for a".into());
+        // A join that took a while finishes while we're typing.
+        app.on_event(IpcEvent::Room { room: room("b", &["me", "bob"]) });
+        assert_eq!(app.current().unwrap().room_id, "a");
+        app.select(3);
+        assert!(app.input.is_empty());
+        app.input.set("for b".into());
+        app.select(1);
+        assert_eq!(app.input.text(), "for a");
+        // Asked for a passphrase: that's no draft.
+        app.input.clear();
+        enter(&mut app, "/unlock");
+        app.input.set("passphrase".into());
+        app.select(2);
+        assert_eq!(app.input.text(), "passphrase");
+        app.submit();
+        assert!(app.input.is_empty());
+        app.select(1);
+        assert!(app.input.is_empty());
+        app.select(3);
+        let sent = app.submit();
+        assert!(
+            matches!(&sent[..], [IpcRequest::Send { room_id, text, .. }] if room_id == "b" && text == "for b")
+        );
+        // With nothing typed, a new room opens by itself.
+        app.on_event(IpcEvent::Room { room: room("d", &["me"]) });
+        assert_eq!(app.current().unwrap().room_id, "d");
+        // And a room takes its draft along when it ends.
+        app.input.set("for d".into());
+        app.select(1);
+        app.on_event(IpcEvent::Nuked { room_id: "d".into(), name: "d".into(), reason: "x".into() });
+        app.on_event(IpcEvent::Room { room: room("d", &["me"]) });
+        assert!(app.input.is_empty());
+    }
+
+    #[test]
+    fn up_doesnt_bring_back_what_expired() {
+        let mut app = App::new();
+        app.on_event(status(&["a"]));
+        app.select(1);
+        enter(&mut app, "/ttl 1s temporary");
+        line(&mut app, "a", 1, "temporary", true);
+        enter(&mut app, "typo");
+        line(&mut app, "a", 2, "typo", true);
+        let mut l = ChatLine::new("me", "fixed");
+        (l.id, l.mine) = (2, true);
+        app.on_event(IpcEvent::LineChanged { room_id: "a".into(), line: l });
+        app.on_event(IpcEvent::LineGone { room_id: "a".into(), id: 1 });
+        app.input.up("a");
+        assert!(app.input.is_empty(), "{}", app.input.text());
+    }
+
+    fn call(app: &mut App, joined: Option<bool>) {
+        let call = joined.map(|joined| CallInfo { participants: vec!["me".into()], joined });
+        app.on_event(IpcEvent::Call { room_id: "a".into(), call });
+    }
+
+    #[test]
+    fn the_microphone_opens_only_where_call_was_typed() {
+        let mut app = App::new();
+        app.on_event(status(&["a"]));
+        app.select(1);
+        call(&mut app, Some(true));
+        assert!(app.call_room().is_none(), "another window joined");
+        assert!(enter(&mut app, "/call").is_empty(), "already in it");
+        assert_eq!(app.call_room().as_deref(), Some("a"));
+        call(&mut app, Some(false));
+        call(&mut app, Some(true));
+        assert!(app.call_room().is_none(), "left, and came back elsewhere");
+        assert!(matches!(enter(&mut app, "/hangup")[..], [IpcRequest::Hangup { .. }]));
+        call(&mut app, None);
+
+        // The usual way; a status in between says nothing new.
+        assert!(matches!(enter(&mut app, "/call")[..], [IpcRequest::Call { .. }]));
+        app.on_event(status(&["a"]));
+        call(&mut app, Some(true));
+        assert!(app.call_room().is_some());
+        enter(&mut app, "/hangup");
+        assert!(app.call_room().is_none(), "at once");
+        call(&mut app, None);
+
+        enter(&mut app, "/call");
+        app.on_event(IpcEvent::Error { msg: "no".into() });
+        call(&mut app, Some(true));
+        assert!(app.call_room().is_none(), "ours failed");
+    }
+
+    #[test]
+    fn a_missed_hangup_closes_the_microphone() {
+        for still_in in [false, true] {
+            let mut app = App::new();
+            app.on_event(status(&["a"]));
+            app.select(1);
+            enter(&mut app, "/call");
+            call(&mut app, Some(true));
+            let asked = app.on_event(IpcEvent::Resync);
+            assert!(matches!(asked[..], [IpcRequest::Status, IpcRequest::History { .. }]));
+            assert!(app.call_room().is_none(), "not before we know");
+            let mut answer = status(&["a"]);
+            if let (IpcEvent::Status { rooms, .. }, true) = (&mut answer, still_in) {
+                rooms[0].call = app.calls.get("a").cloned();
+            }
+            app.on_event(answer);
+            assert_eq!(app.call_room().is_some(), still_in);
+            call(&mut app, Some(true));
+            assert_eq!(app.call_room().is_some(), still_in);
+        }
+    }
+
+    #[test]
+    fn an_invite_says_what_it_allows_and_goes_with_the_room() {
+        let mut app = App::new();
+        app.on_event(status(&["a"]));
+        let ev = serde_json::json!({
+            "ev": "invite_code", "room_id": "a", "name": "a", "code": "cx1:secret",
+            "web_link": "http://x/#cx1:secret", "uses": 2, "ttl_secs": 5400,
+        });
+        app.on_event(serde_json::from_value(ev).unwrap());
+        let shown: Vec<String> =
+            app.lines["a"].all::<ChatLine>().iter().map(|l| l.text.clone()).collect();
+        assert!(shown[0].contains("for 2 people, expires in 1h30m"), "{shown:?}");
+        assert!(app.home.iter().all(|(l, _)| !l.contains("cx1:")));
+    }
+
+    #[test]
+    fn history_of_a_room_that_ended_is_ignored() {
+        let mut app = App::new();
+        let lines = vec![ChatLine::new("bob", "earlier")];
+        app.on_event(IpcEvent::History { room_id: "a".into(), offset: 0, lines });
+        assert!(app.lines.is_empty());
+    }
+
+    #[test]
     fn a_nuked_room_leaves_nothing_behind() {
         let mut app = App::new();
         app.on_event(status(&["a"]));
@@ -1322,8 +1547,6 @@ mod tests {
     fn rooms_the_daemon_forgot_disappear() {
         let mut app = App::new();
         app.on_event(status(&["a", "b"]));
-        app.on_event(status(&["b"]));
-        assert_eq!(app.rooms.len(), 2, "might just be out of order");
         app.on_event(status(&["b"]));
         assert_eq!(app.rooms.len(), 1);
         assert_eq!(app.on_event(IpcEvent::Resync).len(), 2);
@@ -1434,6 +1657,7 @@ mod tests {
     #[test]
     fn call_changes_make_a_sound_only_when_we_are_in_it() {
         let mut app = App::new();
+        app.mic_in = Some("a".into());
         let call = |who: &[&str], joined| IpcEvent::Call {
             room_id: "a".into(),
             call: Some(CallInfo {

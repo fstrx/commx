@@ -25,7 +25,8 @@ use crate::network::{Network, Role};
 use crate::node::Node;
 use crate::Problem;
 
-const INVITE_TTL: Duration = Duration::from_secs(10 * 60);
+/// How long an invite lasts unless told otherwise.
+pub const INVITE_TTL: Duration = Duration::from_secs(10 * 60);
 const MAX_INVITE_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// Joiners who may wait for approval at once.
 const MAX_WAITING: usize = 16;

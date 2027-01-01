@@ -289,7 +289,9 @@ fn room_title(app: &App, t: Theme) -> Option<Line<'static>> {
             false => Span::styled(p.clone(), t.accent()),
         });
     }
-    let status = if c.joined {
+    let status = if c.joined && app.call_room().as_ref() != Some(&r.room_id) {
+        " · in call, but not from this window (/call to talk here) ".into()
+    } else if c.joined {
         let loss = app.quality.iter().map(|q| q.loss_pct).max().unwrap_or(0);
         let delay = app.quality.iter().map(|q| q.delay_ms).max().unwrap_or(0);
         format!(" · in call ({}, {loss}% lost, {delay} ms buffered) ", r.link)

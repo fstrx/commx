@@ -129,6 +129,17 @@ pub fn valid_name(s: &str, max: usize) -> bool {
 /// Longest alias, in bytes.
 pub const MAX_ALIAS: usize = 32;
 
+/// `90` → `1m30s`.
+pub fn human_secs(n: u64) -> String {
+    let parts = [(n / 86400, "d"), (n / 3600 % 24, "h"), (n / 60 % 60, "m"), (n % 60, "s")];
+    let s: String = parts.iter().filter(|(n, _)| *n > 0).map(|(n, u)| format!("{n}{u}")).collect();
+    if s.is_empty() {
+        "0s".into()
+    } else {
+        s
+    }
+}
+
 /// May this be a person's name in a room? Stricter than `valid_name`: people
 /// tell each other apart by it, so only letters, digits and `_ - . +`.
 /// (`is_alphanumeric` alone lets through letters that draw nothing; `clean`

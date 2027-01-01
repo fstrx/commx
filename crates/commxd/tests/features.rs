@@ -166,6 +166,14 @@ fn late_joiners_can_join_a_running_call() {
     b.expect("roster", 5, |v| {
         v["ev"] == "call" && v["call"]["participants"].as_array().is_some_and(|p| p.len() == 2)
     });
+    // Whoever asks how things are hears of it too, and who's in it.
+    for (n, joined) in [(&mut a, false), (&mut c, true)] {
+        n.req(json!({"op": "status"}));
+        let v = n.expect("status", 5, |v| v["ev"] == "status");
+        let call = &v["rooms"][0]["call"];
+        assert_eq!(call["joined"], joined, "{v}");
+        assert_eq!(call["participants"].as_array().unwrap().len(), 2);
+    }
     // Voice opens with the key the host handed over.
     b.req(json!({"op": "voice_out", "room_id": room, "opus": "c0ffee"}));
     c.expect("bob's voice", 5, |v| {
