@@ -353,7 +353,8 @@ Where both have set it, whoever says `Reach` first says where it will knock
 from, and the other answers with the same before it starts:
 
 ```
-Knock { answer: bool, at: Vec<SocketAddr>, udp: Option<u16> }
+Knock { answer: bool, at: Vec<SocketAddr>, udp: Option<u16>,
+        quic: Option<Quic> }
 ```
 
 - `at` has at most one IPv6 and one IPv4 address, each with a port picked for
@@ -361,10 +362,11 @@ Knock { answer: bool, at: Vec<SocketAddr>, udp: Option<u16> }
   that lets two sockets share a port may let others take it away.
 - An IPv6 address is the node's own, since nothing translates it. For IPv4 the
   port is a guess: most routers at home keep its number.
-- **Nobody else is asked.** A node learns its IPv4 address outside from the
-  host, which sees it anyway: `SeenAt { ip }`, sent to members with `KNOCKS`
-  that come from a public address. A host that lies here only makes the
-  attempt fail, or sends a few packets to the wrong place.
+- **Nobody else is asked**, unless the user picks a server (§5.9). A node learns
+  its IPv4 address outside from the host, which sees it anyway: `SeenAt { ip }`,
+  sent to members with `KNOCKS` that come from a public address. A host that
+  lies here only makes the attempt fail, or sends a few packets to the wrong
+  place.
 - Both connect from their port to the other's, again and again for 5 s. In
   between they listen on it for a moment, only for that one address: without a
   router in the way, two attempts could otherwise keep missing each other.
@@ -373,6 +375,8 @@ Knock { answer: bool, at: Vec<SocketAddr>, udp: Option<u16> }
 - To an end that didn't set the bit, `Knock` is a protocol error.
 - `udp` is the port of the node's UDP socket. Both send pings there until they
   hear each other, which opens the way in the same manner.
+- `quic` is for doing the same over UDP (§5.9). Both are tried at once, and what
+  works first is taken.
 - A node MUST NOT knock at an address that isn't public, and the limits of §5.5
   hold here too: once for each time it agreed, and after 5 connections that came
   to nothing it stops.
@@ -415,7 +419,7 @@ A host whom nobody can reach, and whose router opens no port, can still be
 reached over Tor. That's slow, so Tor is only used to meet: with `--show-ip`,
 the host and a member knock (§5.6), and what they send each other takes the
 direct link that comes of it. Nobody else is needed, and nothing is asked of a
-server.
+server unless the user picks one (§5.9).
 
 - It's off unless asked for, on both ends, for each network. It gives away what
   Tor is there to hide: each of the two learns the other's IP address, and that
@@ -429,9 +433,56 @@ server.
   MUST refuse it at its onion service.
 - Between two other members, knocking comes first, and an onion service (§5.5)
   if nothing came of it within 15 s.
-- Only IPv6, since over Tor nobody can tell a node its IPv4 address (§5.6).
+- Only IPv6, since over Tor nobody can tell a node its IPv4 address (§5.6),
+  except for a STUN server (§5.9).
 - Joining, the member list, credit and signs of life stay on the link over Tor.
   If that one ends, the direct link has no more rights than any other (§5.5).
+
+### 5.9 Knocking over UDP
+
+Mobile networks often let nothing in over TCP, not even what looks like an
+answer, but are less strict with UDP. So the ends knock that way too, each from
+a port of its own, and run QUIC over what comes of it, for a stream that works
+like one over TCP. Code: `crates/cxn/src/transport/quic.rs`.
+
+```
+Quic { at: Vec<SocketAddr>, card: { cert: [32], word: [15] } }
+```
+
+- A knock is a byte, 1 for "here" or 2 for "here, and I've heard you", and the
+  `word` of whoever it's for: 16 bytes that QUIC can't mistake for its own. Both
+  send one every 100 ms.
+- **The port may be another one than `at` says.** So an end also answers to
+  where the other's knocks come from, at most four places, and the same rule
+  holds for them: only public addresses. What isn't 16 bytes with the right word
+  gets no answer at all.
+- The one with the ticket starts QUIC once it has heard that it was heard, and
+  opens the one stream there is. In it comes what would come over TCP: our
+  handshake, `DirectHello`, one tunnel. **QUIC's own encryption isn't relied
+  on.** Both ends still show a certificate, made for this attempt alone, and
+  `cert` is its BLAKE3 hash, so that strangers can't get in the way.
+- Datagrams (§6.1) go beside the stream, each one as `life` and the sealed
+  bytes, as long as they fit into one packet. Otherwise they take the stream.
+- `no_udp` turns it off.
+
+**IPv4 needs somebody outside**, since over Tor no one knows a node's address,
+and some routers don't keep the number of the port. With `cxn start --stun
+SERVER`, the node asks that STUN server (RFC 8489), from the port it's about to
+knock from.
+
+- It's off unless asked for, and no server is built in. Whoever runs one learns
+  the node's IP address and when it tries to meet someone, though not whom, or
+  what for. Anyone can run one.
+- It MUST only be asked right before knocking, so only if the user allows direct
+  links, and over Tor only with `--show-ip`. The question and the lookup of the
+  server's name don't go over Tor.
+- It has 1.5 s to answer, and a second for its name. Without an answer the node
+  does what it can without.
+- A server that lies makes the attempt fail, or sends a few packets to the wrong
+  place, as with `SeenAt`.
+
+It doesn't work if both routers pick a new port for every address they talk to,
+or if one does and the other goes by the port. Then it's the host, or Tor.
 
 ## 6. Streams
 
@@ -817,6 +868,10 @@ and not require callers to implement traits.
   it, that its onion service is yours. One who lies about their own address
   still learns yours. Someone who watches your line sees that you talk to them.
   Use it to get through routers, not to hide.
+- **`--stun`** tells whoever runs that server your IP address, and when you try
+  to meet someone. They can't tell who it is, but one who also watches the other
+  end can guess it from the time. With Tor as well, they learn that you use
+  something that isn't Tor.
 - **Direct links over Tor** mean that every member who uses them runs an onion
   service for as long as the network lasts. Whoever got its address can tell
   whether it's still up, also after being removed, and an onion service is
@@ -846,6 +901,8 @@ and not require callers to implement traits.
 | tunnel without streams or datagrams | closed after 5 min |
 | stream waiting for `Accept` | 10 s (60 s over Tor) |
 | direct link, to connect | 5 s each way (120 s over Tor, 15 s for knocking) |
+| knocks over UDP | 10/s, and as many to each of up to 4 places that answer |
+| direct link over UDP, on its way at once | 4 MiB |
 
 These are first guesses, except the credit. It caps speed at about 200 KiB
 per round trip to the host. Measured on one machine, with the distance
@@ -868,6 +925,9 @@ half as long:
 | 20 ms | 35 MB/s | 25 ms |
 | 50 ms | 17 MB/s | 54 ms |
 | 150 ms | 6.3 MB/s | 156 ms |
+
+Over UDP (§5.9) it's 121, 38, 16 and 4.7 MB/s, and 4.8 MB/s at 50 ms on a line
+that loses 1%.
 
 Datagrams, 64 a second from member to member through a host that's 50 ms away
 and back from both, on lines that lose 1% and carry 2 MB/s. Simulated on one

@@ -24,6 +24,11 @@ data-encoding.workspace = true
 zeroize.workspace = true
 unicode-security = "0.1.4"
 x25519-dalek = { workspace = true, features = ["static_secrets"] }
+# Direct links over UDP.
+bytes = "1"
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rcgen = { version = "0.14.10", default-features = false, features = ["ring"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

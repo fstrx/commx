@@ -233,6 +233,12 @@ pub(crate) struct Mux {
     pub dgrams: OnceLock<Dgrams>,
     /// The same, if both can connect at the same moment.
     pub knocks: AtomicBool,
+    /// How often they said where they'd knock.
+    #[cfg(test)]
+    pub told: std::sync::atomic::AtomicU32,
+    /// Datagrams that came by QUIC.
+    #[cfg(test)]
+    pub beside: std::sync::atomic::AtomicU32,
 }
 
 impl Mux {
@@ -256,6 +262,10 @@ impl Mux {
             wake: Notify::new(),
             dgrams: OnceLock::new(),
             knocks: AtomicBool::new(false),
+            #[cfg(test)]
+            told: Default::default(),
+            #[cfg(test)]
+            beside: Default::default(),
         })
     }
 

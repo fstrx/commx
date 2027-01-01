@@ -27,6 +27,7 @@ use crate::network::{Base, Network, Role};
 use crate::router::is_public;
 use crate::supervise::{io_backoff, Panicked};
 use crate::transport::{Conn, SecureReader, SecureWriter, Transport, MAX_ADDRS};
+use crate::tunnel::direct::Link;
 use crate::udp::{UdpPath, Via};
 
 const JOIN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -144,15 +145,9 @@ async fn greet<A: App>(
         }
         // A member we told where we are.
         WireMsg::DirectHello { ticket } => {
-            let res = crate::tunnel::direct::admit(
-                shared,
-                only,
-                ticket,
-                Conn { reader, writer, handshake_hash, secret },
-                None,
-                false,
-            )
-            .await;
+            let conn = Conn { reader, writer, handshake_hash, secret };
+            let link = Link { conn, udp: None, knocked: false, quic: None };
+            let res = crate::tunnel::direct::admit(shared, only, ticket, link).await;
             if let Err(mut writer) = res {
                 let _ = writer.send(&deny("invite invalid, used or expired")).await;
             }

@@ -180,15 +180,21 @@ pub(super) async fn join(a: &Program, id: &RoomId, name: &str, p: &Program) {
     crate::join::join(p, me, Invite::decode(&code).unwrap(), None, || ()).await.unwrap();
 }
 
-fn take(p: &Program, id: &RoomId, port: u16) -> Inbox {
+pub(super) fn take(p: &Program, id: &RoomId, port: u16) -> Inbox {
     lock(p).node.take_dgrams(id, port, "", Allow::Everyone).unwrap()
 }
 
-async fn send(p: &Program, id: &RoomId, to: &Program, port: u16, b: &[u8]) -> Result<(), Gone> {
+pub(super) async fn send(
+    p: &Program,
+    id: &RoomId,
+    to: &Program,
+    port: u16,
+    b: &[u8],
+) -> Result<(), Gone> {
     dgram::send(p, id, &me(to, id), (40, port), L, b).await
 }
 
-async fn soon(l: &Inbox) -> Option<Datagram> {
+pub(super) async fn soon(l: &Inbox) -> Option<Datagram> {
     tokio::time::timeout(Duration::from_millis(500), l.next()).await.ok().flatten()
 }
 

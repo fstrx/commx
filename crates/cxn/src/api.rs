@@ -144,6 +144,7 @@ pub struct Builder {
     any_local_user: bool,
     no_udp: bool,
     open_port: bool,
+    stun: Option<String>,
 }
 
 impl Builder {
@@ -176,9 +177,23 @@ impl Builder {
 
     /// Send datagrams over TCP too, where a lost packet holds up the rest.
     /// Without this they take UDP whenever it gets through, on the same port
-    /// as TCP. Over Tor there's never any UDP.
+    /// as TCP. Over Tor there's never any UDP, but for what [`Net::show_ip`]
+    /// allows. Direct links don't use it either then, which leaves fewer ways
+    /// to get one.
     pub fn no_udp(mut self) -> Self {
         self.no_udp = true;
+        self
+    }
+
+    /// Direct links through routers need to know our IPv4 address outside, and
+    /// the port. Ask this STUN server (`host` or `host:port`), each time
+    /// before we try, if [`Net::allow_direct`] and [`Net::show_ip`] let us.
+    ///
+    /// Whoever runs it learns our IP address and when we try, but nothing else.
+    /// That also goes for the lookup of its name, and with Tor, neither of the
+    /// two goes over it. So there's none unless you pick one.
+    pub fn stun(mut self, server: impl Into<String>) -> Self {
+        self.stun = Some(server.into());
         self
     }
 
@@ -189,9 +204,16 @@ impl Builder {
     }
 
     pub async fn start(self) -> Result<Node> {
+        let fit = |t: Transport| {
+            let t = if self.no_udp { t.no_udp() } else { t };
+            match self.stun {
+                Some(server) => t.stun(server),
+                None => Ok(t),
+            }
+        };
         let (transport, tcp, tor) = match self.tor {
             Some((opts, dir)) => {
-                let t = Arc::new(Transport::tor());
+                let t = Arc::new(fit(Transport::tor())?);
                 let task = t.start_tor(opts, dir);
                 (t, None, Some(Running(task)))
             }
@@ -206,7 +228,7 @@ impl Builder {
                 let t = Transport::tcp(addr)
                     .listening_at(tcp.local_addr()?)
                     .also_at(also.into_iter().collect());
-                (Arc::new(t), Some(tcp), None)
+                (Arc::new(fit(t)?), Some(tcp), None)
             }
         };
         let mut node = node::Node::new(transport.clone());
@@ -705,8 +727,9 @@ impl Net {
     /// host included, and learn theirs. Then streams and datagrams to them can
     /// go straight there, much faster, and even to a host whom nobody could
     /// reach without Tor: both ends connect to each other at the same moment.
-    /// It takes a public IPv6 address on both sides; false if there's none here
-    /// right now. Joining, and everything else, stays on Tor.
+    /// It takes a public IPv6 address on both sides, or [`Builder::stun`]; false
+    /// if there's neither here right now. Joining, and everything else, stays on
+    /// Tor.
     ///
     /// Without Tor it's an error, since [`Self::allow_direct`] is all it takes.
     pub fn show_ip(&self, yes: bool) -> Result<bool> {

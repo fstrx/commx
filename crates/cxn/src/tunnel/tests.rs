@@ -10,7 +10,7 @@ use super::*;
 use crate::app::{pump, Event};
 use crate::link::{lanes, LaneRx, Peer};
 use crate::noise::Handshake;
-use crate::transport::{Spot, Transport};
+use crate::transport::Transport;
 use commx_core::identity::Identity;
 use commx_core::invite::Invite;
 use commx_core::room::{KillMode, RoomConfig};

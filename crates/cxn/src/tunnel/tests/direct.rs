@@ -69,21 +69,41 @@ impl Town {
 
     /// With bob and carol `ms` away from everyone.
     async fn far(open: [bool; 2], resume: bool, ms: u64) -> Self {
-        Self::made(open, resume, ms, false, 0).await
+        Self::made(open, resume, ms, false, 0, |_, t| t).await
     }
 
     /// Nobody can be reached, but both know how to knock. Everywhere else
     /// carol doesn't, or that would sometimes be faster than the road.
     pub async fn shut(udp: bool) -> Self {
-        Self::made([false; 2], false, 0, udp, KNOCKS).await
+        Self::made([false; 2], false, 0, udp, KNOCKS, |_, t| t.no_udp()).await
+    }
+
+    /// The same, but it only works over UDP. Who tells bob and carol where
+    /// they're seen?
+    pub async fn only_udp(stun: [Option<SocketAddr>; 2]) -> Self {
+        let fit = |name: &str, t: Transport| {
+            let t = t.only_udp();
+            match stun[usize::from(name == "carol")] {
+                Some(at) => t.stun(at.to_string()).unwrap(),
+                None => t,
+            }
+        };
+        Self::made([false; 2], false, 0, false, KNOCKS, fit).await
     }
 
     /// Both can be reached, over UDP as well if `udp`.
     pub async fn with_udp(udp: bool) -> Self {
-        Self::made([true; 2], false, 0, udp, 0).await
+        Self::made([true; 2], false, 0, udp, 0, |_, t| t).await
     }
 
-    async fn made(open: [bool; 2], resume: bool, ms: u64, udp: bool, knocks: u64) -> Self {
+    async fn made(
+        open: [bool; 2],
+        resume: bool,
+        ms: u64,
+        udp: bool,
+        knocks: u64,
+        fit: impl Fn(&str, Transport) -> Transport,
+    ) -> Self {
         let a = node(true).await;
         let id = found(&a, resume);
         let mut people = Vec::new();
@@ -105,7 +125,7 @@ impl Town {
                     break (road, at, Some(udp));
                 }
             };
-            let mut node = Node::new(Arc::new(Transport::tcp(at)));
+            let mut node = Node::new(Arc::new(fit(name, Transport::tcp(at))));
             node.allow_tunnels();
             if name == "carol" {
                 node.features = node.features & !KNOCKS | knocks;
@@ -261,11 +281,65 @@ async fn two_whom_nobody_can_reach_meet_halfway() {
     }
 }
 
-/// A place to knock from, and one's address there.
-fn spot(p: &Program) -> (Vec<Spot>, SocketAddr) {
-    let spots = lock(p).node.transport.spots(None, false);
-    let at = spots[0].seen;
-    (spots, at)
+#[tokio::test]
+async fn and_over_udp_if_nothing_else_works() {
+    for _ in 0..5 {
+        let t = Town::only_udp([None; 2]).await;
+        echo(listen(&t.c, &t.id, 5));
+        assert_eq!(t.talk(5).await, 0, "not even the first stream took the host");
+        assert!(t.direct());
+        // It ends like any other.
+        let (mut s, _r) = t.pair(6).await;
+        lock(&t.c).node.allow_direct(&t.id, false);
+        broken(&mut s).await;
+    }
+}
+
+/// Datagrams that came in beside the stream.
+fn beside(p: &Program, id: &RoomId, who: &[u8; 32]) -> u32 {
+    let mut p = lock(p);
+    let net = p.node.network_mut(id).unwrap();
+    net.ends_with(who).map(|e| e.mux.beside.load(Ordering::SeqCst)).sum()
+}
+
+#[tokio::test]
+async fn over_udp_datagrams_do_not_wait_for_the_stream() {
+    // The least that QUIC needs.
+    let t = Town::only_udp([Some(far_off(0, 0, 1200).await); 2]).await;
+    let l = super::dgram::take(&t.c, &t.id, 5);
+    t.to_carol(5).await.err().unwrap();
+    until(|| t.direct()).await;
+    for i in 0..20 {
+        super::dgram::send(&t.b, &t.id, &t.c, 5, &[i]).await.unwrap();
+        assert_eq!(super::dgram::soon(&l).await.unwrap().bytes, [i]);
+    }
+    // The largest there is doesn't fit, which is no reason to lose it.
+    let large = vec![7; super::super::dgram::MAX_DATAGRAM];
+    super::dgram::send(&t.b, &t.id, &t.c, 5, &large).await.unwrap();
+    assert_eq!(super::dgram::soon(&l).await.unwrap().bytes, large);
+    assert_eq!(t.dgrams(), 0, "the host saw some");
+    assert!(beside(&t.c, &t.id, &me(&t.b, &t.id)) >= 20);
+}
+
+#[tokio::test]
+async fn a_server_can_say_where_we_are_seen() {
+    let stun = crate::transport::stun::tests::server;
+    let (honest, wrong) = (stun(0, 0).await, stun(1, 0).await);
+    // One wrong port is fine: the other end sees where the knocks come from.
+    for who in [[honest; 2], [honest, wrong], [wrong, honest]] {
+        let t = Town::only_udp(who.map(Some)).await;
+        echo(listen(&t.c, &t.id, 5));
+        t.talk(5).await;
+        until(|| t.direct()).await;
+    }
+    // One that says nothing holds nobody up for long.
+    let t = Town::only_udp([Some(honest), Some(stun(0, 99).await)]).await;
+    echo(listen(&t.c, &t.id, 5));
+    let started = Instant::now();
+    assert!(t.talk(5).await > 600_000, "through the host");
+    // Each of the two gets a turn.
+    assert!(started.elapsed() < 2 * (direct::REACH + Duration::from_secs(2)));
+    assert!(!t.direct());
 }
 
 #[tokio::test]
@@ -297,14 +371,31 @@ async fn two_who_knock_never_miss_each_other() {
 async fn knocking_takes_the_ticket_too() {
     let t = Town::new([true, true], false).await;
     let bob = lock(&t.b).node.transport.clone();
-    for (right, udp) in [(false, None), (true, Some(9))] {
-        let (theirs, carols) = spot(&t.c);
-        let (mut ours, bobs) = spot(&t.b);
+    let only = |udp: bool| {
+        let t = Transport::tcp("127.0.0.1:1".into());
+        if udp {
+            t.only_udp()
+        } else {
+            t.no_udp()
+        }
+    };
+    for (right, quic) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (theirs, mut ours) = (
+            direct::Places::find(&only(quic), None, false).await,
+            direct::Places::find(&only(quic), None, false).await,
+        );
+        let (from_c, from_b) = (theirs.knock(false, None), ours.knock(true, Some(9)));
         let ticket = ticket(&t);
-        let knock = Knock { answer: true, at: vec![bobs], udp };
-        tokio::spawn(direct::knock_back(t.c.clone(), t.id, theirs, ticket, knock));
-        let shake = |s| async { bob.greet(Box::new(s)).await.ok() };
-        let mut conn = ours.remove(0).meet(carols, shake).await.unwrap();
+        tokio::spawn(direct::knock_back(t.c.clone(), t.id, theirs, ticket, from_b));
+        let mut conn = if quic {
+            let (mut holes, pass) = ours.holes.take().unwrap();
+            let q = from_c.quic.unwrap();
+            let s = holes.remove(0).meet(&pass, &q.card, q.at[0], true, |_| true).await.unwrap();
+            bob.greet(Box::new(s)).await.unwrap()
+        } else {
+            let shake = |s| async { bob.greet(Box::new(s)).await.ok() };
+            ours.spots.remove(0).meet(from_c.at[0], shake).await.unwrap()
+        };
         let ticket = if right { ticket } else { [7; 16] };
         conn.writer.send(&WireMsg::DirectHello { ticket }).await.unwrap();
         // With the right one, carol waits for the tunnel. Else it's over.
@@ -323,7 +414,8 @@ async fn nobody_makes_us_knock_just_anywhere() {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let printer = l.local_addr().unwrap();
     let knocked = || tokio::time::timeout(Duration::from_millis(300), l.accept());
-    let knock = |answer| Frame::Knock(Knock { answer, at: vec![printer; 50], udp: None });
+    let knock =
+        |answer| Frame::Knock(Knock { answer, at: vec![printer; 50], udp: None, quic: None });
     // Not asked for, and carol never said where she'd be.
     for answer in [false, true, true] {
         mux.say(knock(answer));
@@ -341,6 +433,45 @@ async fn nobody_makes_us_knock_just_anywhere() {
         assert_eq!(knocked().await.unwrap().unwrap().1, from, "another try");
     }
     assert!(knocked().await.is_err(), "more than once");
+}
+
+#[tokio::test]
+async fn nor_over_udp() {
+    let t = Town::only_udp([None; 2]).await;
+    lock(&t.b).node.allow_direct(&t.id, false);
+    let mux = bobs_mux(&t).await;
+    let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let printer = sock.local_addr().unwrap();
+    let card = crate::transport::Pass::new().unwrap().card();
+    let quic = direct::Quic { at: vec![printer; 50], card };
+    let knock = |answer| {
+        Frame::Knock(Knock { answer, at: Vec::new(), udp: None, quic: Some(quic.clone()) })
+    };
+    let knocked = || async {
+        let mut buf = [0; 2000];
+        let got = tokio::time::timeout(Duration::from_millis(500), sock.recv_from(&mut buf)).await;
+        got.ok().map(|r| r.unwrap())
+    };
+    for answer in [false, true, true] {
+        mux.say(knock(answer));
+    }
+    assert_eq!(knocked().await, None);
+    mux.say(Frame::Direct(Direct::Willing));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    for _ in 0..3 {
+        mux.say(knock(true));
+    }
+    // From one place, in small bits, not often, and not for long.
+    let started = Instant::now();
+    let (n, from) = knocked().await.unwrap();
+    assert_eq!(n, 16);
+    let mut all = 1;
+    while let Some(next) = knocked().await {
+        assert_eq!(next, (16, from));
+        all += 1;
+        assert!(started.elapsed() < direct::REACH + Duration::from_secs(1));
+    }
+    assert!((5..=direct::REACH.as_millis() / 100 + 2).contains(&all), "{all}");
 }
 
 #[test]
@@ -474,7 +605,7 @@ async fn over_tor_nobody_knocks_unless_both_allow_it() {
 #[tokio::test]
 async fn members_over_tor_knock_first_and_have_onions_to_fall_back_on() {
     // Both could be reached "over Tor".
-    let t = Town::made([true; 2], false, 0, false, KNOCKS).await;
+    let t = Town::made([true; 2], false, 0, false, KNOCKS, |_, t| t).await;
     [&t.a, &t.b, &t.c].into_iter().for_each(|p| over_tor(p, &t.id));
     lock(&t.b).node.show_ip(&t.id, true);
     lock(&t.c).node.show_ip(&t.id, true);
@@ -496,6 +627,43 @@ async fn members_over_tor_knock_first_and_have_onions_to_fall_back_on() {
 }
 
 #[tokio::test]
+async fn nor_does_a_slow_server_make_it_too_late_to_change_ones_mind() {
+    let stun = crate::transport::stun::tests::server;
+    for who in 0..2 {
+        // Has an answer for one of them only after 0.8 s.
+        let mut all = [stun(0, 0).await; 2];
+        all[who] = stun(0, 2).await;
+        let t = Town::only_udp(all.map(Some)).await;
+        [&t.a, &t.b, &t.c].into_iter().for_each(|p| over_tor(p, &t.id));
+        for p in [&t.b, &t.c] {
+            lock(p).node.show_ip(&t.id, true);
+        }
+        echo(listen(&t.c, &t.id, 5));
+        let muxes = |p: &Program, o: &Program| -> Vec<_> {
+            let who = me(o, &t.id);
+            let mut p = lock(p);
+            let net = p.node.network_mut(&t.id).unwrap();
+            net.ends_with(&who).map(|e| e.mux.clone()).collect()
+        };
+        let (slow, other) = if who == 0 { (&t.b, &t.c) } else { (&t.c, &t.b) };
+        t.to_carol(5).await.unwrap();
+        // They're at it.
+        let busy = |p: &Program, o: &Program| {
+            let who = me(o, &t.id);
+            lock(p).node.network(&t.id).unwrap().tunnels.talks.get(&who).is_some_and(|t| t.at_it())
+        };
+        until(|| busy(slow, other)).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let theirs = muxes(other, slow);
+        assert!(!theirs.is_empty());
+        lock(slow).node.show_ip(&t.id, false);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let told = theirs.iter().map(|m| m.told.load(Ordering::SeqCst)).sum::<u32>();
+        assert_eq!(told, 0, "{who}: an address was given away");
+    }
+}
+
+#[tokio::test]
 async fn a_change_of_mind_counts_at_once() {
     // A tunnel from before it was allowed doesn't stand in the way.
     let t = OverTor::new(true, false).await;
@@ -505,7 +673,7 @@ async fn a_change_of_mind_counts_at_once() {
     assert!(before_long(|| t.shown() == [true; 2]).await);
 
     // And a knock under way when it's taken back comes to nothing.
-    let t = Town::made([true; 2], false, 0, false, KNOCKS).await;
+    let t = Town::made([true; 2], false, 0, false, KNOCKS, |_, t| t).await;
     let carol = me(&t.c, &t.id);
     let takes = |knocked| lock(&t.b).node.network(&t.id).unwrap().takes_direct(&carol, knocked);
     assert!(takes(true));
@@ -554,10 +722,14 @@ async fn a_ticket_from_the_host_is_no_good_at_its_door() {
     assert!(denied(&mut conn).await);
 }
 
-#[test]
-fn with_tor_knocking_takes_permission_and_a_public_address() {
+#[tokio::test]
+async fn with_tor_knocking_takes_permission_and_a_public_address() {
     let tor = Transport::tor();
     assert!(tor.spots(None, false).is_empty());
+    let known = Some([93, 184, 216, 34].into());
+    assert!(tor.holes(known, false).await.is_empty());
+    assert!(!tor.holes(known, true).await.is_empty());
+    assert!(Transport::tor().no_udp().holes(known, true).await.is_empty());
     let seen: Vec<_> = tor.spots(None, true).iter().map(|s| s.seen.ip()).collect();
     assert!(seen.iter().all(|ip| ip.is_ipv6() && crate::router::is_public(*ip)), "{seen:?}");
     let knock = |a: &str| direct::may_knock(&tor, &a.parse().unwrap(), true);
@@ -697,6 +869,65 @@ async fn speed() {
         let _ = t.to_carol(9).await.unwrap();
         until(|| t.direct()).await;
         println!("direct {ms:3} ms away: {}", measure(&t.b, &t.c, &t.id).await);
+    }
+}
+
+/// A STUN server that puts everyone who asks `ms` away from the others, on a
+/// line that loses one packet in `lost`, and every one of more than `mtu` bytes.
+async fn far_off(ms: u64, lost: u64, mtu: usize) -> SocketAddr {
+    use tokio::net::UdpSocket;
+    let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let at = s.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0; 100];
+        while let Ok((n, who)) = s.recv_from(&mut buf).await {
+            let gate = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let SocketAddr::V4(seen) = gate.local_addr().unwrap() else { panic!() };
+            let _ =
+                s.send_to(&crate::transport::stun::tests::answer(&buf[8..n], seen, 1), who).await;
+            let (tx, mut rx) = mpsc::unbounded_channel::<(Instant, Vec<u8>, SocketAddr)>();
+            let out = gate.clone();
+            tokio::spawn(async move {
+                while let Some((when, what, to)) = rx.recv().await {
+                    tokio::time::sleep_until(when.into()).await;
+                    let _ = out.send_to(&what, to).await;
+                }
+            });
+            tokio::spawn(async move {
+                let (mut buf, mut other, mut i) = ([0; 2000], who, 0u64);
+                while let Ok((n, from)) = gate.recv_from(&mut buf).await {
+                    let to = if from == who { other } else { who };
+                    if from != who {
+                        other = from;
+                    }
+                    i += 1;
+                    if n > mtu {
+                        continue;
+                    }
+                    if lost == 0 || i.wrapping_mul(0x9E37_79B9_7F4A_7C15) % lost != 0 {
+                        let when = Instant::now() + Duration::from_millis(ms);
+                        let _ = tx.send((when, buf[..n].to_vec(), to));
+                    }
+                }
+            });
+        }
+    });
+    at
+}
+
+/// `speed_over_udp`, started like `speed`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn speed_over_udp() {
+    for (ms, lost) in [(0, 0), (20, 0), (50, 0), (150, 0), (50, 100)] {
+        // What bob sends goes through carol's gate, and hers through his.
+        let stun = far_off(ms / 2, lost, 1500).await;
+        let t = Town::only_udp([Some(stun); 2]).await;
+        echo(listen(&t.c, &t.id, 9));
+        let _ = t.to_carol(9).await.unwrap();
+        until(|| t.direct()).await;
+        let what = measure(&t.b, &t.c, &t.id).await;
+        println!("over UDP {ms:3} ms away, {lost:3}: {what}");
     }
 }
 

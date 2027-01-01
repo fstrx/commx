@@ -4,6 +4,8 @@
 //! connection alone, then carries length-prefixed Noise transport messages. Underneath is either a
 //! direct TCP stream or a Tor circuit; nothing above [`Transport`] knows which.
 
+pub(crate) mod quic;
+pub(crate) mod stun;
 pub mod tor;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -18,6 +20,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, Wr
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::task::AbortHandle;
 use zeroize::Zeroizing;
+
+pub(crate) use quic::{Card, Hole, Pass};
 
 use crate::noise::{Handshake, Opener, Sealer, Session, MAX_NOISE_MSG, TAG_LEN};
 use crate::router::{is_ours, public_v6, way_out, Open, Reach};
@@ -61,6 +65,22 @@ enum Mode {
 /// an address to put in invites.
 pub struct Transport {
     mode: Mode,
+    knocks: Knocks,
+}
+
+/// How to get through routers.
+struct Knocks {
+    tcp: bool,
+    udp: bool,
+    /// Who can tell us our IPv4 address outside, and the port. Nobody, unless
+    /// the user picked one.
+    stun: Option<String>,
+}
+
+impl Default for Knocks {
+    fn default() -> Self {
+        Self { tcp: true, udp: true, stun: None }
+    }
 }
 
 /// Where a new room can be reached.
@@ -182,7 +202,30 @@ impl Transport {
     pub fn tcp(advertise: String) -> Self {
         let here_only = advertise.parse().is_ok_and(|a: SocketAddr| a.ip().is_loopback());
         let open = std::sync::OnceLock::new();
-        Self { mode: Mode::Tcp { advertise, here_only, also: Vec::new(), open } }
+        let mode = Mode::Tcp { advertise, here_only, also: Vec::new(), open };
+        Self { mode, knocks: Knocks::default() }
+    }
+
+    /// Don't knock over UDP.
+    pub(crate) fn no_udp(mut self) -> Self {
+        self.knocks.udp = false;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn only_udp(mut self) -> Self {
+        self.knocks.tcp = false;
+        self
+    }
+
+    /// When knocking over UDP, ask this server (`host` or `host:port`) where
+    /// we're seen.
+    pub(crate) fn stun(mut self, server: String) -> Result<Self> {
+        if stun::split(&server).is_none() {
+            bail!("a STUN server is a name or an IPv4 address, maybe with :port");
+        }
+        self.knocks.stun = Some(server);
+        Ok(self)
     }
 
     /// What we listen on. The address we advertise can be this machine's own
@@ -225,7 +268,7 @@ impl Transport {
     /// is our IPv4 address outside, if somebody has told us. Over Tor nowhere,
     /// unless it's fine that they learn our address (`shown`).
     pub(crate) fn spots(&self, seen: Option<Ipv4Addr>, shown: bool) -> Vec<Spot> {
-        if self.is_tor() && !shown {
+        if self.is_tor() && !shown || !self.knocks.tcp {
             return Vec::new();
         }
         if self.here_only() {
@@ -237,9 +280,32 @@ impl Transport {
         v6.into_iter().chain(v4).collect()
     }
 
+    /// The same for UDP. This is where somebody outside may be asked, if the
+    /// user picked one.
+    pub(crate) async fn holes(&self, seen: Option<Ipv4Addr>, shown: bool) -> Vec<Hole> {
+        if self.is_tor() && !shown || !self.knocks.udp {
+            return Vec::new();
+        }
+        let server = self.knocks.stun.as_deref();
+        if self.here_only() {
+            let here = match server {
+                Some(_) => Hole::behind_router(server, None).await,
+                None => Hole::at(Ipv4Addr::LOCALHOST.into()).await,
+            };
+            return here.into_iter().collect();
+        }
+        let v6 = match public_v6() {
+            Some(ip) => Hole::at(ip.into()).await,
+            None => None,
+        };
+        let v4 = Hole::behind_router(server, seen).await;
+        v6.into_iter().chain(v4).collect()
+    }
+
     /// Is there any address that others could knock at, though we use Tor?
     pub(crate) fn can_show_ip(&self) -> bool {
-        self.here_only() || public_v6().is_some()
+        let asks = self.knocks.udp && self.knocks.stun.is_some();
+        self.here_only() || public_v6().is_some() || asks
     }
 
     /// Have the router let others in, from now until [`Self::close`], and
@@ -289,7 +355,7 @@ impl Transport {
             status: std::sync::Mutex::new("tor starting".into()),
             silent: Default::default(),
         };
-        Self { mode }
+        Self { mode, knocks: Knocks::default() }
     }
 
     pub fn is_tor(&self) -> bool {
@@ -487,6 +553,14 @@ impl Transport {
         let (stream, from) = listener.accept().await?;
         stream.set_nodelay(true)?;
         Ok((stream, from.ip().to_canonical()))
+    }
+
+    /// Either side.
+    pub(crate) async fn shake(&self, stream: Box<dyn Stream>, asks: bool) -> Result<Conn> {
+        match asks {
+            true => self.greet(stream).await,
+            false => self.respond(stream).await,
+        }
     }
 
     /// The answering side, over any byte stream (a socket, a bridged
