@@ -172,6 +172,14 @@ impl Town {
         one(&self.b, &self.c) && one(&self.c, &self.b)
     }
 
+    /// Is bob still looking for a direct way to carol?
+    fn trying(&self) -> bool {
+        let (p, who) = (lock(&self.b), me(&self.c, &self.id));
+        let net = p.node.network(&self.id).unwrap();
+        let trying = net.ends_with(&who).any(|e| net.direct_pending(&e.mux));
+        trying
+    }
+
     fn taken(&self) -> [u32; 2] {
         [self.roads[0].taken(), self.roads[1].taken()]
     }
@@ -264,9 +272,11 @@ async fn whoever_can_be_reached_is() {
 async fn if_nobody_can_be_reached_there_is_still_the_host() {
     let t = Town::new([false, false], false).await;
     echo(listen(&t.c, &t.id, 5));
-    let started = Instant::now();
+    // The stream goes ahead once they've given up. If it had only run out of
+    // patience, they'd still be at it.
+    t.to_carol(5).await.unwrap();
+    assert!(!t.trying());
     assert!(t.talk(5).await > 600_000);
-    assert!(started.elapsed() < direct::WAIT);
     assert!(!t.direct());
 }
 
