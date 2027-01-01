@@ -498,7 +498,8 @@ Outside crates/
 
   web/ (web)                Static browser client: app.js (WebSocket ↔ WASM
                             member, rendering), audio.js (mic and playback),
-                            build.sh (wasm-bindgen build).
+                            build.sh (wasm-bindgen build), test.cjs (what
+                            app.js does in awkward moments; node --test).
 
   dist/ (dist)              Run commxd as a service: launchd plist (macOS),
                             systemd unit (Linux), Windows installer script.

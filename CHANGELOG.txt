@@ -89,6 +89,45 @@ Unreleased
     Node::open_port.
 
 
+  - What you type stays with the room you type it in. Before, a room that opened
+    while you were typing, or switching rooms, took the draft along, and Enter
+    sent it there. On Android too.
+
+  - When a message expires or is deleted, a reply no longer shows what it said,
+    and Up no longer brings it back. Replies also follow edits.
+
+  - Photos are recognised by their contents, not their name. A file that may say
+    where and when it was made, and that commx can't clean, isn't sent any more
+    unless you say so: "/send --as-is", or a button in the browser and on
+    Android.
+
+  - The microphone: letting go of Space always ends push-to-talk, also after
+    typing something meanwhile or switching to another window. Only the window
+    where you typed /call records, and quitting it hangs up. If a window misses
+    a hangup, it stops recording until it knows better. In the browser, a call
+    that fails to start lets go of the microphone.
+
+  - What a slow client is shown is always in the order it happened. Before,
+    reloading a room's history could bring back a deleted message, or miss a new
+    one.
+
+  - Starting commxd removes only its own leftovers from <data-dir>/blobs, not
+    everything in there, and it leaves the permissions of a data folder that
+    was there before as they are. The same goes for cxn.
+
+  - Android: after "Quit", nothing of the rooms is left in the app, and it can
+    be started again without closing it first.
+
+  - /invite --uses and --ttl now say what you asked for, and invites are no
+    longer shown outside their room, where they outlived it.
+
+  - A file you cancel in its last moments stays cancelled. In the browser, one
+    lost file announcement no longer holds up all files after it. "commx send"
+    no longer says it failed when the text had a tab in it.
+
+  - A network whose host calls it "cxn" is now called cxn-2 on your side.
+    Names like bob.cxn didn't work.
+
 0.9.0
 -----
 

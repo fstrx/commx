@@ -89,7 +89,7 @@ Also new in this round: every frame is padded to a few fixed sizes (README → N
 - **Shorter-lived room keys.** They rotate every hour or 1000 messages, not only when someone leaves, and sealed keys are bound to their room and epoch.
 - **Fresh connection keys.** Each connection has its own Noise key, and each room's onion address answers only for that room, so two rooms on one node can't be linked by probing.
 - **Onion addresses need a key.** It's in the invite. Someone who only learns the address can't connect.
-- **Photos lose their metadata** (place, camera, time, thumbnail) before they're sent: JPEG, PNG and WebP. For HEIC, TIFF, raw and video files commx can't do that, and warns instead.
+- **Photos lose their metadata** (place, camera, time, thumbnail) before they're sent: JPEG, PNG and WebP. What a file is, is decided by its contents, not its name. HEIC, TIFF, raw and video files, photos over 64 MiB and damaged ones can't be cleaned, so they aren't sent unless you say so (`/send --as-is`). Documents can have metadata too; commx doesn't look for it.
 
 ## Fault containment
 

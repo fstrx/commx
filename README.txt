@@ -373,10 +373,12 @@ Files
       - Blob names, sizes and contents say nothing about the file.
       - The file key exists only in RAM, so after a nuke (or a crash) a blob is
         noise. Blobs are unlinked on nuke, and orphans are purged at startup.
+        Nothing else in that folder is touched.
 
   - Photos. Place, camera, time and thumbnails are removed from JPEG, PNG and
-    WebP before sending. For other formats that can carry them, you get a
-    warning.
+    WebP before sending, whatever the file is called. Other formats that can
+    carry them (HEIC, TIFF, raw, video) aren't sent, unless you say so:
+    /send --as-is ~/cat.heic
 
   - Limits. 256 MiB a file, 2 GiB a room, 1 GiB from one person.
 
