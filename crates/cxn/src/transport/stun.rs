@@ -144,6 +144,20 @@ pub(crate) mod tests {
         assert_eq!(ask(&sock, &silent.to_string()).await, None);
     }
 
+    /// Against somebody else's server:
+    /// `STUN=host cargo test -p cxn --lib real_server -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore]
+    async fn real_server() {
+        let server = std::env::var("STUN").expect("STUN=host or host:port");
+        let sock = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+        let started = std::time::Instant::now();
+        let at = ask(&sock, &server).await.expect("no answer");
+        assert!(crate::router::is_public((*at.ip()).into()), "not public");
+        let same = at.port() == sock.local_addr().unwrap().port();
+        println!("answered in {:?}, same port: {same}", started.elapsed());
+    }
+
     #[test]
     fn nonsense_is_no_address() {
         let (id, at) = ([3; 12], "93.184.216.34:4790".parse().unwrap());
