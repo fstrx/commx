@@ -17,7 +17,7 @@ use unicode_security::MixedScript;
 use zeroize::Zeroizing;
 
 use crate::files::{take_handed, FileState};
-use crate::state::{lock, Room, Shared};
+use crate::state::{lock, Client, Room, Shared};
 use crate::transfer::send_file;
 use cxn::engine::supervise::io_backoff;
 use cxn::engine::transport::{Endpoint, Transport};
@@ -95,21 +95,17 @@ fn request_room(req: &IpcRequest) -> Option<RoomId> {
 }
 
 async fn client(shared: Shared, transport: Arc<Transport>, r: Reader, mut w: Writer) {
-    let (tx, mut rx) = mpsc::unbounded_channel::<IpcEvent>();
-    let mut sub = lock(&shared).events.subscribe();
-
+    let tx = lock(&shared).events.subscribe();
+    let queue = tx.clone();
     let writer = tokio::spawn(async move {
         loop {
-            let mut line = tokio::select! {
-                Some(ev) = rx.recv() => Zeroizing::new(serde_json::to_vec(&ev).expect("serialize event")),
-                Some(json) = sub.recv() => json,
-                else => break,
-            };
+            let mut line = queue.next().await;
             line.push(b'\n');
             if w.write_all(&line).await.is_err() {
                 break;
             }
         }
+        queue.close();
     });
 
     // Requests run one after another, so messages keep their order...
@@ -137,15 +133,16 @@ async fn client(shared: Shared, transport: Arc<Transport>, r: Reader, mut w: Wri
                         mpsc::error::TrySendError::Full(_) => "busy: too many requests at once",
                         mpsc::error::TrySendError::Closed(_) => break,
                     };
-                    let _ = tx.send(IpcEvent::Error { msg: msg.into() });
+                    tx.send(IpcEvent::Error { msg: msg.into() });
                 }
             }
             Err(e) => {
-                let _ = tx.send(IpcEvent::Error { msg: format!("bad request: {e}") });
+                tx.send(IpcEvent::Error { msg: format!("bad request: {e}") });
             }
         }
     }
     writer.abort();
+    tx.close();
 }
 
 /// What went wrong, and what to do about it where we know.
@@ -161,12 +158,7 @@ fn explain(e: &anyhow::Error) -> String {
 }
 
 /// Handle one request and report what went wrong.
-async fn run(
-    shared: &Shared,
-    transport: &Arc<Transport>,
-    req: IpcRequest,
-    tx: &mpsc::UnboundedSender<IpcEvent>,
-) {
+async fn run(shared: &Shared, transport: &Arc<Transport>, req: IpcRequest, tx: &Arc<Client>) {
     // Fault boundary: each request runs in its own task, so a panic is an
     // error reply, not a dead daemon.
     let room = request_room(&req);
@@ -181,7 +173,7 @@ async fn run(
         }
     };
     if let Err(e) = reply {
-        let _ = tx.send(IpcEvent::Error { msg: explain(&e) });
+        tx.send(IpcEvent::Error { msg: explain(&e) });
     }
 }
 
@@ -238,8 +230,8 @@ fn room_arg(s: &str) -> Result<RoomId> {
     parse_room_id(s).ok_or_else(|| anyhow!("bad room id"))
 }
 
-fn ok(tx: &mpsc::UnboundedSender<IpcEvent>, msg: impl Into<String>) {
-    let _ = tx.send(IpcEvent::Ok { msg: msg.into() });
+fn ok(tx: &Arc<Client>, msg: impl Into<String>) {
+    tx.send(IpcEvent::Ok { msg: msg.into() });
 }
 
 /// Do something in a room.
@@ -254,9 +246,9 @@ fn show_invite(
     id: &RoomId,
     code: String,
     reusable: bool,
-    tx: &mpsc::UnboundedSender<IpcEvent>,
+    tx: &Arc<Client>,
 ) {
-    let _ = tx.send(IpcEvent::InviteCode {
+    tx.send(IpcEvent::InviteCode {
         room_id: room_id_hex(id),
         name: d.node().network(id).map(|n| n.config().name.clone()).unwrap_or_default(),
         web_link: web_link(d, id, &code),
@@ -331,14 +323,14 @@ async fn handle(
     shared: &Shared,
     transport: &Arc<Transport>,
     req: IpcRequest,
-    tx: &mpsc::UnboundedSender<IpcEvent>,
+    tx: &Arc<Client>,
 ) -> Result<()> {
     match req {
         IpcRequest::Status => {
-            let _ = tx.send(lock(shared).status());
+            tx.send(lock(shared).status());
         }
         IpcRequest::AliasList => {
-            let _ = tx.send(lock(shared).alias_list());
+            tx.send(lock(shared).alias_list());
         }
         IpcRequest::Unlock { passphrase } => {
             let dir = lock(shared).data_dir.join("aliases");
@@ -352,8 +344,8 @@ async fn handle(
                 return Err(anyhow!("no new aliases opened with that passphrase"));
             }
             ok(tx, format!("unlocked {n} alias(es)"));
-            let _ = tx.send(d.alias_list());
-            let _ = tx.send(d.status());
+            tx.send(d.alias_list());
+            tx.send(d.status());
         }
         IpcRequest::AliasNew { name, ephemeral, passphrase } => {
             let name = name.trim().to_string();
@@ -387,15 +379,15 @@ async fn handle(
                     if ephemeral { " (ephemeral, RAM only)" } else { "" }
                 ),
             );
-            let _ = tx.send(d.alias_list());
-            let _ = tx.send(d.status());
+            tx.send(d.alias_list());
+            tx.send(d.status());
         }
         IpcRequest::AliasUse { name } => {
             let mut d = lock(shared);
             let i = d.find_alias(&name)?;
             d.active = Some(i);
             ok(tx, format!("now using '{}'", d.aliases[i].id.name));
-            let _ = tx.send(d.status());
+            tx.send(d.status());
         }
         IpcRequest::AliasDelete { name, passphrase } => {
             let passphrase = passphrase.map(Zeroizing::new);
@@ -422,8 +414,8 @@ async fn handle(
                 .position(|a| Some(a.id.public()) == active)
                 .or((!d.aliases.is_empty()).then_some(0));
             ok(tx, format!("alias '{name}' {what}"));
-            let _ = tx.send(d.alias_list());
-            let _ = tx.send(d.status());
+            tx.send(d.alias_list());
+            tx.send(d.status());
         }
         IpcRequest::AliasPassphrase { name, old, new } => {
             let (old, new) = (Zeroizing::new(old), Zeroizing::new(new));
@@ -488,7 +480,7 @@ async fn handle(
         }
         IpcRequest::Who { room_id } => {
             let list = in_room(shared, &room_id, |r| Ok(r.who()))?;
-            let _ = tx.send(IpcEvent::Who { room_id, list });
+            tx.send(IpcEvent::Who { room_id, list });
         }
         IpcRequest::Verify { room_id, name, confirm } => {
             let (number, verified) = in_room(shared, &room_id, |r| {
@@ -509,11 +501,11 @@ async fn handle(
                 }
                 Ok((number, r.chat.verified.contains(&pk)))
             })?;
-            let _ = tx.send(IpcEvent::Verify { room_id, name, number, verified });
+            tx.send(IpcEvent::Verify { room_id, name, number, verified });
         }
         IpcRequest::Doctor => {
             let checks = doctor(shared, transport).await;
-            let _ = tx.send(IpcEvent::Doctor { checks });
+            tx.send(IpcEvent::Doctor { checks });
         }
         IpcRequest::Invite { room_id, ttl_secs, uses } => {
             let id = room_arg(&room_id)?;
@@ -584,7 +576,7 @@ async fn handle(
         IpcRequest::History { room_id } => {
             in_room(shared, &room_id, |r| {
                 for page in history_pages(&room_id, r.chat.lines.all()) {
-                    let _ = tx.send(page);
+                    tx.send(page);
                 }
                 Ok(())
             })?;
@@ -605,13 +597,15 @@ async fn handle(
             // Big files take a while; don't block this client's other requests.
             tokio::spawn(async move {
                 if let Err(e) = send_file(shared, id, file, &name, None).await {
-                    let _ = tx.send(IpcEvent::Error { msg: format!("send failed: {e:#}") });
+                    tx.send(IpcEvent::Error { msg: format!("send failed: {e:#}") });
                 }
             });
         }
         IpcRequest::Files { room_id } => {
-            let list = in_room(shared, &room_id, |r| Ok(r.file_list()))?;
-            let _ = tx.send(IpcEvent::Files { room_id, list });
+            in_room(shared, &room_id, |r| {
+                tx.send(IpcEvent::Files { room_id: room_id.clone(), list: r.file_list() });
+                Ok(())
+            })?;
         }
         IpcRequest::SaveFile { room_id, no, dest } => {
             let (reader, name) = in_room(shared, &room_id, |r| {
@@ -724,5 +718,78 @@ mod tests {
         // An explicit file path is the user's own choice.
         let f = dir.join("definitely-not-a-dir.bin");
         assert_eq!(save_path(&f, "../ignored").unwrap(), f);
+    }
+
+    fn daemon() -> (Shared, Arc<Transport>, String) {
+        let transport = Arc::new(Transport::tcp("127.0.0.1:1".into()));
+        let mut d = crate::state::Daemon::new(std::env::temp_dir(), transport.clone(), false);
+        d.add_alias(Identity::generate("me"), true);
+        let kill = commx_core::room::KillMode::HostOnly;
+        let id = d.create_room("tea", kill, 15, false, &Default::default(), "127.0.0.1:1".into());
+        (Arc::new(std::sync::Mutex::new(d)), transport, room_id_hex(&id.unwrap()))
+    }
+
+    async fn event(c: &Client) -> IpcEvent {
+        let json = tokio::time::timeout(Duration::from_secs(5), c.next()).await.expect("an event");
+        serde_json::from_slice(&json).unwrap()
+    }
+
+    /// A client that reads slowly still hears things in the order they
+    /// happened: a line that's gone doesn't come back with older history.
+    #[tokio::test]
+    async fn answers_and_events_arrive_in_order() {
+        let (shared, transport, room_id) = daemon();
+        let id = parse_room_id(&room_id).unwrap();
+        let tx = lock(&shared).events.subscribe();
+        for n in 1..=50 {
+            let mut line = commx_core::ipc::ChatLine::new("me", "here");
+            line.id = n;
+            lock(&shared).room(&id, |r| r.push(line));
+            let req = IpcRequest::History { room_id: room_id.clone() };
+            handle(&shared, &transport, req, &tx).await.unwrap();
+            let gone = IpcEvent::LineGone { room_id: room_id.clone(), id: n };
+            lock(&shared).room(&id, |r| {
+                r.chat.lines = Default::default();
+                r.ev.send(gone);
+            });
+            handle(&shared, &transport, IpcRequest::Status, &tx).await.unwrap();
+        }
+        // By now all of it is waiting. Every round comes out as it went in.
+        for n in 1..=50 {
+            assert!(matches!(event(&tx).await, IpcEvent::Line { line, .. } if line.id == n));
+            let IpcEvent::History { lines, .. } = event(&tx).await else { panic!("history") };
+            assert!(lines.iter().any(|l| l.id == n));
+            assert!(matches!(event(&tx).await, IpcEvent::LineGone { id, .. } if id == n));
+            assert!(matches!(event(&tx).await, IpcEvent::Status { .. }));
+        }
+    }
+
+    /// One that reads nothing at all is told to start over, and doesn't lose
+    /// the answers to what it asked.
+    #[tokio::test]
+    async fn a_client_that_falls_behind_starts_over() {
+        let (shared, transport, room_id) = daemon();
+        let (slow, quick) = {
+            let d = lock(&shared);
+            (d.events.subscribe(), d.events.subscribe())
+        };
+        handle(&shared, &transport, IpcRequest::Status, &slow).await.unwrap();
+        for id in 0..3000 {
+            lock(&shared).emit(IpcEvent::LineGone { room_id: room_id.clone(), id });
+            assert!(matches!(event(&quick).await, IpcEvent::LineGone { id: i, .. } if i == id));
+        }
+        assert!(matches!(event(&slow).await, IpcEvent::Status { .. }));
+        assert!(matches!(event(&slow).await, IpcEvent::Resync));
+        let mut last = 0;
+        while last != 2999 {
+            let IpcEvent::LineGone { id, .. } = event(&slow).await else { panic!("a line") };
+            assert!(last == 0 || id == last + 1);
+            last = id;
+        }
+        // Gone: nothing is kept for it.
+        slow.close();
+        lock(&shared).emit(IpcEvent::Resync);
+        let next = tokio::time::timeout(Duration::from_millis(50), slow.next());
+        assert!(next.await.is_err());
     }
 }

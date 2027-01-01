@@ -17,12 +17,12 @@ use commx_core::{room_id_hex, RoomId};
 use cxn::engine::supervise::contain;
 use cxn::engine::transport::{Stream, Transport};
 use cxn::engine::{App, Event, Network, Node, PeerKind};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
-use tokio::sync::broadcast;
+use tokio::sync::Notify;
 use zeroize::Zeroizing;
 
 use crate::call::Call;
@@ -33,56 +33,130 @@ use crate::transfer::Incoming;
 pub use cxn::engine::lock;
 pub type Shared = cxn::engine::Shared<Daemon>;
 
-/// Broadcast of events to every connected client. Events sit in the ring
-/// buffer until overwritten, so they're stored sealed under a locked key and
-/// only decrypted by each client's writer right before hitting the socket.
-#[derive(Clone)]
-pub struct Events {
-    tx: broadcast::Sender<Arc<([u8; 24], Vec<u8>)>>,
+/// What one client still has to be told, in order: answers to it, and what
+/// happened meanwhile. Both are queued while the daemon is locked, so a
+/// client that applies them one by one always ends up with what's true. Kept
+/// sealed until they're written to the socket.
+#[derive(Default)]
+struct Queue {
+    items: VecDeque<Queued>,
+    /// How many of them are events.
+    events: usize,
+    closed: bool,
+}
+
+struct Queued {
+    sealed: Arc<([u8; 24], Vec<u8>)>,
+    event: bool,
+}
+
+/// Events one client may have waiting.
+const MAX_WAITING: usize = 1024;
+
+/// One client's queue. Anyone may hold on to it to answer later.
+pub struct Client {
+    queue: Mutex<Queue>,
+    ready: Notify,
     key: Arc<Locked<32>>,
 }
 
-pub struct EventSub {
-    rx: broadcast::Receiver<Arc<([u8; 24], Vec<u8>)>>,
+/// The clients, and the key their queues are sealed with.
+pub struct Events {
+    clients: Mutex<Vec<Weak<Client>>>,
     key: Arc<Locked<32>>,
+}
+
+fn seal(key: &Locked<32>, ev: &IpcEvent) -> Arc<([u8; 24], Vec<u8>)> {
+    let json = Zeroizing::new(serde_json::to_vec(ev).expect("serialize event"));
+    Arc::new(aead_encrypt(key.bytes(), &json, b"commx-ipc").expect("seal event"))
 }
 
 impl Events {
     pub fn new() -> Self {
-        Self { tx: broadcast::channel(1024).0, key: Arc::new(Locked::random()) }
+        Self { clients: Mutex::default(), key: Arc::new(Locked::random()) }
     }
 
+    /// Tell every client.
     pub fn send(&self, ev: IpcEvent) {
-        let json = Zeroizing::new(serde_json::to_vec(&ev).expect("serialize event"));
-        if let Ok(sealed) = aead_encrypt(self.key.bytes(), &json, b"commx-ipc") {
-            let _ = self.tx.send(Arc::new(sealed));
+        let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+        clients.retain(|c| c.strong_count() > 0);
+        if clients.is_empty() {
+            return;
+        }
+        let sealed = seal(&self.key, &ev);
+        for c in clients.iter().filter_map(Weak::upgrade) {
+            c.put(Queued { sealed: sealed.clone(), event: true });
         }
     }
 
-    pub fn subscribe(&self) -> EventSub {
-        EventSub { rx: self.tx.subscribe(), key: self.key.clone() }
+    /// A new client. It hears what happens from now on.
+    pub fn subscribe(&self) -> Arc<Client> {
+        let client = Arc::new(Client {
+            queue: Mutex::default(),
+            ready: Notify::new(),
+            key: self.key.clone(),
+        });
+        let mut clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
+        clients.push(Arc::downgrade(&client));
+        client
     }
 }
 
-impl EventSub {
-    /// Next event as JSON bytes. `None` when the daemon is shutting down.
-    pub async fn recv(&mut self) -> Option<Zeroizing<Vec<u8>>> {
+impl Client {
+    fn queue(&self) -> MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Answer this client. To keep the order, do it before letting go of the
+    /// daemon's lock if the answer says how things are.
+    pub fn send(&self, ev: IpcEvent) {
+        self.put(Queued { sealed: seal(&self.key, &ev), event: false });
+    }
+
+    fn put(&self, item: Queued) {
+        let mut q = self.queue();
+        if q.closed {
+            return;
+        }
+        if item.event && q.events >= MAX_WAITING {
+            // It fell behind. Instead of an endless queue: forget the events,
+            // maybe a nuke among them, and have it reload.
+            q.items.retain(|i| !i.event);
+            let sealed = seal(&self.key, &IpcEvent::Resync);
+            q.items.push_back(Queued { sealed, event: true });
+            q.events = 1;
+        }
+        q.events += item.event as usize;
+        q.items.push_back(item);
+        drop(q);
+        self.ready.notify_one();
+    }
+
+    /// What to write next, as JSON. For one reader.
+    pub async fn next(&self) -> Zeroizing<Vec<u8>> {
         loop {
-            match self.rx.recv().await {
-                Ok(s) => {
-                    if let Ok(plain) = aead_decrypt(self.key.bytes(), &s.0, &s.1, b"commx-ipc") {
-                        return Some(plain);
+            let item = {
+                let mut q = self.queue();
+                let item = q.items.pop_front();
+                q.events -= item.as_ref().is_some_and(|i| i.event) as usize;
+                item
+            };
+            match item {
+                Some(i) => {
+                    let (nonce, ct) = &*i.sealed;
+                    if let Ok(json) = aead_decrypt(self.key.bytes(), nonce, ct, b"commx-ipc") {
+                        return json;
                     }
                 }
-                // This client fell behind and events were overwritten, maybe a
-                // nuke among them: have it reload instead of guessing.
-                Err(broadcast::error::RecvError::Lagged(_)) => {
-                    let json = serde_json::to_vec(&IpcEvent::Resync).expect("serialize event");
-                    return Some(Zeroizing::new(json));
-                }
-                Err(broadcast::error::RecvError::Closed) => return None,
+                None => self.ready.notified().await,
             }
         }
+    }
+
+    /// It's gone: nobody will read the rest.
+    pub fn close(&self) {
+        let mut q = self.queue();
+        *q = Queue { closed: true, ..Default::default() };
     }
 }
 
