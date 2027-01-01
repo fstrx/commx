@@ -57,7 +57,7 @@ pub enum Body {
 }
 
 /// What a `Body::Msg` says once decrypted. `target` is the `seq` of the block
-/// an action refers to. New variants go last: postcard numbers them.
+/// an action refers to plus one, as 0 means none. New variants go last: postcard numbers them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChatPlain {
     Text {

@@ -512,13 +512,16 @@ ct        = XChaCha20-Poly1305(room_key[epoch], nonce, plaintext, aad)
 ```
 
 `text` is at most 8 KiB and `emoji` at most 32 bytes. `reply_to` and `target`
-are the `seq` of an earlier `Msg` block. `React` toggles: the same emoji again
+are the `seq` of an earlier `Msg` block plus one, so that 0 can stand for no
+message: the block with `seq` 4 is message 5. `React` toggles: the same emoji again
 takes it back. Receivers MUST ignore an `Edit` or `Delete` by anyone but the
 author of the target, and any action on a line they don't have.
 
 A message is forgotten `ttl_secs` after it arrives (the shorter of its own and
 the room's). Like nuking, deleting and expiring are requests: an honest client
-follows them, and a modified one keeps what it was shown.
+follows them, and a modified one keeps what it was shown. Whatever a client
+repeats of a message elsewhere, such as above a reply, goes with it, and follows
+its edits.
 
 In a room with `announce_only`, the host refuses every submission. It ends a
 room with `max_age_secs` that long after creating it.

@@ -23,6 +23,8 @@ const QUOTE_CHARS: usize = 60;
 /// What it takes to change a line after the fact.
 struct Meta {
     author: [u8; 32],
+    /// The line it answers, or 0.
+    answers: u64,
     reactions: Vec<([u8; 32], String)>,
 }
 
@@ -70,6 +72,11 @@ impl Default for Timeline {
             clock_warned: HashSet::new(),
         }
     }
+}
+
+/// What a reply shows once the original is gone: who, but not what.
+fn quote_gone(quote: &str) -> String {
+    format!("{}: …", quote.split_once(": ").map_or("", |(who, _)| who))
 }
 
 fn quote(l: &ChatLine) -> String {
@@ -153,14 +160,16 @@ impl Timeline {
                 line.mine = o.mine;
                 // 0 means "no id".
                 line.id = o.seq.saturating_add(1);
-                line.reply =
-                    reply_to.and_then(|id| self.log.get::<ChatLine>(id)).map(|l| quote(&l));
+                let original = reply_to.and_then(|id| self.log.get::<ChatLine>(id));
+                line.reply = original.as_ref().map(quote);
+                let answers = original.map_or(0, |l| l.id);
                 line.ttl_secs = ttl;
                 if let Some(t) = ttl {
                     let at = now.mono_ms.saturating_add(u64::from(t) * 1000);
                     self.expiring.push((at, line.id));
                 }
-                self.meta.insert(line.id, Meta { author: o.author, reactions: Vec::new() });
+                self.meta
+                    .insert(line.id, Meta { author: o.author, answers, reactions: Vec::new() });
                 while self.meta.len() > MAX_LINES {
                     self.meta.pop_first();
                 }
@@ -186,10 +195,15 @@ impl Timeline {
                 out.extend(self.change(target, |l| l.reactions = shown));
             }
             ChatPlain::Edit { target, text } if self.author_of(target) == Some(o.author) => {
-                out.extend(self.change(target, |l| {
+                let edited = self.change(target, |l| {
                     l.text = clean_text(&text);
                     l.edited = true;
-                }));
+                });
+                if let Some(Change::Edited(l)) = &edited {
+                    let new = quote(l);
+                    out.extend(edited);
+                    out.extend(self.requote(target, |_| new.clone()));
+                }
             }
             ChatPlain::Delete { target } if self.author_of(target) == Some(o.author) => {
                 out.extend(self.drop_line(target));
@@ -206,9 +220,19 @@ impl Timeline {
         Some(Change::Edited(line))
     }
 
-    fn drop_line(&mut self, id: u64) -> Option<Change> {
+    /// The line, and what answers to it repeat of it.
+    fn drop_line(&mut self, id: u64) -> Vec<Change> {
         self.meta.remove(&id);
-        self.log.remove(id).then_some(Change::Gone(id))
+        let gone = self.log.remove(id).then_some(Change::Gone(id));
+        gone.into_iter().chain(self.requote(id, quote_gone)).collect()
+    }
+
+    /// Change what the answers to a line show of it.
+    fn requote(&mut self, id: u64, f: impl Fn(&str) -> String) -> Vec<Change> {
+        let answers: Vec<u64> =
+            self.meta.iter().filter(|(_, m)| m.answers == id).map(|(id, _)| *id).collect();
+        let one = |l: &mut ChatLine| l.reply = l.reply.as_deref().map(&f);
+        answers.into_iter().filter_map(|a| self.change(a, one)).collect()
     }
 
     /// Remove lines whose time is up.
@@ -216,7 +240,7 @@ impl Timeline {
         let due: Vec<u64> =
             self.expiring.iter().filter(|(at, _)| *at <= mono_ms).map(|(_, id)| *id).collect();
         self.expiring.retain(|(at, _)| *at > mono_ms);
-        due.into_iter().filter_map(|id| self.drop_line(id)).collect()
+        due.into_iter().flat_map(|id| self.drop_line(id)).collect()
     }
 }
 
@@ -295,6 +319,41 @@ mod tests {
         assert!(valid_emoji("👍") && valid_emoji("👩\u{200D}💻") && valid_emoji("+1"));
         assert!(!valid_emoji("") && !valid_emoji("a b") && !valid_emoji("\u{202E}x"));
         assert!(!valid_emoji(&"x".repeat(11)));
+    }
+
+    #[test]
+    fn a_quote_says_no_more_than_the_original() {
+        let text =
+            |s: &str, reply_to, ttl_secs| ChatPlain::Text { text: s.into(), reply_to, ttl_secs };
+        let quoted = |t: &Timeline| t.all().last().unwrap().reply.clone();
+        for deleted in [false, true] {
+            let mut t = Timeline::default();
+            t.apply(by(1, 0), text("the code is 1234", None, Some(1)), None, NOW);
+            t.apply(by(2, 1), text("ok", Some(1), None), None, NOW);
+            let fix = ChatPlain::Edit { target: 1, text: "the code is 99".into() };
+            let got = t.apply(by(1, 2), fix, None, NOW);
+            assert!(
+                matches!(&got[..], [Change::Edited(a), Change::Edited(b)] if (a.id, b.id) == (1, 2))
+            );
+            assert_eq!(quoted(&t).as_deref(), Some("m1: the code is 99"));
+            let got = if deleted {
+                t.apply(by(1, 3), ChatPlain::Delete { target: 1 }, None, NOW)
+            } else {
+                t.expire(6000)
+            };
+            assert!(matches!(&got[..], [Change::Gone(1), Change::Edited(l)] if l.id == 2));
+            assert_eq!(quoted(&t).as_deref(), Some("m1: …"));
+        }
+        // Also when the original itself has long scrolled out of the log.
+        let mut t = Timeline::default();
+        t.apply(by(1, 0), text("secret", None, Some(1)), None, NOW);
+        t.apply(by(2, 1), text("ok", Some(1), None), None, NOW);
+        for i in 2..=MAX_LINES as u64 {
+            t.apply(by(3, i), ChatPlain::text("more"), None, NOW);
+        }
+        assert_eq!(t.all()[0].reply.as_deref(), Some("m1: secret"));
+        assert!(matches!(&t.expire(6000)[..], [Change::Edited(l)] if l.id == 2));
+        assert!(!format!("{:?}", t.all()).contains("secret"));
     }
 
     #[test]
