@@ -157,6 +157,11 @@ typedef struct {
     const char *tor;
     /* Where Tor keeps its files. Needed with `tor`. */
     const char *tor_dir;
+    /* Direct links get through more routers if this STUN server, like
+     * "stun.example.com" or "192.0.2.1:3478", tells us where we're seen on the
+     * internet. Whoever runs it learns our IP address and when we try, also
+     * with `tor`. By default nobody is asked. */
+    const char *stun;
     /* CXN_NO_UDP, or 0. */
     uint32_t flags;
 } cxn_options;
@@ -275,8 +280,9 @@ int cxn_allow_direct(const cxn_net *net, int yes);
 /* Over Tor only: let members who allow the same learn your IP address, the host
  * included, and learn theirs. Then you can connect without Tor in between, even
  * if neither could be reached from outside. It takes a public IPv6 address on
- * both ends. 0 takes it back, and cuts what's open on such links. An error on a
- * node that doesn't use Tor: there cxn_allow_direct() is all it takes. */
+ * both ends, or `stun`. 0 takes it back, and cuts what's open on such links. An
+ * error on a node that doesn't use Tor: there cxn_allow_direct() is all it
+ * takes. */
 int cxn_show_ip(const cxn_net *net, int yes);
 
 /* The next thing that happened since we came in. Returns CXN_TIMED_OUT if

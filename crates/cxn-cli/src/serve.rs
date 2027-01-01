@@ -107,6 +107,9 @@ pub async fn run(s: Start, dir: &Path) -> Result<()> {
             b = b.advertise(a);
         }
     }
+    if let Some(server) = s.stun {
+        b = b.stun(server);
+    }
     if s.any_local_user {
         b = b.any_local_user();
     }
@@ -589,7 +592,8 @@ impl Served {
         }
         if !net.show_ip(yes)? {
             let why = "This machine has no public IPv6 address right now, so --show-ip can't do \
-                       anything yet. Everything goes over Tor.";
+                       anything yet. Everything goes over Tor. If IPv4 is all there is, start \
+                       the node with --stun.";
             out.note(why).await?;
         }
         Ok(())

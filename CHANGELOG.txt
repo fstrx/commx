@@ -55,8 +55,17 @@ Unreleased
     --tor on both ends, and use --show-ip with "cxn new" and "cxn join". You
     meet over Tor, and what you send each other then goes straight to the other
     end, without Tor in between. It shows the two of you each other's IP
-    address, so it's off unless both say so, and it takes IPv6 on both ends.
-    Otherwise everything stays on Tor, slower.
+    address, so it's off unless both say so, and it takes IPv6 on both ends,
+    or --stun (below). Otherwise everything stays on Tor, slower.
+
+  - Direct links get through more networks, such as those of mobile providers:
+    they're now tried over UDP as well as TCP. Datagrams then don't have to wait
+    for anything else on the link.
+
+  - "cxn start --stun SERVER" asks a STUN server of your choice where you're
+    seen on the internet, so that direct links work over IPv4 with Tor, and
+    through routers that change port numbers. Whoever runs that server learns
+    your IP address and when you try, so none is asked unless you pick one.
 
   - Fixed: when a network just went away (Wi-Fi off, a cable pulled), cxn
     networks and rooms made with --reconnect ended after 15 seconds without a

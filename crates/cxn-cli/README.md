@@ -51,6 +51,9 @@ It isn't only for websites:
   what you and the host send each other then goes straight there, through both
   routers. You learn each other's IP address, so both have to ask for it, and
   both need IPv6. If it doesn't work out, everything stays on Tor.
+- Without IPv6, both can start with `cxn start --tor --stun SERVER`. That asks a
+  STUN server you pick where you're seen on the internet, and whoever runs it
+  learns your IP address and when you try.
 - Exposing a program means trusting everyone it's exposed to with that
   program's bugs.
 

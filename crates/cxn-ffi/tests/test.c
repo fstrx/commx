@@ -401,6 +401,9 @@ static void the_door(void) {
     memset(&o, 0, sizeof o);
     o.listen = "127.0.0.1:0";
     o.flags = CXN_NO_UDP;
+    o.stun = "not a server";
+    CHECK(cxn_start(&o, &his) == CXN_FAILED && his == NULL);
+    o.stun = "127.0.0.1:9";
     CHECK(cxn_start(&o, &his) == CXN_OK && cxn_start(&o, &hers) == CXN_OK);
     CHECK(cxn_create(his, "bob", "lounge", CXN_APPROVE, &bob) == CXN_OK);
     CHECK(cxn_answer(bob, "alice", 1) == CXN_FAILED); /* nobody's there */

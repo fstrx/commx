@@ -127,6 +127,11 @@ pub struct cxn_options {
     pub tor: *const c_char,
     /// Where Tor keeps its files. Needed with `tor`.
     pub tor_dir: *const c_char,
+    /// Direct links get through more routers if this STUN server, like
+    /// "stun.example.com" or "192.0.2.1:3478", tells us where we're seen on the
+    /// internet. Whoever runs it learns our IP address and when we try, also
+    /// with `tor`. By default nobody is asked.
+    pub stun: *const c_char,
     /// CXN_NO_UDP, or 0.
     pub flags: u32,
 }
@@ -505,6 +510,9 @@ pub unsafe extern "C" fn cxn_start(options: *const cxn_options, node: *mut *mut 
                 let opts = TorOpts { bin: bin.into(), bridges: vec![], transports: vec![] };
                 b = b.tor(opts, dir);
             }
+            if let Some(server) = unsafe { maybe(o.stun) }? {
+                b = b.stun(server);
+            }
             if o.flags & !CXN_NO_UDP != 0 {
                 return Err(bad("unknown flags"));
             }
@@ -817,8 +825,9 @@ pub unsafe extern "C" fn cxn_allow_direct(net: *const cxn_net, yes: c_int) -> c_
 /// Over Tor only: let members who allow the same learn your IP address, the host
 /// included, and learn theirs. Then you can connect without Tor in between, even
 /// if neither could be reached from outside. It takes a public IPv6 address on
-/// both ends. 0 takes it back, and cuts what's open on such links. An error on a
-/// node that doesn't use Tor: there cxn_allow_direct() is all it takes.
+/// both ends, or `stun`. 0 takes it back, and cuts what's open on such links. An
+/// error on a node that doesn't use Tor: there cxn_allow_direct() is all it
+/// takes.
 ///
 /// # Safety
 /// Pointers are NULL or valid.

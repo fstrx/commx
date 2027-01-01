@@ -19,7 +19,8 @@ clean_up() {
   for n in alice bob carol; do as "$n" stop 2>/dev/null || true; done
   for n in $nets; do ip netns del "cxn-$n" 2>/dev/null || true; done
 }
-trap 'clean_up; rm -rf "$tmp"' EXIT
+stun=
+trap 'kill $stun 2>/dev/null || true; clean_up; rm -rf "$tmp"' EXIT
 fail() {
   echo "FAILED: $*" >&2
   for n in alice bob carol; do as "$n" ls >&2 || true; done
@@ -81,9 +82,41 @@ table inet count {
 NFT
 }
 
-# $1: alice's address
+# What a mobile provider lets through between the two: UDP.
+no_tcp() {
+  in_net inet nft -f - <<'NFT'
+table inet strict {
+  chain forward {
+    type filter hook forward priority 0;
+    iifname "to-carolsrouter" oifname "to-bobsrouter" meta l4proto tcp drop
+    iifname "to-bobsrouter" oifname "to-carolsrouter" meta l4proto tcp drop
+  }
+}
+NFT
+}
+
+# Tells people where it sees them, at alice's.
+stun() {
+  ip netns exec cxn-alice python3 - <<'PY' &
+import socket, struct
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("0.0.0.0", 3478))
+while True:
+    q, (ip, port) = s.recvfrom(100)
+    magic = q[4:8]
+    at = bytes(a ^ b for a, b in zip(socket.inet_aton(ip), magic))
+    seen = struct.pack("!HHBBH", 0x20, 8, 0, 1, port ^ 0x2112) + at
+    s.sendto(struct.pack("!HH", 0x101, len(seen)) + q[4:20] + seen, (ip, port))
+PY
+  stun=$!
+}
+
+# $1: alice's address. $2: a STUN server for bob and carol
 meet() {
   count
+  if [ -n "${2:-}" ]; then
+    for n in bob carol; do as "$n" start --stun "$2" > /dev/null 2>&1 || fail "$n's node"; done
+  fi
   as alice start --listen "[::]:4790" --advertise "$1:4790" > /dev/null 2>&1 || fail "alice's node"
   as alice new lounge > "$tmp/invite" 2> /dev/null || fail "new"
   as bob join "$(cat "$tmp/invite")" --direct > /dev/null 2>&1 || fail "bob can't join"
@@ -149,3 +182,20 @@ wire carol 192.168.1.2/24 carolsrouter 192.168.1.1/24
 router bobsrouter 'oifname "to-inet" masquerade;'
 router carolsrouter 'oifname "to-inet" masquerade;'
 meet 93.184.216.2
+clean_up
+
+echo "== IPv4, only UDP, behind routers that change the port"
+start
+wire alice 93.184.216.2/24 inet 93.184.216.1/24
+wire bobsrouter 93.184.217.2/24 inet 93.184.217.1/24
+wire carolsrouter 93.184.218.2/24 inet 93.184.218.1/24
+wire bob 192.168.1.2/24 bobsrouter 192.168.1.1/24
+wire carol 192.168.1.2/24 carolsrouter 192.168.1.1/24
+for r in bobsrouter carolsrouter; do
+  router $r 'oifname "to-inet" meta l4proto udp masquerade to :41000;
+    oifname "to-inet" masquerade;'
+done
+no_tcp
+stun
+meet 93.184.216.2 93.184.216.2
+kill "$stun" 2>/dev/null || true

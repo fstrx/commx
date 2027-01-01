@@ -62,7 +62,7 @@ enum Cmd {
         direct: bool,
         /// With Tor: let members who say the same, and the host, learn your IP
         /// address, and learn theirs, so that you can connect without Tor in
-        /// between. Both ends need IPv6.
+        /// between. Both ends need IPv6, or `cxn start --stun`.
         #[arg(long)]
         show_ip: bool,
         /// Ask your router to let people from the internet in, until the node
@@ -87,7 +87,7 @@ enum Cmd {
         direct: bool,
         /// With Tor: let members who say the same, and the host, learn your IP
         /// address, and learn theirs, so that you can connect without Tor in
-        /// between. Both ends need IPv6.
+        /// between. Both ends need IPv6, or `cxn start --stun`.
         #[arg(long)]
         show_ip: bool,
     },
@@ -136,8 +136,8 @@ enum Cmd {
         off: bool,
         /// With Tor: let members who say the same, and the host, learn your IP
         /// address, and learn theirs, so that you can connect without Tor in
-        /// between. Both ends need IPv6. `cxn direct` without this takes it
-        /// back.
+        /// between. Both ends need IPv6, or `cxn start --stun`. `cxn direct`
+        /// without this takes it back.
         #[arg(long, conflicts_with = "off")]
         show_ip: bool,
     },
@@ -276,6 +276,13 @@ pub struct Start {
     /// Plugin a bridge needs, e.g. `obfs4 exec /usr/bin/obfs4proxy`.
     #[arg(long, requires = "tor_bridge")]
     tor_transport: Vec<String>,
+    /// To get direct links through more routers, ask this server where you're
+    /// seen on the internet (STUN), like `stun.example.com` or
+    /// `192.0.2.1:3478`. Whoever runs it learns your IP address and when you
+    /// try, also with `--tor`. Nobody is asked unless you use `--direct` or
+    /// `--show-ip`.
+    #[arg(long, value_name = "SERVER")]
+    stun: Option<String>,
     /// Let other users of this machine use the ports of `map` and `env` too.
     #[arg(long)]
     any_local_user: bool,
