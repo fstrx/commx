@@ -83,6 +83,16 @@ pub fn install_panic_hook() {
     supervise::install_panic_hook();
 }
 
+/// The data folder. A new one is only for us; one that was there keeps its
+/// permissions, since others may use it too. What we put in it is private
+/// either way.
+fn data_folder(p: &Path) -> Result<()> {
+    if p.is_dir() {
+        return Ok(());
+    }
+    private_dir(p)
+}
+
 /// Create a directory only we can read. On Windows and Android the
 /// user/app-private location's inherited permissions already restrict it.
 pub fn private_dir(p: &Path) -> Result<()> {
@@ -100,9 +110,9 @@ pub fn private_dir(p: &Path) -> Result<()> {
 pub async fn run(cfg: Config, control: Control, shutdown: impl Future<Output = ()>) -> Result<()> {
     cxn::set_log(log);
     let data_dir = cfg.data_dir.clone();
-    private_dir(&data_dir)?;
+    data_folder(&data_dir)?;
     // First of all: a second daemon here would delete the first one's files.
-    let _data_lock = files::lock_data_dir(&data_dir)?;
+    let (_data_lock, locked) = files::lock_data_dir(&data_dir)?;
     let control = match control {
         Control::Endpoint(endpoint) => {
             // Create a missing socket parent privately, but never chmod an existing
@@ -121,7 +131,10 @@ pub async fn run(cfg: Config, control: Control, shutdown: impl Future<Output = (
             ipc_server::ControlSource::InProcess(Arc::new(tokio::sync::Mutex::new(rx)))
         }
     };
-    files::purge_orphans(&data_dir);
+    // Without a lock, they may be another daemon's.
+    if locked {
+        files::purge_orphans(&data_dir);
+    }
 
     // Try the thing every key will need, so a refusal is known from the start.
     drop(commx_core::secmem::Locked::<32>::random());

@@ -45,33 +45,46 @@ pub const MAX_AUTHOR_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Take the data folder for this process. A second daemon on the same folder
 /// would delete the blobs the first one is using, so it must not start.
-/// The lock goes when the returned file is dropped, or the process dies.
-pub fn lock_data_dir(data_dir: &Path) -> Result<File> {
+/// The lock goes when the returned file is dropped, or the process dies. Also
+/// returns whether there is a lock at all.
+pub fn lock_data_dir(data_dir: &Path) -> Result<(File, bool)> {
     let path = data_dir.join("commxd.lock");
-    let f = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
-        .with_context(|| format!("can't open {}", path.display()))?;
+    let mut opts = OpenOptions::new();
+    opts.create(true).truncate(false).write(true);
+    // Whoever can open it can lock it, too.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let f = opts.open(&path).with_context(|| format!("can't open {}", path.display()))?;
     match f.try_lock() {
-        Ok(()) => Ok(f),
+        Ok(()) => Ok((f, true)),
         Err(std::fs::TryLockError::WouldBlock) => {
             bail!("another commxd is already using {}", data_dir.display())
         }
         Err(std::fs::TryLockError::Error(e)) => {
             // Some filesystems have no locks; better to run than not.
             eprintln!("commxd: can't lock {}: {e}", data_dir.display());
-            Ok(f)
+            Ok((f, false))
         }
     }
 }
 
 /// Blobs left behind by a crash are undecryptable (their keys died with the
-/// process); remove them at startup. Call only while holding the lock.
+/// process); remove them at startup. Only those: the folder may not be ours
+/// alone. Call only while holding the lock.
 pub fn purge_orphans(data_dir: &Path) {
     let dir = blob_dir(data_dir);
-    let _ = std::fs::remove_dir_all(&dir);
+    let Ok(all) = std::fs::read_dir(&dir) else { return };
+    for entry in all.flatten() {
+        let name = entry.file_name();
+        let ours = name.to_str().and_then(|n| n.strip_suffix(".blob")).is_some_and(|n| {
+            n.len() == 32 && n.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        });
+        if ours && entry.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    // Only if nothing else is in it.
+    let _ = std::fs::remove_dir(&dir);
 }
 
 pub struct Blob {
@@ -607,10 +620,32 @@ mod tests {
     }
 
     #[test]
+    fn only_our_own_leftovers_are_removed() {
+        let dir = std::env::temp_dir().join(format!("cx-files-purge-{}", std::process::id()));
+        let blobs = blob_dir(&dir);
+        drop(Blob::create(&dir).unwrap());
+        let ours = blobs.join(format!("{}.blob", "0a".repeat(16)));
+        let others = ["notes.txt", "my.blob", "Photos/0a.blob"].map(|n| blobs.join(n));
+        std::fs::create_dir_all(blobs.join("Photos")).unwrap();
+        for f in others.iter().chain([&ours]) {
+            std::fs::write(f, b"x").unwrap();
+        }
+        purge_orphans(&dir);
+        assert!(!ours.exists() && others.iter().all(|f| f.exists()));
+        std::fs::remove_dir_all(&blobs).unwrap();
+        drop(Blob::create(&dir).unwrap());
+        std::fs::write(&ours, b"x").unwrap();
+        purge_orphans(&dir);
+        assert!(!blobs.exists(), "gone when nothing is left in it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn one_daemon_per_data_folder() {
         let dir = std::env::temp_dir().join(format!("cx-files-lock-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let first = lock_data_dir(&dir).unwrap();
+        assert!(first.1);
         assert!(lock_data_dir(&dir).is_err());
         drop(first);
         lock_data_dir(&dir).unwrap();

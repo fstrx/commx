@@ -86,7 +86,11 @@ fn hold<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub async fn run(s: Start, dir: &Path) -> Result<()> {
     cxn::set_log(log);
     cxn::engine::supervise::install_panic_hook();
-    private_dir(dir)?;
+    // One that was there may be for others too. What we put in it is private
+    // either way.
+    if !dir.is_dir() {
+        private_dir(dir)?;
+    }
     // First of all: this is also what keeps a second node out.
     let mut control = local_ipc::Listener::bind(&endpoint(dir)).context("the node's socket")?;
     drop(commx_core::secmem::Locked::<32>::random());
