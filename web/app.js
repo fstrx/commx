@@ -62,6 +62,26 @@ function note(text) {
   addLine({ system: true, text, ts_min: Date.now() / 60000 });
 }
 
+/** Something to decide, as a line with a button. */
+function ask(text, label, fn) {
+  const li = renderLine({ system: true, text, ts_min: Date.now() / 60000 });
+  const b = action(label, label, () => {
+    b.remove();
+    fn();
+  });
+  li.append(' ', b);
+  $('lines').append(li);
+  li.scrollIntoView();
+}
+
+function shareFile(name, bytes) {
+  if (member.send_file(name, bytes, false)) return;
+  const m = member;
+  ask(`'${name}' wasn't sent: it may say where and when it was made, and commx can't remove that`, 'Send anyway', () => {
+    if (member === m) m.send_file(name, bytes, true);
+  });
+}
+
 function action(label, title, fn) {
   const b = document.createElement('button');
   b.type = 'button';
@@ -607,7 +627,8 @@ async function main() {
     if (f.size > MAX_FILE) return note('file too large (max 256 MiB)');
     try {
       const bytes = new Uint8Array(await f.arrayBuffer());
-      member.send_file(f.name, bytes);
+      // The room may have ended while it was read.
+      if (member) shareFile(f.name, bytes);
     } catch (err) {
       note(String(err.message || err));
     }

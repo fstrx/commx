@@ -589,16 +589,18 @@ async fn handle(
             }
             d.change(|n| n.end(&id, "nuked by you", true));
         }
-        IpcRequest::SendFile { room_id, path } => {
+        IpcRequest::SendFile { room_id, path, as_is } => {
             let id = room_arg(&room_id)?;
             let (file, name) = open_to_send(&path)?;
             ok(tx, format!("sending {name}…"));
             let (shared, tx) = (shared.clone(), tx.clone());
             // Big files take a while; don't block this client's other requests.
             tokio::spawn(async move {
-                if let Err(e) = send_file(shared, id, file, &name, None).await {
-                    tx.send(IpcEvent::Error { msg: format!("send failed: {e:#}") });
-                }
+                tx.send(match send_file(shared, id, file, &name, as_is, None).await {
+                    Ok(true) => return,
+                    Ok(false) => IpcEvent::SendAnyway { room_id, path, name },
+                    Err(e) => IpcEvent::Error { msg: format!("send failed: {e:#}") },
+                });
             });
         }
         IpcRequest::Files { room_id } => {
@@ -608,6 +610,8 @@ async fn handle(
             })?;
         }
         IpcRequest::SaveFile { room_id, no, dest } => {
+            // Ours from here on, so that it's closed whatever happens.
+            let handed = take_handed(&dest);
             let (reader, name) = in_room(shared, &room_id, |r| {
                 let e = r
                     .chat
@@ -621,7 +625,7 @@ async fn handle(
                 let reader = e.reader().ok_or_else(|| anyhow!("file #{no} has no local copy"))?;
                 Ok((reader, e.name.clone()))
             })?;
-            if let Some((mut out, name)) = take_handed(&dest) {
+            if let Some((mut out, name)) = handed {
                 tokio::task::spawn_blocking(move || reader.write_to(&mut out)).await??;
                 ok(tx, format!("saved #{no} as {name} (decrypted copy — commx can't nuke it)"));
                 return Ok(());
@@ -657,7 +661,7 @@ async fn handle(
         IpcRequest::DebugSendFileAs { room_id, path, name } => {
             let id = room_arg(&room_id)?;
             let (file, real) = open_to_send(&path)?;
-            send_file(shared.clone(), id, file, &real, Some(name)).await?;
+            send_file(shared.clone(), id, file, &real, true, Some(name)).await?;
             ok(tx, "sent");
         }
         #[cfg(debug_assertions)]
@@ -791,5 +795,16 @@ mod tests {
         lock(&shared).emit(IpcEvent::Resync);
         let next = tokio::time::timeout(Duration::from_millis(50), slow.next());
         assert!(next.await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_picked_file_is_closed_when_saving_fails() {
+        let (shared, transport, _) = daemon();
+        let tx = lock(&shared).events.subscribe();
+        let dest = crate::hand_over(std::fs::File::open("Cargo.toml").unwrap(), "file.txt");
+        let req = IpcRequest::SaveFile { room_id: "00".repeat(16), no: 1, dest: dest.clone() };
+        let e = handle(&shared, &transport, req, &tx).await.unwrap_err();
+        assert!(e.to_string().contains("no such room"), "{e}");
+        assert!(take_handed(&dest).is_none());
     }
 }

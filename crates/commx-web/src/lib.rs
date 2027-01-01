@@ -55,8 +55,14 @@ mod js {
             self.inner.bulk_pending()
         }
 
-        pub fn send_file(&mut self, name: &str, data: Vec<u8>) -> Result<(), JsError> {
-            self.inner.send_file(name, data).map_err(|e| JsError::new(&format!("{e:#}")))
+        /// False: not sent, because it may say where and when it was made.
+        pub fn send_file(
+            &mut self,
+            name: &str,
+            data: Vec<u8>,
+            as_is: bool,
+        ) -> Result<bool, JsError> {
+            self.inner.send_file(name, data, as_is).map_err(|e| JsError::new(&format!("{e:#}")))
         }
 
         /// Verified contents of file `no` (undefined until it's ready).

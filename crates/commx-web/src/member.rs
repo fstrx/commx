@@ -89,7 +89,8 @@ struct RoomState {
     chain: Chain,
     files: HashMap<[u8; 16], WebFile>,
     next_file_no: u32,
-    uploads: VecDeque<Outgoing>,
+    // The submit signature identifies an upload until the file is announced.
+    uploads: VecDeque<(Vec<u8>, Outgoing)>,
     call: Option<WebCall>,
     /// Our sealed voice frames waiting for the socket; the oldest are
     /// dropped when it can't keep up (late audio is useless).
@@ -189,7 +190,7 @@ impl Member {
             let start = out.len();
             let room_id = room.chain.room_id;
             while out.len() - start < bulk_budget {
-                let Some(up) = room.uploads.front_mut() else { break };
+                let Some((_, up)) = room.uploads.front_mut() else { break };
                 // Chunks follow the host's sequenced announcement, never precede it.
                 if !room.files.contains_key(&up.file_id) {
                     break;
@@ -207,7 +208,7 @@ impl Member {
                         }
                     }
                     _ => {
-                        let done = room.uploads.pop_front().map(|u| u.file_id);
+                        let done = room.uploads.pop_front().map(|(_, u)| u.file_id);
                         if let Some(f) = done.and_then(|id| room.files.get_mut(&id)) {
                             f.state = FileState::Sent;
                             let line = format!("📎 #{} sent", f.no);
@@ -432,6 +433,11 @@ impl Member {
                         for kind in room.pending.overdue(commx_core::now_ms()) {
                             self.system(pending::warning(kind));
                         }
+                        // A dropped announcement must not keep file bytes
+                        // alive or prevent later uploads from starting.
+                        room.uploads.retain(|(sig, u)| {
+                            room.files.contains_key(&u.file_id) || room.pending.waiting(sig)
+                        });
                     }
                     WireMsg::Nuke { room_id, sig } => {
                         if room_id == self.invite.room_id
@@ -450,7 +456,7 @@ impl Member {
                             ));
                             if kind == Kind::File {
                                 // Its announcement isn't coming.
-                                room.uploads.retain(|u| room.files.contains_key(&u.file_id));
+                                room.uploads.retain(|(sig, _)| *sig != author_sig);
                             }
                         }
                     }
@@ -670,7 +676,13 @@ impl Member {
                 let held: u64 = room.files.values().map(WebFile::held).sum();
                 let f = if p.author == me_pk {
                     let mut f = WebFile::incoming(no, p.author, from.clone(), &meta, u64::MAX);
-                    f.state = FileState::Sending;
+                    // We gave up on an announcement that took too long.
+                    let ours = room.uploads.iter().any(|(_, u)| u.file_id == *file_id);
+                    f.state = if ours {
+                        FileState::Sending
+                    } else {
+                        FileState::Failed("the host took too long".into())
+                    };
                     f
                 } else {
                     WebFile::incoming(
@@ -772,21 +784,19 @@ impl Member {
     }
 
     /// Share a file with the room. Its chunks go out through `take`.
-    /// Photos lose their hidden metadata first.
-    pub fn send_file(&mut self, name: &str, data: Vec<u8>) -> Result<()> {
+    /// Photos lose their hidden metadata first. False: not sent, because it
+    /// may have some that we can't remove; `as_is` sends it anyway.
+    pub fn send_file(&mut self, name: &str, data: Vec<u8>, as_is: bool) -> Result<bool> {
         let before = data.len();
-        let data = match photo::strip(&data) {
+        let small = before as u64 <= photo::MAX_PHOTO;
+        let data = match photo::strip(&data).filter(|_| small && !as_is) {
             Some(mut clean) => std::mem::take(&mut *clean),
+            None if !as_is && photo::may_say_where(&data, name) => return Ok(false),
             None => data,
         };
         if data.len() < before {
             self.system(format!(
                 "removed hidden photo data (place, camera, time) from '{}'",
-                safe_file_name(name)
-            ));
-        } else if photo::may_keep_metadata(name) {
-            self.system(format!(
-                "⚠ '{}' may say where and when it was made; commx can't remove that",
                 safe_file_name(name)
             ));
         }
@@ -803,10 +813,11 @@ impl Member {
             .encrypt(&plain, &file_meta_aad(&room.chain.room_id, room.epoch, &me_pk, &file_id))?;
         let payload =
             Payload::new(&self.me, &room.chain, room.epoch, Body::File { file_id, nonce, ct });
-        room.pending.track(&payload.author_sig, Kind::File, commx_core::now_ms());
+        let signature = payload.author_sig.clone();
         self.out.extend(t.seal(&WireMsg::Submit(payload))?);
-        room.uploads.push_back(up);
-        Ok(())
+        room.pending.track(&signature, Kind::File, commx_core::now_ms());
+        room.uploads.push_back((signature, up));
+        Ok(true)
     }
 
     /// Decrypted, hash-verified contents of file `no`, if it's ready.

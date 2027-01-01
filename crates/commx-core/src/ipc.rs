@@ -148,6 +148,9 @@ pub enum IpcRequest {
     SendFile {
         room_id: String,
         path: String,
+        /// Don't look for hidden photo data, and send it if there is some.
+        #[serde(default)]
+        as_is: bool,
     },
     Files {
         room_id: String,
@@ -386,6 +389,13 @@ pub enum IpcEvent {
     },
     /// This client missed events: ask for `Status` and each room's `History`.
     Resync,
+    /// This file wasn't sent, because it may say where and when it was made.
+    /// `SendFile` with `as_is` sends it anyway.
+    SendAnyway {
+        room_id: String,
+        path: String,
+        name: String,
+    },
     Who {
         room_id: String,
         list: Vec<WhoInfo>,

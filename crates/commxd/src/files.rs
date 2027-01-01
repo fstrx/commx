@@ -283,10 +283,36 @@ impl FileEntry {
         n as u64 * 100 / self.chunks.max(1) as u64
     }
 
-    /// Receiving, but nothing arrived for a while (sender left, or a relay
-    /// skipped chunks for us).
+    /// Nothing happened for a while: the sender left, a relay skipped chunks
+    /// for us, or we had given up before the host announced our file.
     pub fn stalled(&self, after: std::time::Duration) -> bool {
-        matches!(self.state, FileState::Receiving(_)) && self.last_progress.elapsed() > after
+        matches!(self.state, FileState::Receiving(_) | FileState::Sending(_))
+            && self.last_progress.elapsed() > after
+    }
+
+    /// The check of everything that arrived is done. Nothing if it was
+    /// cancelled meanwhile.
+    pub fn verified(&mut self, res: Result<()>) -> Option<Result<()>> {
+        if !matches!(self.state, FileState::Verifying) {
+            return None;
+        }
+        match &res {
+            Ok(()) => self.state = FileState::Ready,
+            Err(e) => self.fail(e.to_string()),
+        }
+        Some(res)
+    }
+
+    /// We sent all of it, or couldn't. False if it was cancelled meanwhile.
+    pub fn finish_sending(&mut self, res: &Result<()>) -> bool {
+        if !matches!(self.state, FileState::Sending(_)) {
+            return false;
+        }
+        match res {
+            Ok(()) => self.state = FileState::Sent,
+            Err(e) => self.fail(format!("{e:#}")),
+        }
+        true
     }
 
     pub fn info(&self) -> FileInfo {
@@ -616,6 +642,23 @@ mod tests {
         let mut e = FileEntry::incoming(1, id, [0; 32], "bob".into(), &meta, &dir, 10);
         assert!(matches!(e.state, FileState::Failed(_)));
         assert!(matches!(e.accept_chunk(1, &n, &ct), Chunk::Accepted(None)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cancelled_file_stays_cancelled() {
+        let meta = FileMeta { name: "x".into(), size: 5, chunks: 1, hash: [0; 32], key: [1; 32] };
+        let mut out = FileEntry::outgoing(1, [1; 16], [0; 32], "me".into(), &meta);
+        out.fail("cancelled");
+        assert!(!out.finish_sending(&Ok(())) && out.info().state == "failed: cancelled");
+
+        let dir = std::env::temp_dir().join(format!("cx-files-cancel-{}", std::process::id()));
+        let mut e = FileEntry::incoming(1, [1; 16], [0; 32], "bob".into(), &meta, &dir, u64::MAX);
+        let (n, ct) = aead_encrypt(&[1; 32], b"hello", &chunk_aad(&[1; 16], 0)).unwrap();
+        let Chunk::Accepted(Some(job)) = e.accept_chunk(0, &n, &ct) else { panic!() };
+        assert!(e.chunk_stored(job.run()).is_some(), "being checked now");
+        e.fail("cancelled");
+        assert!(e.verified(Ok(())).is_none() && e.info().state == "failed: cancelled");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

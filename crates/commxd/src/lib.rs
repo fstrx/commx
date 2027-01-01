@@ -14,7 +14,7 @@ mod state;
 mod transfer;
 mod web;
 
-pub use files::hand_over;
+pub use files::{hand_over, take_handed};
 
 pub use commx_core::local_ipc::{Reader, Writer};
 pub use radio::RadioOpts;

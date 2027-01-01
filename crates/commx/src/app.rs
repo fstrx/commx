@@ -5,6 +5,7 @@ use crate::input::Input;
 use crate::text::fuzzy;
 use crate::voice::{Cue, DeviceChoice, Quality};
 use commx_core::ipc::{CallInfo, ChatLine, FileInfo, IpcEvent, IpcRequest, RoomOpts, RoomSummary};
+use commx_core::photo;
 use commx_core::secmem::SealedLog;
 use commx_core::MAX_TEXT_LEN;
 use std::collections::{HashMap, HashSet};
@@ -761,6 +762,13 @@ impl App {
                     self.calls.remove(&room_id);
                 }
             },
+            IpcEvent::SendAnyway { room_id, path, name } => {
+                let why = photo::refusal(&name);
+                // Too long for the bottom line.
+                let text = format!("⚠ {why}. To send it anyway: /send --as-is {path}");
+                self.local_line(&room_id, text);
+                self.notice = Some(Notice { text: format!("'{name}' wasn't sent"), error: true });
+            }
             // Audio goes straight to the engine in main; never stored.
             IpcEvent::VoiceIn { .. } => {}
             IpcEvent::Files { room_id, list } => {
@@ -961,8 +969,10 @@ impl App {
                 Some(room_id) => vec![IpcRequest::InviteRevoke { room_id }],
                 None => need_room(self),
             },
-            Command::SendFile(path) => match room {
-                Some(room_id) => vec![IpcRequest::SendFile { room_id, path: expand_path(&path) }],
+            Command::SendFile { path, as_is } => match room {
+                Some(room_id) => {
+                    vec![IpcRequest::SendFile { room_id, path: expand_path(&path), as_is }]
+                }
                 None => need_room(self),
             },
             Command::Files => match room {

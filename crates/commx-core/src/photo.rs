@@ -4,14 +4,45 @@
 
 use zeroize::Zeroizing;
 
-/// Bigger files are sent as they are.
+/// Bigger photos aren't cleaned.
 pub const MAX_PHOTO: u64 = 64 * 1024 * 1024;
 
-/// A file type that can carry a location but that [`strip`] can't clean.
-pub fn may_keep_metadata(name: &str) -> bool {
+/// Enough of a file's beginning to tell what it is.
+pub const HEAD: usize = 16;
+
+/// Is this a photo that [`strip`] may be able to clean? By its contents: the
+/// name can say anything.
+pub fn is_photo(head: &[u8]) -> bool {
+    head.starts_with(&[0xFF, 0xD8, 0xFF])
+        || head.starts_with(b"\x89PNG\r\n\x1a\n")
+        || head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WEBP")
+}
+
+/// Can this file carry a place, a time or a camera? If it can, and [`strip`]
+/// couldn't clean it, it's up to the person to send it anyway.
+pub fn may_say_where(head: &[u8], name: &str) -> bool {
+    // HEIC, AVIF, CR3, MP4, MOV and 3GP are all the same kind of container.
+    let boxes = [b"ftyp", b"moov", b"mdat", b"wide", b"free", b"skip"];
+    // They start with a length, which no text does.
+    let container = head.first().is_some_and(|b| *b < 9)
+        && head.get(4..8).is_some_and(|t| boxes.iter().any(|b| t == *b));
+    // TIFF, and the raw formats made from it or like it.
+    let raw: [&[u8]; 7] =
+        [b"II*\0", b"MM\0*", b"II+\0", b"MM\0+", b"IIRO", b"IIU\0", b"FUJIFILMCCD-RAW"];
     let ext = name.rsplit_once('.').map_or("", |(_, e)| e).to_ascii_lowercase();
-    ["heic", "heif", "avif", "tif", "tiff", "dng", "cr2", "nef", "arw", "mp4", "mov", "m4v", "3gp"]
-        .contains(&ext.as_str())
+    let named = [
+        "jpg", "jpeg", "jpe", "jfif", "png", "webp", "heic", "heif", "avif", "tif", "tiff", "dng",
+        "cr2", "cr3", "nef", "arw", "orf", "rw2", "raf", "mp4", "mov", "m4v", "3gp",
+    ];
+    is_photo(head)
+        || container
+        || raw.iter().any(|r| head.starts_with(r))
+        || named.contains(&ext.as_str())
+}
+
+/// Why a file wasn't sent.
+pub fn refusal(name: &str) -> String {
+    format!("'{name}' may say where and when it was made, and commx can't remove that")
 }
 
 /// The photo without its metadata, or `None` if this isn't a photo we know
@@ -281,6 +312,19 @@ mod tests {
         assert!(strip(&j).is_some(), "absurd offsets are ignored");
         assert!(strip(b"\x89PNG\r\n\x1a\n\xff\xff\xff\xffIHDR").is_none());
         assert!(strip(b"RIFF\xff\xff\xff\xffWEBPVP8 ").is_none());
-        assert!(may_keep_metadata("a.HEIC") && !may_keep_metadata("a.txt"));
+    }
+
+    #[test]
+    fn what_a_file_is_doesnt_depend_on_its_name() {
+        let jpeg = [0xFF, 0xD8, 0xFF, 0xE1];
+        assert!(is_photo(&jpeg) && may_say_where(&jpeg, "holiday"));
+        assert!(is_photo(b"RIFF\x10\0\0\0WEBPVP8 ") && !is_photo(b"RIFF\x10\0\0\0WAVEfmt "));
+        for head in [&b"\0\0\0\x18ftypheic"[..], b"\0\0\0\x14ftypqt  ", b"II*\0\x08\0\0\0"] {
+            assert!(!is_photo(head) && may_say_where(head, "notes.txt"));
+        }
+        assert!(may_say_where(b"", "a.HEIC") && may_say_where(b"not one", "a.jpg"));
+        for head in [&b"%PDF-1.7"[..], b"get free stuff", b"", b"PK\x03\x04"] {
+            assert!(!may_say_where(head, "a.txt"));
+        }
     }
 }

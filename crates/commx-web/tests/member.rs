@@ -320,7 +320,7 @@ async fn web_member_sends_a_file_the_host_can_save() {
     let (mut host, mut m, mut sock, room) = joined_member("fsend").await;
     let data = noise_bytes(5 * 32 * 1024 + 7);
     // A hostile page name is reduced to one safe component.
-    m.send_file("../../etc/report.bin", data.clone()).unwrap();
+    m.send_file("../../etc/report.bin", data.clone(), false).unwrap();
     pump(&mut m, &mut sock, "sent", |e| e["ev"] == "line" && e["text"] == "📎 #1 sent").await;
     host.expect("host has it", |v| {
         v["ev"] == "line" && v["line"]["text"].as_str().unwrap().contains("#1 'report.bin' ready")
@@ -452,4 +452,27 @@ async fn web_member_joins_a_running_call_and_can_be_kicked() {
     host.req(json!({"op": "kick", "room_id": room, "name": "webby"}));
     let v = pump(&mut m, &mut sock, "kicked", |e| e["ev"] == "nuked").await;
     assert_eq!(v["reason"], "removed by the host");
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_announcement_doesnt_hold_up_other_files() {
+    let (mut host, code, room) = host_with_room("dropped-file", 20).await;
+    let addr = commx_core::invite::Invite::decode(&code).unwrap().addr;
+    let mut m = Member::new(&code, "webby", None).unwrap();
+    let mut sock = TcpStream::connect(&addr).await.unwrap();
+    pump(&mut m, &mut sock, "joined", |e| e["ev"] == "joined").await;
+    host.req(json!({"op":"debug_fault","scope":"drop","room_id":room}));
+    host.expect("armed", |e| e["msg"] == "fault armed").await;
+    m.send_file("one.txt", b"one".to_vec(), false).unwrap();
+    pump_for(&mut m, &mut sock, 25, "file warning", |e| {
+        e["text"].as_str().is_some_and(|s| s.contains("your file never came back"))
+    })
+    .await;
+    assert!(!m.bulk_pending());
+    // Neither sent nor queued unless they say so.
+    assert!(!m.send_file("cat", b"\0\0\0\x18ftypheic".to_vec(), false).unwrap());
+    assert!(!m.bulk_pending());
+    assert!(m.send_file("cat", b"\0\0\0\x18ftypheic".to_vec(), true).unwrap());
+    assert!(m.bulk_pending());
 }

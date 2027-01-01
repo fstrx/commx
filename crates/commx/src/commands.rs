@@ -48,7 +48,11 @@ pub enum Command {
     Nuke {
         all: bool,
     },
-    SendFile(String),
+    SendFile {
+        path: String,
+        /// Even if it may say where and when it was made.
+        as_is: bool,
+    },
     Files,
     Cancel(u32),
     Save {
@@ -129,6 +133,7 @@ pub const HELP: &[&str] = &[
     "/ids  /find [text]  /copy #N      show numbers / search / copy a message",
     "FILES",
     "/send <path>                      share a file with this room (max 256 MiB)",
+    "/send --as-is <path>              the same for a photo or video that commx can't clean",
     "/files  /save <n> [path]  /cancel <n>",
     "CALLS",
     "/call  /hangup  /mute  /ptt       voice; push-to-talk: hold Space (empty input)",
@@ -308,8 +313,12 @@ pub fn parse(input: &str) -> Result<Command, String> {
         ("/verify", [name, "ok"]) => Ok(Command::Verify { name: name.to_string(), confirm: true }),
         ("/verify", _) => usage("/verify <name> [ok]"),
         ("/doctor", _) => Ok(Command::Doctor),
-        ("/send", [_, ..]) => Ok(Command::SendFile(tail.to_string())),
-        ("/send", _) => usage("/send <path>"),
+        ("/send", ["--as-is", _, ..]) => {
+            let path = tail["--as-is".len()..].trim_start().to_string();
+            Ok(Command::SendFile { path, as_is: true })
+        }
+        ("/send", [_, ..]) => Ok(Command::SendFile { path: tail.to_string(), as_is: false }),
+        ("/send", _) => usage("/send [--as-is] <path>"),
         ("/files", _) => Ok(Command::Files),
         ("/save" | "/cancel", [no, dest @ ..]) => {
             let no = no
@@ -410,8 +419,12 @@ mod tests {
         );
         assert_eq!(parse("/nuke all").unwrap(), Command::Nuke { all: true });
         assert_eq!(
+            parse("/send --as-is  ~/My  cat.heic").unwrap(),
+            Command::SendFile { path: "~/My  cat.heic".into(), as_is: true }
+        );
+        assert_eq!(
             parse("/send ~/My  Docs/a.pdf").unwrap(),
-            Command::SendFile("~/My  Docs/a.pdf".into())
+            Command::SendFile { path: "~/My  Docs/a.pdf".into(), as_is: false }
         );
         assert_eq!(parse("/save #3").unwrap(), Command::Save { no: 3, dest: None });
         assert_eq!(

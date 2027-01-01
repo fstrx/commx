@@ -196,8 +196,9 @@ impl Room<'_> {
     /// A chunk reached the disk (or didn't).
     fn chunk_stored(&mut self, file_id: [u8; 16], res: Result<()>) -> Option<BlobReader> {
         let f = self.chat.files.get_mut(&file_id)?;
+        let was_ok = !matches!(f.state, FileState::Failed(_));
         let reader = f.chunk_stored(res);
-        if let (None, FileState::Failed(why)) = (&reader, &f.state) {
+        if let (true, FileState::Failed(why)) = (was_ok, &f.state) {
             let line = format!("📎 #{} '{}' failed: {why}", f.no, f.name);
             self.system(line);
         }
@@ -208,15 +209,10 @@ impl Room<'_> {
     fn file_verified(&mut self, file_id: [u8; 16], res: Result<()>) {
         let Some(e) = self.chat.files.get_mut(&file_id) else { return };
         let (no, name) = (e.no, e.name.clone());
-        let line = match res {
-            Ok(()) => {
-                e.state = FileState::Ready;
-                format!("📎 #{no} '{name}' ready — /save {no} [path]")
-            }
-            Err(err) => {
-                e.fail(err.to_string());
-                format!("📎 #{no} '{name}' failed verification: {err}")
-            }
+        let line = match e.verified(res) {
+            None => return,
+            Some(Ok(())) => format!("📎 #{no} '{name}' ready — /save {no} [path]"),
+            Some(Err(err)) => format!("📎 #{no} '{name}' failed verification: {err}"),
         };
         self.system(line);
     }
@@ -266,40 +262,45 @@ struct Source {
     note: Option<String>,
 }
 
-/// Open a file to send. Photos lose their metadata (place, camera, time).
-fn open_source(mut file: std::fs::File, name: &str) -> Result<Source> {
+/// Open a file to send. Photos lose their metadata (place, camera, time),
+/// unless it's to be sent `as_is`. `None`: it may have some that we can't
+/// remove.
+fn open_source(mut file: std::fs::File, name: &str, as_is: bool) -> Result<Option<Source>> {
     use std::io::{Read, Seek};
     let len = file.metadata()?.len();
     if len > MAX_FILE_SIZE {
         bail!("file too large (max {})", human_size(MAX_FILE_SIZE));
     }
-    let ext = name.rsplit_once('.').map_or("", |(_, e)| e).to_ascii_lowercase();
-    let photo = ["jpg", "jpeg", "jpe", "jfif", "png", "webp"].contains(&ext.as_str());
-    let warn = || {
-        Some(format!(
-            "⚠ '{name}' may say where and when it was made; commx can't remove that from this file"
-        ))
-    };
-    if photo && len <= photo::MAX_PHOTO {
-        let mut raw = Zeroizing::new(Vec::with_capacity(len as usize + 1));
-        (&file).take(photo::MAX_PHOTO).read_to_end(&mut raw)?;
-        file.rewind()?;
-        if let Some(clean) = photo::strip(&raw) {
-            let note = (clean.len() < raw.len())
-                .then(|| format!("removed hidden photo data (place, camera, time) from '{name}'"));
-            return Ok(Source {
-                size: clean.len() as u64,
-                hash: *blake3::hash(&clean).as_bytes(),
-                data: Box::new(std::io::Cursor::new(Wiped(clean))),
-                note,
-            });
+    if !as_is {
+        let mut raw = Zeroizing::new(Vec::new());
+        (&file).take(photo::HEAD as u64).read_to_end(&mut raw)?;
+        let suspect = photo::may_say_where(&raw, name);
+        if photo::is_photo(&raw) && len <= photo::MAX_PHOTO {
+            // All at once: growing would leave copies behind.
+            let mut all = Zeroizing::new(Vec::with_capacity(len as usize + 1));
+            all.extend_from_slice(&raw);
+            (&file).take(photo::MAX_PHOTO).read_to_end(&mut all)?;
+            if let Some(clean) = photo::strip(&all) {
+                let note = (clean.len() < all.len()).then(|| {
+                    format!("removed hidden photo data (place, camera, time) from '{name}'")
+                });
+                return Ok(Some(Source {
+                    size: clean.len() as u64,
+                    hash: *blake3::hash(&clean).as_bytes(),
+                    data: Box::new(std::io::Cursor::new(Wiped(clean))),
+                    note,
+                }));
+            }
         }
+        if suspect {
+            return Ok(None);
+        }
+        file.rewind()?;
     }
     let (size, hash) = hash_file(&mut file)?;
     file.rewind().context("this file can't be read twice")?;
     let f = tokio::fs::File::from_std(file);
-    let note = if photo || photo::may_keep_metadata(name) { warn() } else { None };
-    Ok(Source { size, hash, data: Box::new(f), note })
+    Ok(Some(Source { size, hash, data: Box::new(f), note: None }))
 }
 
 /// `Zeroizing<Vec<u8>>` as something a `Cursor` can read.
@@ -312,7 +313,8 @@ impl AsRef<[u8]> for Wiped {
 }
 
 /// Share a file: hash it, announce it through the chain, then stream
-/// encrypted chunks on the bulk lane.
+/// encrypted chunks on the bulk lane. False if it wasn't sent because it may
+/// say where and when it was made; `as_is` sends it anyway.
 ///
 /// `raw_name` (debug builds only, for tests) announces the file under an
 /// unsanitized name, impersonating a malicious sender.
@@ -321,12 +323,13 @@ pub async fn send_file(
     id: RoomId,
     file: std::fs::File,
     name: &str,
+    as_is: bool,
     raw_name: Option<String>,
-) -> Result<()> {
+) -> Result<bool> {
     let mut name = safe_file_name(name);
     let n = name.clone();
-    let src = tokio::task::spawn_blocking(move || open_source(file, &n)).await??;
-    let Source { size, hash, mut data, note } = src;
+    let src = tokio::task::spawn_blocking(move || open_source(file, &n, as_is)).await??;
+    let Some(Source { size, hash, data, note }) = src else { return Ok(false) };
     if let (true, Some(raw)) = (cfg!(debug_assertions), raw_name) {
         name = raw;
     }
@@ -336,7 +339,7 @@ pub async fn send_file(
     let mut file_id = [0u8; 16];
     OsRng.fill_bytes(&mut file_id);
 
-    let (mut targets, sig) = lock(&shared).in_room(&id, |r| {
+    let (targets, sig) = lock(&shared).in_room(&id, |r| {
         if let Some(n) = note {
             r.system(n);
         }
@@ -360,10 +363,32 @@ pub async fn send_file(
         }
     }
 
+    let res = stream(&shared, id, file_id, &key, &meta, data, targets).await;
+    lock(&shared).room(&id, |r| {
+        let Some(e) = r.chat.files.get_mut(&file_id) else { return };
+        if e.finish_sending(&res) {
+            let line = format!("📎 #{} {}", e.no, e.info().state);
+            r.system(line);
+        }
+    });
+    Ok(true)
+}
+
+/// Send a file's chunks. Stops early, without an error, if it's cancelled.
+async fn stream(
+    shared: &Shared,
+    id: RoomId,
+    file_id: [u8; 16],
+    key: &Locked<32>,
+    meta: &FileMeta,
+    mut data: Box<dyn AsyncRead + Send + Unpin>,
+    mut targets: Targets,
+) -> Result<()> {
+    let gone = || anyhow!("the room is gone");
     let mut buf = Zeroizing::new(vec![0u8; FILE_CHUNK]);
     let mut sent = 0u64;
     for idx in 0..meta.chunks {
-        let cancelled = lock(&shared)
+        let cancelled = lock(shared)
             .room(&id, |r| {
                 let f =
                     r.chat.files.get_mut(&file_id).ok_or_else(|| anyhow!("the file is gone"))?;
@@ -371,6 +396,7 @@ pub async fn send_file(
                     return Ok::<_, anyhow::Error>(true);
                 }
                 f.state = FileState::Sending(idx);
+                f.last_progress = std::time::Instant::now();
                 Ok(false)
             })
             .ok_or_else(gone)??;
@@ -379,7 +405,7 @@ pub async fn send_file(
         }
         let mut n = 0;
         while n < FILE_CHUNK {
-            let r = data.read(&mut buf[n..]).await?;
+            let r = data.read(&mut buf[n..]).await.context("can't read it any more")?;
             if r == 0 {
                 break;
             }
@@ -390,38 +416,66 @@ pub async fn send_file(
         let msg = Arc::new(WireMsg::FileChunk { room_id: id, file_id, idx, nonce, ct });
         let slow = relay(targets.clone(), msg, SEND_WAIT).await;
         targets.retain(|(pk, tx)| !slow.contains(pk) && !tx.is_closed());
-        let nobody_left = targets.is_empty();
-        let go_on = lock(&shared)
+        let hosting = lock(shared)
             .room(&id, |r| {
-                if r.net.is_host() {
+                let hosting = r.net.is_host();
+                if hosting {
                     slow.into_iter().for_each(|pk| r.skip_file(file_id, pk));
-                    return true;
                 }
-                if nobody_left {
-                    if let Some(f) = r.chat.files.get_mut(&file_id) {
-                        f.fail("connection lost");
-                        let line = format!("📎 #{} failed: connection lost", f.no);
-                        r.system(line);
-                    }
-                }
-                !nobody_left
+                hosting
             })
             .ok_or_else(gone)?;
-        if !go_on {
-            return Ok(());
+        if !hosting && targets.is_empty() {
+            bail!("connection lost");
         }
     }
-
-    lock(&shared).room(&id, |r| {
-        let Some(e) = r.chat.files.get_mut(&file_id) else { return };
-        let line = if sent != size {
-            e.fail("file changed while sending");
-            format!("📎 #{} failed: file changed while sending", e.no)
-        } else {
-            e.state = FileState::Sent;
-            format!("📎 #{} sent", e.no)
-        };
-        r.system(line);
-    });
+    if sent != meta.size {
+        bail!("file changed while sending");
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What would be sent of a file with this name and content.
+    async fn sent(name: &str, content: &[u8], as_is: bool) -> Option<(Vec<u8>, Option<String>)> {
+        let path = std::env::temp_dir().join(format!("cx-src-{}", rand::random::<u64>()));
+        std::fs::write(&path, content).unwrap();
+        let src = open_source(std::fs::File::open(&path).unwrap(), name, as_is).unwrap();
+        let mut all = Vec::new();
+        let src = match src {
+            Some(mut src) => {
+                src.data.read_to_end(&mut all).await.unwrap();
+                Some((src.size, src.hash, src.note))
+            }
+            None => None,
+        };
+        let _ = std::fs::remove_file(&path);
+        let (size, hash, note) = src?;
+        assert_eq!((size, hash), (all.len() as u64, *blake3::hash(&all).as_bytes()));
+        Some((all, note))
+    }
+
+    #[tokio::test]
+    async fn photos_are_known_by_their_contents() {
+        let photo = b"\xff\xd8\xff\xe1\x00\x08hidden\xff\xd9";
+        for name in ["photo", "cat.jpg", "notes.txt"] {
+            let (bytes, note) = sent(name, photo, false).await.unwrap();
+            assert!(bytes == b"\xff\xd8\xff\xd9" && note.is_some(), "{name}");
+            assert_eq!(sent(name, photo, true).await.unwrap(), (photo.to_vec(), None), "as is");
+        }
+        // Not cleaned, so not sent unless that's what they want.
+        for (name, bytes) in [
+            ("cut-short", &photo[..12]),
+            ("IMG_1", b"\0\0\0\x18ftypheic...."),
+            ("IMG_1.HEIC", b"whatever"),
+        ] {
+            assert!(sent(name, bytes, false).await.is_none(), "{name}");
+            assert_eq!(sent(name, bytes, true).await.unwrap().0, bytes, "{name}");
+        }
+        assert_eq!(sent("a.txt", b"hello", false).await.unwrap(), (b"hello".to_vec(), None));
+        assert_eq!(sent("empty", b"", false).await.unwrap().0, b"");
+    }
 }
