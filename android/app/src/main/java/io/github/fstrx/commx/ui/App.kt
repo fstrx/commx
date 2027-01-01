@@ -48,6 +48,8 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -124,6 +126,7 @@ fun CommxApp(
     copySecret: (String, String) -> Unit,
     pasteText: () -> String?,
     pickFile: (String) -> Unit,
+    sendAnyway: (String) -> Unit,
     saveFile: (String, FileUi) -> Unit,
     keepRunning: () -> Unit,
     quit: () -> Unit,
@@ -132,6 +135,18 @@ fun CommxApp(
     var dialog by remember { mutableStateOf<Dialog?>(null) }
     // What the input box is about: a reply to a line, or a new text for ours.
     var about by remember { mutableStateOf<About?>(null) }
+    // What's being typed, by room; "" is home.
+    val drafts = remember { mutableStateMapOf<String, String>() }
+    LaunchedEffect(s.rooms) {
+        val ids = s.rooms.map { it.id }
+        drafts.keys.filter { it != "" && it !in ids }.forEach { drafts -= it }
+    }
+    // A message that's gone is also gone from here.
+    LaunchedEffect(s.lines) {
+        fun gone(room: String, l: Line) = s.lines[room]?.none { it.id == l.id } ?: true
+        about?.let { if (gone(it.roomId, it.line)) about = null }
+        (dialog as? Dialog.Message)?.let { if (gone(it.roomId, it.line)) dialog = null }
+    }
 
     fun startCall(roomId: String) = requestMic { ok ->
         if (ok) Commx.request("call", "room_id" to roomId) else Commx.notify("microphone permission denied", true)
@@ -191,12 +206,13 @@ fun CommxApp(
         Surface(Modifier.fillMaxSize(), color = Bg) {
             Box(Modifier.safeDrawingPadding().imePadding()) {
                 when {
+                    s.stopped -> Stopped(s.notice?.text)
                     !s.started -> Centered("starting your node…")
                     s.alias == null -> Onboarding(s) { name, eph, pass ->
                         if (eph) Commx.request("alias_new", "name" to name, "ephemeral" to true, "passphrase" to null)
                         else Commx.request("alias_new", "name" to name, "ephemeral" to false, "passphrase" to pass)
                     }
-                    else -> Main(s, ::run, onDialog = { dialog = it }, quit = quit, startCall = ::startCall, keepRunning = keepRunning, about = about) { about = it }
+                    else -> Main(s, ::run, onDialog = { dialog = it }, quit = quit, startCall = ::startCall, keepRunning = keepRunning, drafts = drafts, about = about) { about = it }
                 }
             }
             // An invite the app was opened with. Ask: a link must not join by itself.
@@ -207,6 +223,15 @@ fun CommxApp(
                     text = { Text("You'll connect to whoever made this invite, and they'll see your alias (${s.alias}) and IP address.") },
                     confirmButton = { Button(onClick = { Commx.openInvite(null); run(Cmd.Join(code)) }) { Text("Join") } },
                     dismissButton = { TextButton(onClick = { Commx.openInvite(null) }) { Text("Cancel") } },
+                )
+            }
+            s.sendAnyway?.let { (roomId, name) ->
+                AlertDialog(
+                    onDismissRequest = Commx::askedSendAnyway,
+                    title = { Text("Send it anyway?") },
+                    text = { Text("'$name' may say where and when it was made, and commx can't remove that.") },
+                    confirmButton = { TextButton(onClick = { Commx.askedSendAnyway(); sendAnyway(roomId) }) { Text("Send", color = Danger) } },
+                    dismissButton = { Button(onClick = Commx::askedSendAnyway) { Text("Don't send") } },
                 )
             }
             when (val d = dialog) {
@@ -340,9 +365,19 @@ private fun Onboarding(s: AppState, create: (String, Boolean, String) -> Unit) {
 }
 
 @Composable
+private fun Stopped(why: String?) {
+    val context = LocalContext.current
+    Column(Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(why ?: "commx has stopped. Every room is gone.", color = if (why == null) Dim else Danger)
+        Spacer(Modifier.height(12.dp))
+        Button(onClick = { CommxService.start(context) }) { Text("Start") }
+    }
+}
+
+@Composable
 private fun Main(
     s: AppState, run: (Cmd) -> Unit, onDialog: (Dialog) -> Unit, quit: () -> Unit, startCall: (String) -> Unit,
-    keepRunning: () -> Unit, about: About?, setAbout: (About?) -> Unit,
+    keepRunning: () -> Unit, drafts: MutableMap<String, String>, about: About?, setAbout: (About?) -> Unit,
 ) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val wide = maxWidth >= 720.dp
@@ -350,12 +385,12 @@ private fun Main(
             Row(Modifier.fillMaxSize()) {
                 Sidebar(s, Modifier.width(280.dp).fillMaxHeight(), onDialog, quit, keepRunning)
                 Box(Modifier.width(1.dp).fillMaxHeight().background(Panel))
-                Conversation(s, run, onDialog, startCall, Modifier.fillMaxSize(), showBack = false, about, setAbout)
+                Conversation(s, run, onDialog, startCall, Modifier.fillMaxSize(), showBack = false, drafts, about, setAbout)
             }
         } else if (s.selected == null) {
             Sidebar(s, Modifier.fillMaxSize(), onDialog, quit, keepRunning)
         } else {
-            Conversation(s, run, onDialog, startCall, Modifier.fillMaxSize(), showBack = true, about, setAbout)
+            Conversation(s, run, onDialog, startCall, Modifier.fillMaxSize(), showBack = true, drafts, about, setAbout)
         }
     }
 }
@@ -412,7 +447,7 @@ private fun RoomRow(label: String, selected: Boolean, unread: Boolean, badge: St
 }
 
 @Composable
-private fun Conversation(s: AppState, run: (Cmd) -> Unit, onDialog: (Dialog) -> Unit, startCall: (String) -> Unit, modifier: Modifier, showBack: Boolean, about: About?, setAbout: (About?) -> Unit) {
+private fun Conversation(s: AppState, run: (Cmd) -> Unit, onDialog: (Dialog) -> Unit, startCall: (String) -> Unit, modifier: Modifier, showBack: Boolean, drafts: MutableMap<String, String>, about: About?, setAbout: (About?) -> Unit) {
     val room = s.current
     Column(modifier.padding(12.dp)) {
         if (room == null) {
@@ -441,7 +476,7 @@ private fun Conversation(s: AppState, run: (Cmd) -> Unit, onDialog: (Dialog) -> 
         s.notice?.let {
             Text(it.text, color = if (it.error) Danger else Accent, fontSize = 13.sp, modifier = Modifier.padding(vertical = 4.dp).clickable { Commx.clearNotice() })
         }
-        InputBar(room, run, about.takeIf { it?.roomId == room?.id }, setAbout)
+        key(room?.id) { InputBar(room, run, drafts, about.takeIf { it?.roomId == room?.id }, setAbout) }
     }
 }
 
@@ -617,9 +652,20 @@ private fun LineView(l: Line, onLongClick: (() -> Unit)?) {
 }
 
 @Composable
-private fun InputBar(room: RoomUi?, run: (Cmd) -> Unit, about: About?, setAbout: (About?) -> Unit) {
-    var text by remember { mutableStateOf("") }
-    LaunchedEffect(about) { if (about?.edit == true) text = about.line.text }
+private fun InputBar(room: RoomUi?, run: (Cmd) -> Unit, drafts: MutableMap<String, String>, about: About?, setAbout: (About?) -> Unit) {
+    val here = room?.id ?: ""
+    var text by remember { mutableStateOf(drafts[here] ?: "") }
+    LaunchedEffect(text) {
+        if (text.isEmpty()) drafts -= here else drafts[here] = text
+        Commx.typing = text.isNotEmpty()
+    }
+    // The text of a message being edited goes when the edit does.
+    var editing by remember { mutableStateOf(about?.edit == true) }
+    LaunchedEffect(about) {
+        if (about?.edit == true) text = about.line.text
+        else if (editing) text = ""
+        editing = about?.edit == true
+    }
     fun submit() {
         val t = text.trim()
         if (t.isEmpty()) return

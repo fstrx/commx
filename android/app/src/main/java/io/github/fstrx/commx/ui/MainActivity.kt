@@ -47,8 +47,17 @@ class MainActivity : ComponentActivity() {
     private var fileName = ""
     private val pickFile = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         val to = room
-        if (uri != null && to != null) withFile(uri, "r") { fd -> NativeBridge.sendFile(to, fd, nameOf(uri)) }
+        if (uri != null && to != null) {
+            sent = to to uri
+            send(to, uri, asIs = false)
+        }
     }
+    /** The last file picked, in case it takes a second look. */
+    private var sent: Pair<String, Uri>? = null
+
+    private fun send(to: String, uri: Uri, asIs: Boolean) =
+        withFile(uri, "r") { fd -> NativeBridge.sendFile(to, fd, nameOf(uri), asIs) }
+
     private val pickDest = registerForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
         val from = room
         if (uri != null && from != null) withFile(uri, "wt") { fd -> NativeBridge.saveFile(from, fileNo, fd, fileName) }
@@ -100,6 +109,11 @@ class MainActivity : ComponentActivity() {
                 pickFile = { roomId ->
                     room = roomId
                     pickFile.launch(arrayOf("*/*"))
+                },
+                sendAnyway = { roomId ->
+                    val (to, uri) = sent ?: (null to null)
+                    if (to == roomId && uri != null) send(to, uri, asIs = true)
+                    else Commx.notify("pick the file again", true)
                 },
                 saveFile = { roomId, f ->
                     room = roomId

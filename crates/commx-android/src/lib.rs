@@ -59,6 +59,8 @@ pub struct Bridge {
     voice: std_mpsc::Sender<VoiceCmd>,
     call_room: Arc<Mutex<Option<String>>>,
     audio: Arc<Mutex<AudioState>>,
+    /// Files given to the daemon, which it may not have got to yet.
+    handed: Mutex<Vec<String>>,
 }
 
 pub struct StartOptions {
@@ -179,6 +181,7 @@ impl Bridge {
             voice: voice_tx,
             call_room,
             audio,
+            handed: Mutex::default(),
         })
     }
 
@@ -221,17 +224,41 @@ impl Bridge {
         lock(&self.audio).clone()
     }
 
-    /// Share an open file with a room.
-    pub fn send_file(&self, room_id: &str, file: File, name: &str) -> Result<()> {
-        let path = commxd::hand_over(file, name);
-        self.send(&json!({"op": "send_file", "room_id": room_id, "path": path}).to_string())
+    /// Share an open file with a room. One that may say where it was made
+    /// comes back as a `send_anyway` event, unless it's to go `as_is`.
+    pub fn send_file(&self, room_id: &str, file: File, name: &str, as_is: bool) -> Result<()> {
+        self.with_file(
+            file,
+            name,
+            |path| json!({"op": "send_file", "room_id": room_id, "path": path, "as_is": as_is}),
+        )
+    }
+
+    /// Send a request about an open file. It's closed again if the daemon
+    /// never gets to it.
+    fn with_file(
+        &self,
+        file: File,
+        name: &str,
+        req: impl FnOnce(&str) -> serde_json::Value,
+    ) -> Result<()> {
+        let token = commxd::hand_over(file, name);
+        let res = self.send(&req(&token).to_string());
+        if res.is_err() {
+            commxd::take_handed(&token);
+        } else {
+            lock(&self.handed).push(token);
+        }
+        res
     }
 
     /// Write a decrypted copy of file `no` into an open file.
     pub fn save_file(&self, room_id: &str, no: u32, file: File, name: &str) -> Result<()> {
-        let dest = commxd::hand_over(file, name);
-        let req = json!({"op": "save_file", "room_id": room_id, "no": no, "dest": dest});
-        self.send(&req.to_string())
+        self.with_file(
+            file,
+            name,
+            |dest| json!({"op": "save_file", "room_id": room_id, "no": no, "dest": dest}),
+        )
     }
 
     /// Stop the node: every room is nuked (and peers told) before returning.
@@ -245,6 +272,9 @@ impl Bridge {
             let _ = self
                 .rt
                 .block_on(async { tokio::time::timeout(Duration::from_secs(3), node).await });
+        }
+        for token in lock(&self.handed).drain(..) {
+            commxd::take_handed(&token);
         }
     }
 }
@@ -515,10 +545,12 @@ mod jni_api {
         room_id: JString<'l>,
         fd: jint,
         name: JString<'l>,
+        as_is: jboolean,
     ) -> jstring {
         let file = owned(fd);
         let (room_id, name) = (jstr(&mut env, &room_id), jstr(&mut env, &name));
-        let err = file_result(guard(|| Some(bridge()?.send_file(&room_id, file?, &name))));
+        let as_is = as_is == JNI_TRUE;
+        let err = file_result(guard(|| Some(bridge()?.send_file(&room_id, file?, &name, as_is))));
         out(&mut env, err)
     }
 
@@ -625,7 +657,12 @@ mod tests {
 
         let (src, dst) = (dir.join("src"), dir.join("dst"));
         std::fs::write(&src, b"hello file").unwrap();
-        a.send_file(room, File::open(&src).unwrap(), "notes.txt").unwrap();
+        let open = || File::open(&src).unwrap();
+        // By its name a photo, but not one that can be cleaned.
+        a.send_file(room, open(), "cat.heic", false).unwrap();
+        let v = wait(&a, "question", |v| v["ev"] == "send_anyway");
+        assert_eq!((v["room_id"].as_str(), v["name"].as_str()), (Some(room), Some("cat.heic")));
+        a.send_file(room, open(), "notes.txt", false).unwrap();
         let ready = |v: &serde_json::Value| v["ev"] == "files" && v["list"][0]["state"] == "ready";
         for _ in 0..50 {
             b.send(&json!({"op": "files", "room_id": room}).to_string()).unwrap();
@@ -650,6 +687,10 @@ mod tests {
         let gone = wait(&b, "nuke", |v| v["ev"] == "nuked");
         assert!(!gone["reason"].as_str().unwrap().contains("lost"), "{gone}");
         b.stop();
+        // Nobody will get to these any more; they're closed all the same.
+        let _ = b.send_file(room, open(), "late", false);
+        b.stop();
+        assert!(lock(&b.handed).is_empty());
         pump.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }

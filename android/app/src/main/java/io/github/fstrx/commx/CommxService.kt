@@ -43,6 +43,7 @@ class CommxService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var micInForeground = false
+    private var events: Thread? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -64,11 +65,11 @@ class CommxService : Service() {
         Commx.onVoiceChange = ::onVoiceChange
 
         // Event pump: daemon → app state.
-        Thread({
+        events = Thread({
             while (running) {
-                NativeBridge.nextEvent(500)?.let(Commx::onEvent)
+                NativeBridge.nextEvent(500)?.takeIf { running }?.let(Commx::onEvent)
             }
-        }, "commx-events").start()
+        }, "commx-events").apply { start() }
         Commx.request("status")
         Commx.request("alias_list")
 
@@ -131,12 +132,17 @@ class CommxService : Service() {
     }
 
     override fun onDestroy() {
+        val ran = running
         running = false
         Commx.onVoiceChange = null
+        scope.cancel()
         NativeBridge.voiceStop()
         NativeBridge.stop() // nukes every room, tells peers
         holdAwake(false)
-        scope.cancel()
+        // The app may live on, and start a new node. Nothing of this one's rooms may be left by
+        // then, so wait for its last event (half a second at most).
+        events?.join(2000)
+        Commx.ended(ran)
         super.onDestroy()
     }
 

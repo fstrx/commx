@@ -29,8 +29,11 @@ object NativeBridge {
     /** `{"active":bool,"level":float,"speaking":[names]}` */
     @JvmStatic external fun audioState(): String?
 
-    /** Share an open file. Takes over [fd] (use `detachFd()`). */
-    @JvmStatic external fun sendFile(roomId: String, fd: Int, name: String): String?
+    /**
+     * Share an open file. Takes over [fd] (use `detachFd()`). One that may say where it was made
+     * comes back as a `send_anyway` event, unless [asIs].
+     */
+    @JvmStatic external fun sendFile(roomId: String, fd: Int, name: String, asIs: Boolean): String?
 
     /** Write a decrypted copy of file [no] to an open file. Takes over [fd]. */
     @JvmStatic external fun saveFile(roomId: String, no: Int, fd: Int, name: String): String?

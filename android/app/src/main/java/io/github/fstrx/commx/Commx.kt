@@ -57,6 +57,8 @@ data class Notice(val text: String, val error: Boolean)
 
 data class AppState(
     val started: Boolean = false,
+    /** The node was running and isn't any more. */
+    val stopped: Boolean = false,
     val alias: String? = null,
     val fingerprint: String? = null,
     val network: String = "",
@@ -74,6 +76,8 @@ data class AppState(
     /** An invite the app was opened with, to be confirmed. */
     val opened: String? = null,
     val asks: List<JoinAsk> = emptyList(),
+    /** Room and name of a file that wasn't sent because it may say where it was made. */
+    val sendAnyway: Pair<String, String>? = null,
     val muted: Boolean = false,
     val talking: Boolean = false,
     val ptt: Boolean = false,
@@ -83,6 +87,19 @@ data class AppState(
     val current: RoomUi? get() = rooms.firstOrNull { it.id == selected }
     val callRoom: String? get() = calls.entries.firstOrNull { it.value.joined }?.key
     val micOpen: Boolean get() = !muted && (!ptt || talking)
+
+    /** Without the rooms that aren't in [keep], and everything about them. */
+    fun only(keep: Set<String>) = copy(
+        rooms = rooms.filter { it.id in keep },
+        lines = lines.filterKeys { it in keep },
+        calls = calls.filterKeys { it in keep },
+        files = files.filterKeys { it in keep },
+        invites = invites.filterKeys { it in keep },
+        asks = asks.filter { it.roomId in keep },
+        unread = unread intersect keep,
+        sendAnyway = sendAnyway?.takeIf { it.first in keep },
+        selected = selected?.takeIf { it in keep },
+    )
 }
 
 private const val MAX_LINES = 500
@@ -104,7 +121,29 @@ object Commx {
     /** Called by the service when audio needs (re)configuring. */
     @Volatile var onVoiceChange: ((roomId: String?) -> Unit)? = null
 
-    fun markStarted() = _state.update { it.copy(started = true) }
+    /** The call whose audio is running. */
+    private var voiceRoom: String? = null
+
+    /** Someone is typing a message, so the screen shouldn't change under their fingers. */
+    @Volatile var typing = false
+
+    fun markStarted() = _state.update { it.copy(started = true, stopped = false, notice = null) }
+
+    /** The node is gone, and no more events come from it: forget everything it told us. */
+    fun ended(ran: Boolean) {
+        audioMeters(false)
+        voiceRoom = null
+        // If it never ran, the notice says why.
+        _state.update { AppState(stopped = true, opened = it.opened, notice = it.notice.takeIf { !ran }) }
+    }
+
+    /** Start or stop the audio if we joined or left a call. */
+    private fun followCall() {
+        val room = _state.value.callRoom
+        if (room == voiceRoom) return
+        voiceRoom = room
+        onVoiceChange?.invoke(room)
+    }
 
     fun request(req: JSONObject) {
         NativeBridge.send(req.toString())?.let { notify(it, true) }
@@ -149,6 +188,14 @@ object Commx {
     private fun editLines(roomId: String, f: (List<Line>) -> List<Line>) = _state.update { s ->
         s.lines[roomId]?.let { s.copy(lines = s.lines + (roomId to f(it))) } ?: s
     }
+
+    private fun parseCall(o: JSONObject?) =
+        o?.let { CallUi(it.optJSONArray("participants").strings(), it.optBoolean("joined")) }
+
+    private fun AppState.withCall(id: String, c: CallUi?) =
+        copy(calls = if (c == null) calls - id else calls + (id to c))
+
+    fun askedSendAnyway() = _state.update { it.copy(sendAnyway = null) }
 
     private fun parseRoom(o: JSONObject) = RoomUi(
         id = o.getString("room_id"),
@@ -208,9 +255,14 @@ object Commx {
             "ok" -> notify(ev.optString("msg"), false)
             "error" -> notify(ev.optString("msg"), true)
             "status" -> {
-                val rooms = (0 until (ev.optJSONArray("rooms")?.length() ?: 0)).map { parseRoom(ev.getJSONArray("rooms").getJSONObject(it)) }
+                val all = (0 until (ev.optJSONArray("rooms")?.length() ?: 0)).map { ev.getJSONArray("rooms").getJSONObject(it) }
+                val rooms = all.map(::parseRoom)
                 val fresh = mutableListOf<String>()
-                _state.update { s ->
+                _state.update { before ->
+                    fresh.clear()
+                    // What isn't listed has ended.
+                    var s = before.only(rooms.map { it.id }.toSet())
+                    for (o in all) s = s.withCall(o.getString("room_id"), parseCall(o.optJSONObject("call")))
                     var list = s.rooms
                     for (r in rooms) {
                         val (l, new) = upsert(list, r)
@@ -228,6 +280,7 @@ object Commx {
                     )
                 }
                 fresh.forEach { request("history", "room_id" to it) }
+                followCall()
             }
             "aliases" -> {
                 val a = ev.optJSONArray("list")
@@ -248,14 +301,18 @@ object Commx {
                 )
             }
             "room" -> {
-                val r = parseRoom(ev.getJSONObject("room"))
+                val o = ev.getJSONObject("room")
+                val r = parseRoom(o)
                 var isNew = false
                 _state.update { s ->
                     val (l, new) = upsert(s.rooms, r)
                     isNew = new
-                    s.copy(rooms = l, selected = if (new || s.selected == null) r.id else s.selected)
+                    val open = new && !typing || s.selected == null
+                    s.withCall(r.id, parseCall(o.optJSONObject("call")))
+                        .copy(rooms = l, selected = if (open) r.id else s.selected)
                 }
                 if (isNew) request("history", "room_id" to r.id)
+                followCall()
             }
             "line" -> {
                 val id = ev.getString("room_id")
@@ -286,7 +343,12 @@ object Commx {
                 val gone = ev.optLong("id")
                 editLines(ev.getString("room_id")) { l -> l.filterNot { it.id == gone && gone != 0L } }
             }
+            "send_anyway" ->
+                _state.update { it.copy(sendAnyway = ev.getString("room_id") to ev.optString("name")) }
             "resync" -> {
+                // We missed something, maybe a hangup. The status says who is in a call.
+                _state.update { it.copy(calls = emptyMap()) }
+                followCall()
                 request("status")
                 _state.value.rooms.forEach { request("history", "room_id" to it.id) }
             }
@@ -337,29 +399,14 @@ object Commx {
             }
             "call" -> {
                 val id = ev.getString("room_id")
-                val c = ev.optJSONObject("call")
-                _state.update { s ->
-                    if (c == null) s.copy(calls = s.calls - id)
-                    else s.copy(calls = s.calls + (id to CallUi(c.optJSONArray("participants").strings(), c.optBoolean("joined"))))
-                }
-                onVoiceChange?.invoke(_state.value.callRoom)
+                _state.update { it.withCall(id, parseCall(ev.optJSONObject("call"))) }
+                followCall()
             }
             "nuked" -> {
                 val id = ev.getString("room_id")
-                _state.update { s ->
-                    s.copy(
-                        rooms = s.rooms.filter { it.id != id },
-                        lines = s.lines - id,
-                        calls = s.calls - id,
-                        files = s.files - id,
-                        invites = s.invites - id,
-                        asks = s.asks.filter { it.roomId != id },
-                        unread = s.unread - id,
-                        selected = if (s.selected == id) null else s.selected,
-                    )
-                }
+                _state.update { s -> s.only(s.rooms.map { it.id }.toSet() - id) }
                 notify("☢ #${ev.optString("name")} nuked — ${ev.optString("reason")}", true)
-                onVoiceChange?.invoke(_state.value.callRoom)
+                followCall()
             }
         }
     }
