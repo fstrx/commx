@@ -121,6 +121,7 @@ jobs:
           cargo install wasm-bindgen-cli --version "$V" --locked
           ./web/build.sh
       - run: node --check web/app.js && node --check web/audio.js
+      - run: node --test web/test.cjs
 
   # Known-vulnerable or yanked dependencies, and code from anywhere but crates.io.
   deps:

@@ -152,11 +152,11 @@ function changeLine(e) {
 }
 
 function removeLine(id) {
-  const s = shown.get(id);
-  if (!s) return;
-  s.li.remove();
-  shown.delete(id);
+  if (!id) return;
+  if (id === editing) $('msg').value = '';
   if (id === replyTo || id === editing) setDraft('');
+  shown.get(id)?.li.remove();
+  shown.delete(id);
 }
 
 function renderLine(e) {
@@ -388,9 +388,22 @@ async function startAudio() {
   const stream = await navigator.mediaDevices.getUserMedia({
     audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
   });
+  // Keep ownership until startup succeeds, even if a later step fails.
+  const a = { stream, muted: false, decoders: new Map(), ts: 0 };
+  try {
+    await configureAudio(a);
+    return a;
+  } catch (err) {
+    closeAudio(a);
+    throw err;
+  }
+}
+
+async function configureAudio(a) {
+  const { stream } = a;
   const ctx = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
+  a.ctx = ctx;
   await ctx.audioWorklet.addModule('audio.js');
-  const a = { ctx, stream, muted: false, decoders: new Map(), ts: 0 };
   a.capture = new AudioWorkletNode(ctx, 'cx-capture', { numberOfOutputs: 1, outputChannelCount: [1] });
   a.player = new AudioWorkletNode(ctx, 'cx-player', { numberOfInputs: 0, outputChannelCount: [1] });
   ctx.createMediaStreamSource(stream).connect(a.capture);
@@ -422,7 +435,6 @@ async function startAudio() {
     data.close();
   };
   if (ctx.state === 'suspended') await ctx.resume();
-  return a;
 }
 
 function encoderConfig() {
@@ -519,9 +531,9 @@ function closeAudio(a) {
     } catch (_) {}
   }
   try {
-    a.encoder.close();
+    a.encoder?.close();
   } catch (_) {}
-  a.ctx.close();
+  a.ctx?.close().catch(() => {});
 }
 
 // ---- connection --------------------------------------------------------
@@ -536,22 +548,30 @@ function connect(alias, password) {
   }
   // Same origin as this page: the host that served it.
   const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  ws = new WebSocket(`${scheme}//${location.host}/ws`);
-  ws.binaryType = 'arraybuffer';
+  const socket = new WebSocket(`${scheme}//${location.host}/ws`);
+  // An earlier attempt may still be closing when the user retries.
+  const previous = ws;
+  ws = socket;
+  previous?.close();
+  socket.binaryType = 'arraybuffer';
   let opened = false;
-  ws.onopen = () => {
+  socket.onopen = () => {
+    if (socket !== ws) return;
     opened = true;
     pump();
   };
-  ws.onmessage = (ev) => {
+  socket.onmessage = (ev) => {
+    if (socket !== ws) return;
     if (!member) return;
     member.receive(new Uint8Array(ev.data));
     pump();
   };
-  ws.onclose = () => {
+  socket.onclose = () => {
+    if (socket !== ws) return;
     if (!opened) {
       // Never connected: blocked or refused, not a host drop.
       member = null;
+      ws = null;
       setStatus("couldn't connect to the host (connection refused or blocked by the browser)", true);
       $('join-btn').disabled = false;
       return;
