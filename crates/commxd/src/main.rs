@@ -78,6 +78,9 @@ struct Args {
     /// Kill-switch grace window for rooms on the radio, in seconds.
     #[arg(long, default_value_t = 1200, requires = "radio")]
     radio_grace: u64,
+    /// Stop when the last client has gone and there are no rooms left.
+    #[arg(long, hide = true)]
+    while_needed: bool,
     /// Windows: relaunch in the background with no console window.
     #[cfg(windows)]
     #[arg(long)]
@@ -129,7 +132,7 @@ fn detach() -> Result<()> {
 #[tokio::main]
 async fn main() -> Result<()> {
     for (step, err) in commx_core::secmem::harden_process() {
-        eprintln!("commxd: hardening failed: {step}: {err}");
+        commxd::say(format!("commxd: hardening failed: {step}: {err}"));
     }
     commxd::install_panic_hook();
     let args = Args::parse();
@@ -150,6 +153,7 @@ async fn main() -> Result<()> {
         tor_bridges: args.tor_bridge,
         tor_transports: args.tor_transport,
         no_udp: args.no_udp,
+        while_needed: args.while_needed,
         web_dir: args.web,
         web_tls: args.web_tls || !(args.tor || args.web_http),
         radio: args.radio.map(|link| commxd::RadioOpts {
@@ -161,7 +165,7 @@ async fn main() -> Result<()> {
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     tokio::spawn(async move {
         if let Err(e) = shutdown_signal().await {
-            eprintln!("commxd: signal handling unavailable: {e}");
+            commxd::say(format!("commxd: signal handling unavailable: {e}"));
             return std::future::pending::<()>().await;
         }
         let _ = stop_tx.send(());

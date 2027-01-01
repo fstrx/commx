@@ -96,7 +96,11 @@ fn request_room(req: &IpcRequest) -> Option<RoomId> {
 }
 
 async fn client(shared: Shared, transport: Arc<Transport>, r: Reader, mut w: Writer) {
-    let tx = lock(&shared).events.subscribe();
+    let (tx, _here) = {
+        let mut d = lock(&shared);
+        d.came = Some(std::time::Instant::now());
+        (d.events.subscribe(), d.clients.clone())
+    };
     let queue = tx.clone();
     let writer = tokio::spawn(async move {
         loop {

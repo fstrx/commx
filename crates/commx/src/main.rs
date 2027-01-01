@@ -7,6 +7,7 @@ static ALLOC: commx_core::secmem::ZeroizingAlloc = commx_core::secmem::Zeroizing
 mod app;
 mod cli;
 mod commands;
+mod daemon;
 mod input;
 mod text;
 mod ui;
@@ -30,6 +31,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 
 use app::{App, Effect};
+use daemon::{Daemon, Way};
 use ratatui::crossterm::event::{
     KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
@@ -53,6 +55,14 @@ const CLIPBOARD: Duration = Duration::from_secs(60);
 #[derive(Parser)]
 #[command(name = "commx", version, about = "private P2P chat — terminal client")]
 struct Args {
+    /// If commxd isn't running, start it over Tor: nobody learns your IP
+    /// address. Without this or --direct, commx asks.
+    #[arg(long, conflicts_with = "direct")]
+    tor: bool,
+    /// If commxd isn't running, start it without Tor: everyone in a room can
+    /// learn your IP address.
+    #[arg(long)]
+    direct: bool,
     /// commxd control endpoint: socket path, or pipe name on Windows [default: per data dir]
     #[arg(long)]
     socket: Option<String>,
@@ -107,12 +117,26 @@ async fn main() -> Result<()> {
         eprintln!("commx: hardening failed: {step}: {err}");
     }
     let args = Args::parse();
-    let endpoint = args.socket.unwrap_or_else(|| {
-        local_ipc::default_endpoint(&args.data_dir.unwrap_or_else(commx_core::default_data_dir))
+    let endpoint = args.socket.clone().unwrap_or_else(|| {
+        let dir = args.data_dir.clone().unwrap_or_else(commx_core::default_data_dir);
+        local_ipc::default_endpoint(&dir)
     });
-    let (r, mut w) = local_ipc::connect(&endpoint)
-        .await
-        .with_context(|| format!("can't reach commxd at {endpoint} — is the daemon running?"))?;
+    let way = match (args.tor, args.direct) {
+        (true, _) => Some(Way::Tor),
+        (_, true) => Some(Way::Direct),
+        _ => None,
+    };
+    let daemon = Daemon { endpoint, data_dir: args.data_dir, socket: args.socket, way };
+    let mut invite = None;
+    if let Some(Cmd::Join { invite: code }) = &args.cmd {
+        let found = commands::invite_in(code).context("that isn't a commx invite")?;
+        invite = Some(found.to_string());
+    }
+    // Scripts, and a panic button, have nothing to do on one without rooms.
+    let (r, mut w) = match &args.cmd {
+        None | Some(Cmd::Join { .. }) => daemon.find_or_start(invite.as_deref()).await?,
+        Some(_) => daemon.find().await?,
+    };
 
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<IpcEvent>();
     tokio::spawn(async move {
@@ -126,13 +150,11 @@ async fn main() -> Result<()> {
         }
     });
 
-    let mut invite = None;
+    if way.is_some() {
+        daemon::check(way, &cli::rooms(&mut w, &mut ev_rx).await?)?;
+    }
     match args.cmd {
-        None => {}
-        Some(Cmd::Join { invite: code }) => {
-            let found = commands::invite_in(&code).context("that isn't a commx invite")?;
-            invite = Some(found.to_string());
-        }
+        None | Some(Cmd::Join { .. }) => {}
         Some(Cmd::Send { room, text }) => {
             return cli::send(&mut w, &mut ev_rx, &room, &text).await;
         }
@@ -379,6 +401,10 @@ async fn main() -> Result<()> {
         let _ = ratatui::crossterm::execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
     }
     ratatui::restore();
+    if let ([_, ..], Ok(())) = (&*app.rooms, &result) {
+        let names: Vec<_> = app.rooms.iter().map(|r| format!("#{}", r.name)).collect();
+        println!("Still in {}. `commx` opens it again, `commx nuke` ends it.", names.join(", "));
+    }
     result
 }
 

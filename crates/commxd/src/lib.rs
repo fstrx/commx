@@ -61,6 +61,8 @@ pub struct Config {
     /// Serve the browser client over HTTPS (self-signed, per run). Browsers
     /// only allow the microphone in a secure context.
     pub web_tls: bool,
+    /// Stop when the last client has gone and there are no rooms left.
+    pub while_needed: bool,
     /// A radio link that rooms can move onto with `/radio` (SPEC §18).
     pub radio: Option<RadioOpts>,
 }
@@ -73,8 +75,14 @@ pub enum Control {
     InProcess(mpsc::UnboundedReceiver<(Reader, Writer)>),
 }
 
+/// Nobody may be there to read it, which isn't worth a panic.
+pub fn say(msg: impl std::fmt::Display) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{msg}");
+}
+
 fn log(msg: &str) {
-    eprintln!("commxd: {msg}");
+    say(format!("commxd: {msg}"));
 }
 
 /// Report a panic by where it happened and nothing else. See `cxn::engine::supervise`.
@@ -103,6 +111,26 @@ pub fn private_dir(p: &Path) -> Result<()> {
         std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
+}
+
+/// Resolves once nobody needs us any more.
+async fn unused(shared: &Shared) {
+    /// For the first client to come, and for one that comes right back.
+    const FIRST: Duration = Duration::from_secs(30);
+    const AGAIN: Duration = Duration::from_secs(2);
+    let mut busy = std::time::Instant::now();
+    loop {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let d = lock(shared);
+        if Arc::strong_count(&d.clients) > 1 || d.rooms().next().is_some() {
+            busy = std::time::Instant::now();
+        }
+        // One may have come and gone while we slept.
+        let (limit, since) = d.came.map_or((FIRST, busy), |t| (AGAIN, busy.max(t)));
+        if since.elapsed() > limit {
+            return;
+        }
+    }
 }
 
 /// Run the node until `shutdown` resolves, then nuke every room (going down
@@ -139,10 +167,8 @@ pub async fn run(cfg: Config, control: Control, shutdown: impl Future<Output = (
     // Try the thing every key will need, so a refusal is known from the start.
     drop(commx_core::secmem::Locked::<32>::random());
     if commx_core::secmem::memory_lock_failed() {
-        eprintln!(
-            "commxd: can't lock memory (limit too low?): keys may end up in swap. \
-             Raise the memlock limit (ulimit -l, LimitMEMLOCK=)."
-        );
+        say("commxd: can't lock memory (limit too low?): keys may end up in swap. \
+             Raise the memlock limit (ulimit -l, LimitMEMLOCK=).");
     }
 
     // In Tor mode there's no common port: every room listens on its own
@@ -178,7 +204,7 @@ pub async fn run(cfg: Config, control: Control, shutdown: impl Future<Output = (
             let tls =
                 if cfg.web_tls { Some(web::Tls::generate(&transport.advertised())?) } else { None };
             if let Some(t) = &tls {
-                eprintln!("web client over https; certificate SHA-256 {}", t.fingerprint);
+                say(format!("web client over https; certificate SHA-256 {}", t.fingerprint));
             }
             let mut d = lock(&shared);
             d.web = Some(state::WebInfo {
@@ -195,14 +221,14 @@ pub async fn run(cfg: Config, control: Control, shutdown: impl Future<Output = (
     if let (Some(bound), false) = (bound, cfg.no_udp) {
         match tokio::net::UdpSocket::bind(bound).await {
             Ok(sock) => udp = Some(sock),
-            Err(e) => eprintln!("udp {bound} unavailable ({e}); voice will use tcp"),
+            Err(e) => say(format!("udp {bound} unavailable ({e}); voice will use tcp")),
         }
     }
     if let Some(opts) = &cfg.radio {
         let label = radio::start(shared.clone(), opts).await.context("--radio")?;
-        eprintln!("radio: {label}");
+        say(format!("radio: {label}"));
     }
-    eprintln!("commxd up: {}", transport.label());
+    say(format!("commxd up: {}", transport.label()));
 
     // Peers, reconnecting and the kill switch; then the clients.
     engine::start(&shared, tcp, udp);
@@ -225,7 +251,10 @@ pub async fn run(cfg: Config, control: Control, shutdown: impl Future<Output = (
         });
     }
 
-    shutdown.await;
+    tokio::select! {
+        () = shutdown => {}
+        () = unused(&shared), if cfg.while_needed => {}
+    }
     // Going down is a node drop: take our rooms with us, loudly.
     lock(&shared).change(|n| n.end_all("node shut down"));
     tokio::join!(tokio::time::sleep(Duration::from_millis(300)), net.close());

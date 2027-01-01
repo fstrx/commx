@@ -62,7 +62,7 @@ pub fn lock_data_dir(data_dir: &Path) -> Result<(File, bool)> {
         }
         Err(std::fs::TryLockError::Error(e)) => {
             // Some filesystems have no locks; better to run than not.
-            eprintln!("commxd: can't lock {}: {e}", data_dir.display());
+            crate::say(format!("commxd: can't lock {}: {e}", data_dir.display()));
             Ok((f, false))
         }
     }

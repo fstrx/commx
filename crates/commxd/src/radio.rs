@@ -76,12 +76,12 @@ pub async fn start(shared: Shared, opts: &RadioOpts) -> Result<String> {
                     None => break,
                 },
                 Some(news) = l.notices.recv() => {
-                    eprintln!("commxd: {news}");
+                    crate::say(format!("commxd: {news}"));
                     lock(&shared).radio_notice(&news);
                 }
             }
         }
-        eprintln!("commxd: radio link closed");
+        crate::say("commxd: radio link closed");
     });
     let what = match &spec {
         LinkSpec::Rnode { path, freq_hz, .. } => {

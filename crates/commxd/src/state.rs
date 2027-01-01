@@ -432,6 +432,10 @@ pub struct Daemon {
     pub radio: Option<crate::radio::RadioHw>,
     pub events: Events,
     pub power: Power,
+    /// Each client holds one.
+    pub clients: Arc<()>,
+    /// When the last one came, if any did.
+    pub came: Option<std::time::Instant>,
 }
 
 impl App for Daemon {
@@ -524,6 +528,8 @@ impl Daemon {
             radio: None,
             events: Events::new(),
             power: Power::new(keep_awake),
+            clients: Arc::default(),
+            came: None,
         }
     }
 
