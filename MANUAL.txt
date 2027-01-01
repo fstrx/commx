@@ -1,5 +1,5 @@
-commx
-=====
+commx manual
+============
 
 commx is peer-to-peer chat, voice calls and file sharing for small groups of
 friends. Everything is end-to-end encrypted. There are no servers, no accounts
@@ -36,14 +36,26 @@ from source avoids that.
 macOS / Linux
 ~~~~~~~~~~~~~
 
+  curl -fsSL https://raw.githubusercontent.com/fstrx/commx/main/install.sh | sh
+
+puts the latest release into ~/.local/bin, after checking its SHA-256. It needs
+no root and changes nothing else. COMMX_BIN=<folder> and COMMX_VERSION=<tag>
+before "sh" pick another place or version. To remove commx, delete commx and
+commxd there. Aliases you saved are in ~/Library/Application Support/commx on
+macOS, and in ~/.local/share/commx on Linux.
+
 Building from source needs Rust and cmake (for the bundled Opus codec). On Linux
 you also need ALSA headers, e.g. "apt install cmake libasound2-dev".
 
   cargo install --path crates/commxd
   cargo install --path crates/commx
-  commxd --tor &        # or without --tor on a LAN/VPN; launchd/systemd units
-                        # in dist/
-  commx
+  commx --tor           # or --direct on a LAN/VPN
+
+If commxd isn't running, commx starts it, and asks how if you don't say. It then
+stays in the background while you're in a room, and stops by itself when you've
+left the last one and closed commx. To have it always there, or with options of
+its own, start it yourself: "commxd --tor &", or with the launchd and systemd
+units in dist/.
 
 Tor mode needs a tor binary on your PATH. On macOS that's "brew install tor"; on
 Linux, "apt install tor" or similar.

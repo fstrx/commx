@@ -233,7 +233,7 @@ jobs:
         run: |
           mkdir -p out/commx-${{ matrix.name }}
           cp target/release/commxd${{ matrix.ext }} target/release/commx${{ matrix.ext }} out/commx-${{ matrix.name }}/
-          cp README.txt out/commx-${{ matrix.name }}/
+          cp README.md MANUAL.txt out/commx-${{ matrix.name }}/
           cp -r web/dist out/commx-${{ matrix.name }}/web
           if [ "${{ matrix.ext }}" = ".exe" ]; then cp dist/install-windows.ps1 dist/*.cmd out/commx-${{ matrix.name }}/; else cp dist/*.plist dist/*.service out/commx-${{ matrix.name }}/; fi
           cd out && 7z a ../commx-${{ matrix.name }}.zip commx-${{ matrix.name }} >/dev/null 2>&1 || zip -r ../commx-${{ matrix.name }}.zip commx-${{ matrix.name }}

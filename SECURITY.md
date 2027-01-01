@@ -67,7 +67,7 @@ Reviewing what a captured packet, or a node seized mid-session, gives away. **M7
 | M7 | medium | **UDP path keys were computable by an eavesdropper.** The UDP voice path was keyed from the Noise handshake hash, which isn't secret: anyone who recorded the TCP handshake (someone on the same Wi-Fi, mesh or ISP path) could derive it. Audio stayed sealed under the call key, but they could read each datagram's room id, call id and speaker key, and forge authenticated pings. A forged ping set the host's idea of the member's UDP address, which blackholed that member's voice and let pongs be reflected at third parties. Tor mode never had UDP and wasn't affected. | Each side now puts 32 random bytes in its encrypted handshake payload. The UDP path is keyed from a secret derived from both, which never appears on the wire. |
 | L1 | low | **No forward secrecy inside a session.** A Noise session kept one cipher key per direction for as long as the connection lived, and the UDP key never changed, so memory taken from a running node opened every recorded frame of its current sessions. | Noise re-keys each direction every 64 frames (≤ ~5 min idle). UDP keys ratchet every 512 datagrams or 30 s, and old keys are erased. |
 
-Also new in this round: every frame is padded to a few fixed sizes (README → Network), and the radio profile gained hourly key ratchets and fixed packet sizes.
+Also new in this round: every frame is padded to a few fixed sizes (manual → Network), and the radio profile gained hourly key ratchets and fixed packet sizes.
 
 ## Post-quantum (v0.7.0)
 
@@ -95,7 +95,7 @@ Also new in this round: every frame is padded to a few fixed sizes (README → N
 
 A daemon crash is a denial of service against every room on that node, since the kill switch nukes them all. So the daemon treats "a peer can crash me" as a security bug:
 - Peer-controlled counters are checked: chain sequence numbers and key epochs. A hostile host sending `next_seq = u64::MAX` used to overflow.
-- Every peer/room/IPC boundary contains panics, and core loops are supervised. See [README → Reliability](README.txt).
+- Every peer/room/IPC boundary contains panics, and core loops are supervised. See [manual → Reliability](MANUAL.txt).
 - Release builds switched from `panic = "abort"` to `"unwind"`. Under abort, any panic killed the daemon outright and skipped the destructors that wipe keys.
 
 ## Android

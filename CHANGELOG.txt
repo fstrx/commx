@@ -5,6 +5,14 @@ Changelog
 Unreleased
 ----------
 
+  - On macOS and Linux, one command installs commx. See README.md. What was in
+    the README is now MANUAL.txt.
+
+  - "commx" starts commxd if it isn't running, and asks whether to use Tor;
+    "commx --tor" and "commx --direct" don't ask. A commxd started that way
+    stops by itself when you've left the last room and closed commx. With an
+    invite that only works over Tor, "commx join" uses Tor.
+
   - cxn from C: the new library cxn-ffi, for C and every language that can call
     it. Streams are ordinary sockets. Its README (crates/cxn-ffi/README.md)
     says how to build and use it.
