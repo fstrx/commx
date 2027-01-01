@@ -444,7 +444,7 @@ impl Node {
         // It may be over already, if its host was quick.
         let net = app.node.network(&id).ok_or_else(|| anyhow!("the network has just ended"))?;
         let wanted = names::nearest_label(&net.config().name).unwrap_or_else(|| "net".into());
-        let taken = |l: &str| app.nets.values().any(|e| e.label == l);
+        let taken = |l: &str| names::reserved(l) || app.nets.values().any(|e| e.label == l);
         let label = std::iter::once(wanted.clone())
             .chain((2..).map(|n| format!("{wanted}-{n}")))
             .find(|l| !taken(l))
@@ -637,6 +637,9 @@ impl Net {
         let to = names::label(to)
             .filter(|l| !l.contains("--"))
             .context("a network's name here is a-z, 0-9 and single - inside")?;
+        if names::reserved(&to) {
+            bail!("'{to}' is the ending of every name, so a network can't be called that");
+        }
         self.with(|app| {
             if app.nets.iter().any(|(id, e)| *id != self.id && e.label == to) {
                 bail!("you're already in a network called '{to}'");

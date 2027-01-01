@@ -20,6 +20,11 @@ pub fn label(text: &str) -> Option<String> {
     ok.then_some(l)
 }
 
+/// Not for a network: `bob.cxn` wouldn't say where the name ends.
+pub(crate) fn reserved(network: &str) -> bool {
+    network == "cxn"
+}
+
 /// The nearest label to a name that may not be one: "Bob's Lounge" gives
 /// "bob-s-lounge".
 pub fn nearest_label(text: &str) -> Option<String> {

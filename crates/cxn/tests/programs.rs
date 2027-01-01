@@ -292,8 +292,16 @@ async fn names_are_ours_to_choose() {
     assert_eq!(second.label(), "lounge-2");
     assert!(second.rename("lounge").is_err());
     assert!(second.rename("a--b").is_err() && second.rename("a.b").is_err());
+    assert!(second.rename("cxn").is_err());
+    let odd = node.create(Identity::generate("bob"), Options::new("cxn")).await.unwrap();
+    assert_eq!(odd.label(), "cxn-2");
+    assert!(odd.members().iter().all(|m| node.resolve(&m.host).is_ok()));
+    odd.rename("odd").unwrap();
     second.rename("Work").unwrap();
-    assert_eq!(node.networks().iter().map(|n| n.label()).collect::<Vec<_>>(), ["lounge", "work"]);
+    assert_eq!(
+        node.networks().iter().map(|n| n.label()).collect::<Vec<_>>(),
+        ["lounge", "odd", "work"]
+    );
     let (net, who) = node.resolve("bob.work").unwrap();
     assert_eq!((net.label().as_str(), net.name_of(&who).as_deref()), ("work", Some("bob")));
     assert!(node.resolve("bob.nowhere").is_err());
